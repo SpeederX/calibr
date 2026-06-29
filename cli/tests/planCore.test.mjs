@@ -152,6 +152,21 @@ test("invokePlan matches the PowerShell-equivalent mixed-sweep fixture", () => {
   ]);
 });
 
+test("multi-shard MoE plan keeps mmap enabled while ordinary MoE keeps base args", () => {
+  const multiShardMoe = {
+    ...catalog[1],
+    path: "D:\\models\\frontier\\gpt-oss-120b\\gpt-oss-120b-mxfp4-00001-of-00003.gguf",
+    model: "gpt-oss-120b",
+    variant: "mxfp4",
+  };
+  const plan = invokePlan([catalog[1], multiShardMoe], cfg, modelsCatalog, presets);
+  const ordinary = plan.find((item) => item.model === "Qwen3.6-35B-A3B" && item.label.includes("ncpumoe_28"));
+  const sharded = plan.find((item) => item.model === "gpt-oss-120b" && item.label.includes("ncpumoe_28"));
+  assert.ok(ordinary?.extra_args.includes("--no-mmap"));
+  assert.ok(!sharded?.extra_args.includes("--no-mmap"));
+  assert.ok(sharded?.extra_args.includes("--gpu-layers 99 --n-cpu-moe 28"));
+});
+
 test("invokePlan applies preset context caps and explicit context overrides", () => {
   const plan = invokePlan(catalog.slice(0, 1), cfg, modelsCatalog, presets, {
     presetMaxCtx: 32768,

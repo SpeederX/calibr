@@ -16,6 +16,7 @@ export type FailureCause =
   | "unsupported_architecture"
   | "unsupported_argument"
   | "incompatible_cache_profile"
+  | "engine_assert"
   | "load_oom"
   | "load_process_exit"
   | "readiness_timeout"
@@ -85,6 +86,7 @@ function actionFor(
       return { action: "abandon_model", exhaustedAction: "abandon_model", retryable: false };
     case "unsupported_argument":
     case "incompatible_cache_profile":
+    case "engine_assert":
       return { action: "abandon_profile", exhaustedAction: "abandon_profile", retryable: false };
     case "load_oom":
       return { action: "abandon_heavier", exhaustedAction: "abandon_heavier", retryable: false };
@@ -136,6 +138,9 @@ export function classifyRuntimeFailure(input: FailureClassificationInput): Runti
     /cannot use.*cache.*Flash Attention/i,
   ])) {
     cause = "incompatible_cache_profile";
+    phase = "load";
+  } else if (/GGML_ASSERT|ggml assertion|assertion.*failed/i.test(combined)) {
+    cause = "engine_assert";
     phase = "load";
   } else if (input.fitStatus === "failed_but_running" || includesAny(combined, [
     /out of memory/i,

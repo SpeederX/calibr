@@ -17,6 +17,9 @@ operating rules live in [`../../AGENTS.md`](../../AGENTS.md).
 - `vram-safety-budget.md` — planning headroom heuristic.
 - `wddm-paging-detection.md` — Windows shared-memory spill detection.
 
+- `huge-moe-multishard-planning.md` — mmap policy and failure interpretation
+  for frontier MoE GGUF shards.
+
 ## Archived decisions
 
 - `install-via-user-path.md` — superseded by the installable Node CLI.

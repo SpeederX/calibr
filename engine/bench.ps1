@@ -1796,6 +1796,8 @@ function Get-RuntimeFailureFromResult {
         $cause = 'unsupported_argument'; $phase = 'compatibility'; $action = 'abandon_profile'; $retryable = $false
     } elseif ($errorText -match 'quantized V cache.*requires Flash Attention|cache type.*not supported') {
         $cause = 'incompatible_cache_profile'; $phase = 'load'; $action = 'abandon_profile'; $retryable = $false
+    } elseif ($errorText -match 'GGML_ASSERT|ggml assertion|assertion.*failed') {
+        $cause = 'engine_assert'; $phase = 'load'; $action = 'abandon_profile'; $retryable = $false
     } elseif ($result.fit_status -eq 'failed_but_running' -or $errorText -match 'out of memory|failed to allocate|not enough memory') {
         $cause = 'load_oom'; $phase = 'load'; $action = 'abandon_heavier'; $retryable = $false
     } elseif ($errorText -match 'timed? ?out|operation was aborted|AbortError') {

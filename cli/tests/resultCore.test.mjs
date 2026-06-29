@@ -219,6 +219,7 @@ test("fit and failure classification match the transitional engine rules", () =>
     error: "llama.cpp compatibility check failed: unsupported option --fit",
   }), "unsupported_argument");
   assert.equal(getFailureReason({ ok: false, fit_status: "failed_but_running" }), "load_oom");
+  assert.equal(getFailureReason({ ok: false, error: "GGML_ASSERT(tensor) failed" }), "engine_assert");
   assert.equal(getFailureReason({ ok: false, shared_peak_mib: 900 }), "unknown");
   assert.equal(getFailureReason({ ok: false, ready: false, shared_peak_mib: 0 }), "load_process_exit");
   assert.equal(getFailureReason({ ok: false, ready: true, shared_peak_mib: 0 }), "unknown");

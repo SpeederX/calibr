@@ -321,7 +321,9 @@ export function getFailureReason(result: Record<string, unknown>, _sharedConfirm
   if (result.ok === true) return null;
   const structured = result.failure as { cause?: unknown } | null | undefined;
   if (typeof structured?.cause === "string") return structured.cause;
-  if (String(result.error ?? "").startsWith("llama.cpp compatibility check failed:")) return "unsupported_argument";
+  const error = String(result.error ?? "");
+  if (error.startsWith("llama.cpp compatibility check failed:")) return "unsupported_argument";
+  if (/GGML_ASSERT|ggml assertion|assertion.*failed/i.test(error)) return "engine_assert";
   if (result.unsupported_architecture) return "unsupported_architecture";
   if (result.fit_status === "failed_but_running") return "load_oom";
   if (result.ready === false) return "load_process_exit";

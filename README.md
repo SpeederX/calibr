@@ -158,6 +158,10 @@ VRAM baseline still agree. The expanded model details show the verified fit,
 probe/cache source, and candidate offset.
 
 MoE models use load probes to find an initial `--n-cpu-moe` allocation anchor.
+For huge multi-shard MoE GGUFs, calibr keeps mmap enabled even when the global
+benchmark defaults include `--no-mmap`, because forcing no-mmap can require
+large CUDA_Host allocations before the model becomes ready. The effective args
+are still recorded per run.
 That anchor is not treated as a performance boundary: expert activation during
 inference can create heavy WDDM shared-memory traffic that is invisible at
 load time. The benchmark therefore covers the anchor neighborhood, proportional

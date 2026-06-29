@@ -114,6 +114,19 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).pop() || "";
 }
 
+function isMultiShardGguf(path: string): boolean {
+  return /-\d{5}-of-\d{5}\.gguf$/i.test(baseName(path));
+}
+
+function modelBaseArgs(meta: Pick<PlanMeta, "is_moe" | "path">, base: string): string {
+  // Multi-shard MoE/frontier models can require very large CUDA_Host
+  // allocations when --no-mmap is forced. Keep the normal default elsewhere,
+  // but let llama.cpp mmap shards for these cases; the effective args remain
+  // recorded in each plan row.
+  if (!meta.is_moe || !isMultiShardGguf(meta.path)) return base;
+  return base.split(/\s+/).filter((arg) => arg && arg !== "--no-mmap").join(" ");
+}
+
 export function contextCandidateKv(candidate: {
   kv?: string;
   kv_k?: string;
@@ -301,7 +314,6 @@ export function invokePlan(
     ? ` --threads ${cfg.hardware.cpu_cores_physical} --threads-batch ${cfg.hardware.cpu_threads_logical ?? cfg.hardware.cpu_cores_physical}`
     : "";
   const base = `${cfg.base_args ?? ""}${threads}`;
-  const suffix = base ? ` ${base}` : "";
   const levelMap = getCatalogLevelMap(modelsCatalog, presets);
   const contextMap = getCatalogMaxContextMap(modelsCatalog);
 
@@ -326,6 +338,8 @@ export function invokePlan(
     if (opts.level && level !== opts.level) continue;
 
     const perModelCap = name && contextMap[name] ? contextMap[name] : asInt(meta.gguf_context_length);
+    const perModelBase = modelBaseArgs(meta, base);
+    const suffix = perModelBase ? ` ${perModelBase}` : "";
     plan.push(newPlanItem(meta, sweep, level, "", "vanilla_llama_cpp", {}, "vanilla"));
     if (sweep === "context") {
       let modelCandidates = !ctxOverride && perModelCap > 0
