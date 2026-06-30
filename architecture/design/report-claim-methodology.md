@@ -353,6 +353,15 @@ partial, slow, or failure-adjacent evidence.
 MoE belongs here for the July presentation unless the performance-sweep method
 is tightened enough to confidently capture the local peak.
 
+Open point: evaluate models estimated to be unusable, stretch, or beyond
+stretch on small hardware. Example grounding case: GPT-OSS 120B on an 8 GB
+VRAM / 24 GB RAM machine. The goal is to determine whether calibr can improve
+load stability or speed, and to identify whether the bottleneck is GPU, CPU,
+RAM, shared memory, mmap paging, or storage. This should include SSD / OS page
+cache behavior, strategies to improve storage-bound execution, and comparison
+between SATA SSD, NVMe, and the OS primary disk when possible. These runs are
+frontier diagnostics, not normal recommendation candidates.
+
 ### Best right-sized model
 
 - Grouping mode: by hardware fit.
