@@ -19,6 +19,8 @@ operating rules live in [`../../AGENTS.md`](../../AGENTS.md).
 
 - `huge-moe-multishard-planning.md` — mmap policy and failure interpretation
   for frontier MoE GGUF shards.
+- `report-claim-methodology.md` — category, baseline, objective, and
+  constraint vocabulary for report claims and demos.
 
 ## Archived decisions
 
