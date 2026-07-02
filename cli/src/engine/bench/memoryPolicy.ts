@@ -208,6 +208,19 @@ function confidenceForRow(row: Record<string, unknown>, residency: ResidencyStat
   return "reliable";
 }
 
+function capConfidenceForAnomalousDegradation(
+  confidence: MeasurementConfidence,
+  resourceFit: ResourceFit,
+  degradation: DegradationBand,
+): MeasurementConfidence {
+  if ((degradation === "severe" || degradation === "critical")
+    && (resourceFit === "comfortable" || resourceFit === "loaded")
+    && confidence === "reliable") {
+    return "noisy";
+  }
+  return confidence;
+}
+
 function comparableContextSlopeKey(row: Record<string, unknown>): string {
   return [
     key(row),
@@ -281,8 +294,8 @@ function recommendationFor(
   if (usability === "unusable") return { recommendation: "unusable", reason: "The measured decode speed is not practical for the configured use." };
   if (usability === "crawl") return { recommendation: "experimental", reason: "The model responds, but throughput is in the crawl band." };
   if (degradation === "critical") return { recommendation: "stretch-compromise", reason: "Throughput degraded critically relative to the local plateau." };
-  if (degradation === "severe" && (resourceFit === "max-usage" || resourceFit === "stretch")) {
-    return { recommendation: "stretch-compromise", reason: "The run is near the hardware edge and shows severe degradation." };
+  if (degradation === "severe") {
+    return { recommendation: "stretch-compromise", reason: "The run shows severe throughput degradation relative to the local plateau." };
   }
   if (resourceFit === "stretch") return { recommendation: "edge-candidate", reason: "The run works, but sits at the practical resource edge." };
   if (resourceFit === "max-usage") return { recommendation: "max-usage-candidate", reason: "The run uses most of the machine while remaining measurable." };
@@ -443,7 +456,11 @@ export function deriveMemoryPolicies(
       const resourceFit = resourceFitFromPressure(pressureRatio, residency, shared, sharedThresholdMib);
       const usability = usabilityFromEval(row);
       const degradationLabel = degradationBand(cliffDegradationPct);
-      const confidence = confidenceForRow(row, residency);
+      const confidence = capConfidenceForAnomalousDegradation(
+        confidenceForRow(row, residency),
+        resourceFit,
+        degradationLabel,
+      );
       const recommendation = recommendationFor(row, resourceFit, usability, degradationLabel);
       out.set(String(row.id ?? ""), {
         memory_state: state,

@@ -68,6 +68,22 @@ test("confirms degradation only when KV-fill crosses the cliff with shared alloc
   assert.ok(policy.cliff_degradation_pct > 20);
 });
 
+test("severe degradation demotes even when resource fit is not at the edge", () => {
+  const rows = [
+    { id: "a", model: "A", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 16384", vram_peak_mib: 3000, shared_peak_mib: 0 },
+    { id: "b", model: "A", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 32768", vram_peak_mib: 5000, shared_peak_mib: 0 },
+    { id: "c", model: "A", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 65536", vram_peak_mib: 7600, shared_peak_mib: 0 },
+    { id: "f1", model: "A", variant: "4B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 16000, eval_tps: 40, vram_peak_mib: 4500, shared_peak_mib: 0 },
+    { id: "f2", model: "A", variant: "4B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 32000, eval_tps: 39, vram_peak_mib: 4500, shared_peak_mib: 0 },
+    { id: "f3", model: "A", variant: "4B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 98000, eval_tps: 20, vram_peak_mib: 4500, shared_peak_mib: 0 },
+  ];
+  const policy = deriveMemoryPolicies(rows, 8192).get("f3");
+  assert.equal(policy.resource_fit, "loaded");
+  assert.equal(policy.degradation, "severe");
+  assert.equal(policy.recommendation, "stretch-compromise");
+  assert.equal(policy.measurement_confidence, "noisy");
+});
+
 test("keeps MoE shared allocation ambiguous", () => {
   const policy = deriveMemoryPolicies([{
     id: "m", model: "M", variant: "A3B", sweep: "moe-cpu", workload_kind: "baseline",
