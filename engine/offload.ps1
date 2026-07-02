@@ -31,6 +31,40 @@ function ConvertTo-OffloadArgumentList {
     })
 }
 
+function Invoke-CalibrationNodeProcess {
+    param(
+        [string]$Node,
+        [string]$Script,
+        [string]$PayloadPath,
+        [string]$Prefix
+    )
+    $stdoutPath = Join-Path $script:CALIBR_DATA_DIR ("{0}-{1}.stdout.log" -f $Prefix, [guid]::NewGuid().ToString('N'))
+    $stderrPath = Join-Path $script:CALIBR_DATA_DIR ("{0}-{1}.stderr.log" -f $Prefix, [guid]::NewGuid().ToString('N'))
+    try {
+        $args = @(
+            ('"{0}"' -f $Script),
+            "--json-file",
+            ('"{0}"' -f $PayloadPath)
+        )
+        $proc = Start-Process `
+            -FilePath $Node `
+            -ArgumentList $args `
+            -NoNewWindow `
+            -Wait `
+            -PassThru `
+            -RedirectStandardOutput $stdoutPath `
+            -RedirectStandardError $stderrPath
+        return @{
+            exit_code = $proc.ExitCode
+            stdout = if (Test-Path -LiteralPath $stdoutPath) { @(Get-Content -LiteralPath $stdoutPath) } else { @() }
+            stderr = if (Test-Path -LiteralPath $stderrPath) { @(Get-Content -LiteralPath $stderrPath) } else { @() }
+        }
+    } finally {
+        Remove-Item -LiteralPath $stdoutPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stderrPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-FallbackSweepKind {
     param($Meta, $Config)
     if ($Meta.is_moe) { return 'moe-cpu' }
@@ -236,17 +270,18 @@ function Invoke-TsOffloadCalibration {
             ($payload | ConvertTo-Json -Depth 12),
             (New-Object System.Text.UTF8Encoding($false))
         )
-        $output = @(& $node $script --json-file $payloadPath 2>&1 | ForEach-Object {
-            $line = $_.ToString()
+        $processResult = Invoke-CalibrationNodeProcess `
+            -Node $node -Script $script -PayloadPath $payloadPath -Prefix "offload-calibration"
+        foreach ($line in @($processResult.stderr)) {
             if ($line.StartsWith('[planning-probe]')) {
                 Write-Host $line -ForegroundColor DarkCyan
-            } else {
-                $line
             }
-        })
-        $json = $output | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 1
+        }
+        $json = @($processResult.stdout | Where-Object {
+            $_ -and $_.ToString().TrimStart().StartsWith('{')
+        } | Select-Object -Last 1)
         if (-not $json) {
-            return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $LASTEXITCODE)" }
+            return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $($processResult.exit_code))" }
         }
         return ConvertTo-Hashtable -obj ($json | ConvertFrom-Json)
     } catch {

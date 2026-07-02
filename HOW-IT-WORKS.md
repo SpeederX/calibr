@@ -191,11 +191,13 @@ identify whether planning used fresh probes or a cached calibration.
 For MoE, llama.cpp keeps expert weights from the first `N` layers on CPU.
 calibr maps that inverse axis to the same monotonic load-time estimator used
 for dense GPU layers, then maps the result back to `--n-cpu-moe`. Unlike dense
-offload, this load-fit point is only an anchor: runtime routing can activate
-expert weights through WDDM shared memory even when dedicated VRAM looked
-acceptable at startup. The actual benchmark therefore samples near the anchor,
-at proportional CPU-offload points, and near full expert CPU offload. Winner
-selection remains empirical and can prefer a much larger `--n-cpu-moe`.
+offload, this load-fit point is not assumed to be the speed optimum: MoE
+throughput can be non-monotonic because runtime routing, CPU expert placement,
+and WDDM shared memory interact after load. The actual benchmark therefore
+samples both the verified load-fit anchor and the structural CPU-offload anchor,
+plus proportional CPU-offload points and the CPU-heavy tail. Winner selection
+remains empirical and can prefer a larger `--n-cpu-moe` than the load-fit
+minimum.
 When diagnostic workloads are enabled, calibr completes the baseline MoE
 sweep first, selects its empirical speed winner, then runs the configured
 prefill and KV-fill targets only on that placement. This preserves diagnostic

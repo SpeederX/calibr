@@ -25,7 +25,7 @@ function Get-MoeCalibrationId {
         Get-Item -LiteralPath $Config.llama_server_exe
     } else { $null }
     $identity = @(
-        'adaptive-moe-v1',
+        'adaptive-moe-v2',
         [string]$Meta.path,
         $(if ($model) { [string]$model.Length } else { '' }),
         $(if ($model) { $model.LastWriteTimeUtc.ToString('o') } else { '' }),
@@ -108,16 +108,17 @@ function Invoke-TsMoeCalibration {
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     try {
         [System.IO.File]::WriteAllText($payloadPath, ($payload | ConvertTo-Json -Depth 12), (New-Object System.Text.UTF8Encoding($false)))
-        $output = @(& $node $script --json-file $payloadPath 2>&1 | ForEach-Object {
-            $line = $_.ToString()
+        $processResult = Invoke-CalibrationNodeProcess `
+            -Node $node -Script $script -PayloadPath $payloadPath -Prefix "moe-calibration"
+        foreach ($line in @($processResult.stderr)) {
             if ($line.StartsWith('[planning-probe]')) {
                 Write-Host $line -ForegroundColor DarkCyan
-            } else {
-                $line
             }
-        })
-        $json = $output | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 1
-        if (-not $json) { return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $LASTEXITCODE)" } }
+        }
+        $json = @($processResult.stdout | Where-Object {
+            $_ -and $_.ToString().TrimStart().StartsWith('{')
+        } | Select-Object -Last 1)
+        if (-not $json) { return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $($processResult.exit_code))" } }
         return ConvertTo-Hashtable -obj ($json | ConvertFrom-Json)
     } catch {
         return @{ calibrated = $false; mode = 'fallback'; reason = $_.Exception.Message }

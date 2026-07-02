@@ -59,11 +59,11 @@ test("buildMoeProbeArgs forces exact n-cpu-moe allocation without inference help
 test("buildMoeBenchmarkCandidates covers the load anchor and CPU-heavy performance region", () => {
   assert.deepEqual(
     buildMoeBenchmarkCandidates(0, 31),
-    [0, 1, 3, 16, 23, 28, 30, 31],
+    [0, 1, 2, 3, 16, 23, 28, 30, 31],
   );
   assert.deepEqual(
     buildMoeBenchmarkCandidates(13, 40),
-    [10, 12, 13, 14, 16, 20, 30, 37, 39, 40],
+    [10, 12, 13, 14, 15, 16, 20, 30, 37, 39, 40],
   );
 });
 
@@ -88,10 +88,28 @@ test("calibrateMoe returns the load-fit anchor and a broad performance sweep", a
   assert.equal(result.calibrated, true);
   assert.equal(result.verified_n_cpu_moe, 1);
   assert.ok(result.benchmark_n_cpu_moe.includes(1));
+  assert.ok(result.benchmark_n_cpu_moe.includes(result.structural_n_cpu_moe));
   assert.ok(result.benchmark_n_cpu_moe.includes(0));
   assert.ok(result.benchmark_n_cpu_moe.includes(6));
   assert.equal(progress.length, seen.length * 2);
   assert.deepEqual(progress.filter((event) => !event.result).map((event) => event.expertGpuLayers), seen);
+});
+
+test("calibrateMoe keeps structural MoE candidates when safe load verification fails", async () => {
+  const result = await calibrateMoe({
+    executable: "llama-server", modelPath: "model.gguf", baseArgs: [],
+    contextSize: 16384, kvType: "q8_0", timeoutMs: 1000,
+    vramTotalMib: 4096, safetyFraction: 0.95, metadata,
+    planning: { maxProbeCount: 1 },
+  }, {
+    collectBaseline: async () => metric(500),
+    findPort: async () => 18080,
+    runProbe: async (payload) => probeResult(payload.requestedLayers, 9000, false),
+  });
+  assert.equal(result.calibrated, false);
+  assert.ok(result.structural_n_cpu_moe > 0);
+  assert.ok(result.benchmark_n_cpu_moe.includes(result.structural_n_cpu_moe));
+  assert.ok(result.benchmark_n_cpu_moe.length > 1);
 });
 
 test("validateMoeCalibrationPayload rejects unsafe contracts", () => {

@@ -334,12 +334,13 @@ function New-PlanItem {
         nommap_required_mib = if ($MmapPolicy) { $MmapPolicy.nommap_required_mib } else { $null }
         ram_available_before_load_mib = if ($MmapPolicy) { $MmapPolicy.ram_available_before_load_mib } else { $null }
     }
-    if ($Calibration -and $Calibration.calibrated) {
+    if ($Calibration -and ($Calibration.calibrated -or $Calibration.planning_mode)) {
         $item.planning_mode = if ($Calibration.planning_mode) { $Calibration.planning_mode } else { "adaptive-offload" }
         $item.calibration_id = $CalibrationId
         if ($item.planning_mode -eq "adaptive-moe") {
             $item.predicted_n_cpu_moe = $Calibration.predicted_n_cpu_moe
             $item.verified_n_cpu_moe = $Calibration.verified_n_cpu_moe
+            $item.structural_n_cpu_moe = $Calibration.structural_n_cpu_moe
             $item.first_spill_n_cpu_moe = $Calibration.first_spill_n_cpu_moe
         } else {
             $item.predicted_fit_layers = $Calibration.predicted_fit_layers
@@ -675,7 +676,7 @@ function Invoke-Plan {
             }
             "moe-cpu" {
                 if (-not $supportsMoe) { break }
-                $values = if ($calibration -and $calibration.calibrated) {
+                $values = if ($calibration -and @($calibration.benchmark_n_cpu_moe).Count -gt 0) {
                     @($calibration.benchmark_n_cpu_moe | ForEach-Object { [int]$_ })
                 } else {
                     @(Get-FallbackMoeCpuLayers)
@@ -690,6 +691,8 @@ function Invoke-Plan {
                     $argStr = "--ctx-size $moeCtx --gpu-layers 99 --n-cpu-moe $n$cacheArgs $modelBase$fitArg"
                     $fitOffset = if ($calibration -and $calibration.calibrated) {
                         [int]$n - [int]$calibration.verified_n_cpu_moe
+                    } elseif ($calibration -and $calibration.structural_n_cpu_moe -ne $null) {
+                        [int]$n - [int]$calibration.structural_n_cpu_moe
                     } else { $null }
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level -extraArgs $argStr `

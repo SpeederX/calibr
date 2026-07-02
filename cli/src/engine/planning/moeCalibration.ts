@@ -66,7 +66,7 @@ export interface MoeCalibrationDeps {
 export function buildMoeBenchmarkCandidates(
   loadFitAnchor: number,
   expertBlockCount: number,
-  offsets: number[] = [-3, -1, 0, 1, 3],
+  offsets: number[] = [-3, -1, 0, 1, 2, 3],
   ratios: number[] = [0.5, 0.75],
   tailOffsets: number[] = [-3, -1, 0],
 ): number[] {
@@ -81,6 +81,10 @@ export function buildMoeBenchmarkCandidates(
   }
   for (const offset of tailOffsets) add(count + offset);
   return [...candidates].sort((a, b) => a - b);
+}
+
+function mergeMoeBenchmarkCandidates(...candidateSets: number[][]): number[] {
+  return [...new Set(candidateSets.flat().map((value) => Math.trunc(value)))].sort((a, b) => a - b);
 }
 
 function removeOption(args: string[], names: string[]): string[] {
@@ -241,21 +245,38 @@ export async function calibrateMoe(
   }
 
   if (cliff.verified_fit_layers === null) {
+    const fallbackCandidates = buildMoeBenchmarkCandidates(
+      structural.nCpuMoe,
+      expertCount,
+      payload.planning?.benchmarkOffsets,
+      payload.planning?.benchmarkRatios,
+      payload.planning?.tailOffsets,
+    );
     return {
       ...fallback(payload, "no safe MoE allocation was verified", expertCount, baseline),
       structural_n_cpu_moe: structural.nCpuMoe,
       predicted_n_cpu_moe: expertCount - cliff.predicted_fit_layers,
       first_spill_n_cpu_moe: cliff.first_spill_layers === null ? null : expertCount - cliff.first_spill_layers,
+      benchmark_n_cpu_moe: fallbackCandidates,
       probe_count: probes.length, probes,
     };
   }
   const verifiedNcpu = expertCount - cliff.verified_fit_layers;
-  const benchmarkCandidates = buildMoeBenchmarkCandidates(
-    verifiedNcpu,
-    expertCount,
-    payload.planning?.benchmarkOffsets,
-    payload.planning?.benchmarkRatios,
-    payload.planning?.tailOffsets,
+  const benchmarkCandidates = mergeMoeBenchmarkCandidates(
+    buildMoeBenchmarkCandidates(
+      verifiedNcpu,
+      expertCount,
+      payload.planning?.benchmarkOffsets,
+      payload.planning?.benchmarkRatios,
+      payload.planning?.tailOffsets,
+    ),
+    buildMoeBenchmarkCandidates(
+      structural.nCpuMoe,
+      expertCount,
+      payload.planning?.benchmarkOffsets,
+      payload.planning?.benchmarkRatios,
+      payload.planning?.tailOffsets,
+    ),
   );
   return {
     mode: "moe-cpu", planning_mode: "adaptive-moe", calibrated: true,
