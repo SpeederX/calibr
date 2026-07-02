@@ -166,6 +166,15 @@ fit veto: on WDDM, intentional CPU-offloaded model buffers may appear as
 shared GPU memory. The load boundary uses readiness, dedicated VRAM against
 the safety cap, and an explicit llama.cpp fit failure.
 
+Report classification separates observed memory state from predictive context
+risk. Observed state comes from the current run's VRAM, shared memory, RAM,
+throughput, spread, and failure evidence. Predictive fields such as
+`next_context_step_risk` are emitted only when calibr has comparable context
+sweep points for the same model/KV/parallel/offload regime. The context-growth
+slope uses `run VRAM + shared allocation`, because dedicated VRAM can flatten
+after WDDM starts paging while shared memory carries the extra KV/context
+allocation.
+
 Successful probe sets are stored separately under
 `data/calibrations/<calibration_id>.json`. Benchmark results carry only the
 calibration id, fitted boundary, probe count, and candidate offset; probe

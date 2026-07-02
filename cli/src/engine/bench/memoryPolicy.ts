@@ -32,6 +32,12 @@ export interface MemoryPolicyFields {
   memory_state_reason: string;
   estimated_cliff_tokens: number | null;
   cliff_degradation_pct: number | null;
+  context_growth_mib_per_1k: number | null;
+  context_growth_confidence: "measured" | "unavailable";
+  context_growth_source: string | null;
+  next_context_step_headroom_mib: number | null;
+  next_context_step_cost_mib: number | null;
+  next_context_step_risk: "ok" | "imminent" | "unknown";
   residency: ResidencyState;
   residency_reason: string;
   vram_available_for_run_mib: number | null;
@@ -59,16 +65,23 @@ const ctx = (row: Record<string, unknown>): number | null => {
 };
 const key = (row: Record<string, unknown>) => `${String(row.model ?? "")}|${String(row.variant ?? "")}`;
 
+function observedPartialOffload(row: Record<string, unknown>): boolean {
+  const layers = String(row.layers_offloaded ?? "");
+  const match = layers.match(/^(\d+)\/(\d+)$/);
+  if (!match) return false;
+  const offloaded = Number.parseInt(match[1], 10);
+  const total = Number.parseInt(match[2], 10);
+  return Number.isFinite(offloaded) && Number.isFinite(total) && total > 0 && offloaded < total;
+}
+
 function isMixedExpected(row: Record<string, unknown>): boolean {
   const sweep = String(row.sweep ?? "");
   const planning = String(row.planning_mode ?? "");
   const args = String(row.extra_args ?? "");
   return sweep === "moe-cpu"
-    || sweep === "offload"
     || planning === "adaptive-moe"
-    || planning === "adaptive-offload"
     || /(?:^|\s)--n-cpu-moe(?:\s|$)/.test(args)
-    || /(?:^|\s)(?:--gpu-layers|-ngl)\s+\d+/.test(args) && !/(?:^|\s)(?:--gpu-layers|-ngl)\s+99(?:\s|$)/.test(args);
+    || observedPartialOffload(row);
 }
 
 function isMemoryFailure(row: Record<string, unknown>): boolean {
@@ -89,8 +102,22 @@ function runVramMib(row: Record<string, unknown>): number | null {
   return n(row.vram_peak_mib);
 }
 
+function contextTokens(row: Record<string, unknown>): number | null {
+  return n(row.ctx_size) ?? n(row.requested_context_size) ?? ctx(row);
+}
+
+function memoryPressureMib(row: Record<string, unknown>): number | null {
+  const run = runVramMib(row);
+  if (run === null) return null;
+  return run + (n(row.shared_peak_mib) ?? 0);
+}
+
 function roundRatio(value: number | null): number | null {
   return value === null ? null : Math.round(value * 1000) / 1000;
+}
+
+function roundOne(value: number | null): number | null {
+  return value === null ? null : Math.round(value * 10) / 10;
 }
 
 function sharedClass(shared: number, threshold: number): "none" | "minor" | "pressure" | "high" {
@@ -125,15 +152,14 @@ function resourceFitFromPressure(
     if (ratio < 0.25) fit = "light-fit";
     else if (ratio < 0.40) fit = "comfortable";
     else if (ratio < 0.80) fit = "loaded";
-    else if (ratio < 0.95) fit = "max-usage";
-    else fit = "stretch";
+    else fit = "max-usage";
   }
   const s = sharedClass(shared, threshold);
   if (s === "minor") fit = maxFit(fit, "loaded");
-  else if (s === "pressure") fit = maxFit(fit, "max-usage");
+  else if (s === "pressure") fit = maxFit(fit, "stretch");
   else if (s === "high") fit = maxFit(fit, "stretch");
   if (residency === "spill-confirmed" || residency === "spill-risk") fit = maxFit(fit, "stretch");
-  if (residency === "mixed-pressure") fit = maxFit(fit, "max-usage");
+  if (residency === "mixed-pressure") fit = maxFit(fit, "stretch");
   return fit;
 }
 
@@ -181,6 +207,69 @@ function confidenceForRow(row: Record<string, unknown>, residency: ResidencyStat
   return "reliable";
 }
 
+function comparableContextSlopeKey(row: Record<string, unknown>): string {
+  return [
+    key(row),
+    String(row.requested_cache_type_k ?? ""),
+    String(row.requested_cache_type_v ?? ""),
+    String(row.requested_parallel ?? ""),
+    String(row.requested_gpu_layers ?? ""),
+    String(row.requested_n_cpu_moe ?? ""),
+    String(row.sweep ?? ""),
+    String(row.planning_mode ?? ""),
+  ].join("|");
+}
+
+function measuredContextGrowth(group: Array<Record<string, unknown>>, sharedThresholdMib: number): {
+  slopeMibPer1k: number | null;
+  source: string | null;
+} {
+  const byProfile = new Map<string, Array<{ tokens: number; memory: number }>>();
+  for (const row of group) {
+    if (row.ok !== true) continue;
+    if ((row.workload_kind ?? "baseline") !== "baseline") continue;
+    if (row.sweep !== "context") continue;
+    if ((n(row.prefill_target_tokens) ?? 0) > 0 || (n(row.kv_fill_target_tokens) ?? 0) > 0) continue;
+    const tokens = contextTokens(row);
+    const memory = memoryPressureMib(row);
+    if (tokens === null || memory === null) continue;
+    const profile = comparableContextSlopeKey(row);
+    byProfile.set(profile, [...(byProfile.get(profile) ?? []), { tokens, memory }]);
+  }
+
+  let best: { slope: number; source: string; points: number } | null = null;
+  for (const [profile, rawPoints] of byProfile) {
+    const points = rawPoints
+      .sort((a, b) => a.tokens - b.tokens)
+      .filter((point, index, arr) => index === 0 || point.tokens !== arr[index - 1]!.tokens);
+    if (points.length < 3) continue;
+    const slopes: number[] = [];
+    for (let i = 1; i < points.length; i += 1) {
+      const a = points[i - 1]!;
+      const b = points[i]!;
+      const deltaTokens = b.tokens - a.tokens;
+      const deltaMemory = b.memory - a.memory;
+      if (deltaTokens <= 0 || deltaMemory <= 0) continue;
+      slopes.push(deltaMemory / (deltaTokens / 1024));
+    }
+    if (slopes.length < 2) continue;
+    const avg = slopes.reduce((sum, value) => sum + value, 0) / slopes.length;
+    if (!Number.isFinite(avg) || avg <= 0) continue;
+    const min = Math.min(...slopes);
+    const max = Math.max(...slopes);
+    const spread = avg > 0 ? (max - min) / avg : 1;
+    if (spread > 0.10) continue;
+    if (!best || points.length > best.points) {
+      best = {
+        slope: avg,
+        points: points.length,
+        source: `measured context baseline profile (${points.length} points, ${(spread * 100).toFixed(1)}% spread, shared noise floor ${sharedThresholdMib} MiB)`,
+      };
+    }
+  }
+  return best ? { slopeMibPer1k: best.slope, source: best.source } : { slopeMibPer1k: null, source: null };
+}
+
 function recommendationFor(
   row: Record<string, unknown>,
   resourceFit: ResourceFit,
@@ -216,10 +305,11 @@ export function deriveMemoryPolicies(
 
   for (const group of groups.values()) {
     const isMoe = group.some((row) => row.sweep === "moe-cpu");
+    const contextGrowth = measuredContextGrowth(group, sharedThresholdMib);
     const cleanLoads = group
       .filter((row) => row.ok === true && (row.workload_kind ?? "baseline") === "baseline"
         && row.sweep === "context" && (n(row.shared_peak_mib) ?? 0) <= sharedThresholdMib)
-      .map((row) => ({ tokens: ctx(row), memory: n(row.vram_peak_mib) }))
+      .map((row) => ({ tokens: contextTokens(row), memory: memoryPressureMib(row) }))
       .filter((p): p is { tokens: number; memory: number } => p.tokens !== null && p.memory !== null)
       .sort((a, b) => a.tokens - b.tokens);
 
@@ -266,6 +356,22 @@ export function deriveMemoryPolicies(
       const pressureRatio = availableBudget && availableBudget > 0 && runPeak !== null
         ? runPeak / availableBudget
         : null;
+      const headroomToRunBudget = availableBudget !== null && runPeak !== null
+        ? Math.max(0, availableBudget - runPeak)
+        : null;
+      const rowContext = contextTokens(row);
+      const nextContext = rowContext !== null
+        ? group
+          .map((candidate) => contextTokens(candidate))
+          .filter((tokens): tokens is number => tokens !== null && tokens > rowContext)
+          .sort((a, b) => a - b)[0] ?? null
+        : null;
+      const nextContextCost = contextGrowth.slopeMibPer1k !== null && rowContext !== null && nextContext !== null
+        ? ((nextContext - rowContext) / 1024) * contextGrowth.slopeMibPer1k
+        : null;
+      const nextContextRisk = nextContextCost === null || headroomToRunBudget === null
+        ? "unknown"
+        : nextContextCost - headroomToRunBudget > sharedThresholdMib ? "imminent" : "ok";
       const saturation = vramTotalMib > 0 ? (n(row.vram_peak_mib) ?? 0) / vramTotalMib : 0;
       let state: MemoryState = saturation >= 0.92 ? "saturated" : "dedicated";
       let reason = state === "saturated"
@@ -292,13 +398,13 @@ export function deriveMemoryPolicies(
         residency = "memory-failed";
         residencyReason = "The configuration failed during load or execution with a memory-related error.";
       } else if (isMixedExpected(row)) {
-        residency = pressureRatio !== null && pressureRatio >= vramPressureThreshold ? "mixed-pressure" : "mixed-expected";
+        residency = shared > sharedThresholdMib ? "mixed-pressure" : "mixed-expected";
         residencyReason = residency === "mixed-pressure"
-          ? "The run intentionally mixes GPU and host/offloaded memory and dedicated VRAM is close to the configured run budget."
+          ? "The run intentionally mixes GPU and host/offloaded memory, with significant shared-memory pressure observed."
           : "The run intentionally mixes GPU and host/offloaded memory; shared/RAM use is expected for this strategy.";
       } else if (shared <= 0 && pressureRatio !== null && pressureRatio >= vramPressureThreshold) {
         residency = "vram-pressure";
-        residencyReason = "The run stayed in dedicated VRAM, but used at least 90% of the available VRAM run budget.";
+        residencyReason = "The run stayed in dedicated VRAM, but used a high share of the configured VRAM run budget.";
       } else if (shared <= 0) {
         residency = "vram-only";
         residencyReason = "The run stayed within dedicated VRAM with no significant shared allocation.";
@@ -326,6 +432,12 @@ export function deriveMemoryPolicies(
         memory_state_reason: reason,
         estimated_cliff_tokens: estimatedCliff,
         cliff_degradation_pct: cliffDegradationPct,
+        context_growth_mib_per_1k: roundOne(contextGrowth.slopeMibPer1k),
+        context_growth_confidence: contextGrowth.slopeMibPer1k === null ? "unavailable" : "measured",
+        context_growth_source: contextGrowth.source,
+        next_context_step_headroom_mib: roundOne(headroomToRunBudget),
+        next_context_step_cost_mib: roundOne(nextContextCost),
+        next_context_step_risk: nextContextRisk,
         residency,
         residency_reason: residencyReason,
         vram_available_for_run_mib: availableBudget,

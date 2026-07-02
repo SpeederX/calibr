@@ -16,6 +16,27 @@ test("shared growth without KV-fill is risk, not confirmed degradation", () => {
   assert.ok(policy.estimated_cliff_tokens > 65536);
 });
 
+test("measures context growth from dedicated plus shared memory pressure", () => {
+  const policies = deriveMemoryPolicies(base, 8192);
+  const policy = policies.get("b");
+  assert.equal(policy.context_growth_confidence, "measured");
+  assert.ok(policy.context_growth_mib_per_1k > 23);
+  assert.ok(policy.context_growth_mib_per_1k < 24);
+  assert.ok(policy.next_context_step_cost_mib > 1450);
+  assert.equal(policy.next_context_step_risk, "ok");
+});
+
+test("does not predict next context risk without comparable sweep data", () => {
+  const rows = [
+    { id: "one", model: "Q", variant: "9B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 32768", vram_peak_mib: 6200, shared_peak_mib: 100 },
+    { id: "two", model: "Q", variant: "9B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 65536", vram_peak_mib: 6900, shared_peak_mib: 150 },
+  ];
+  const policy = deriveMemoryPolicies(rows, 8192).get("one");
+  assert.equal(policy.context_growth_confidence, "unavailable");
+  assert.equal(policy.context_growth_mib_per_1k, null);
+  assert.equal(policy.next_context_step_risk, "unknown");
+});
+
 test("confirms degradation only when KV-fill crosses the cliff with shared allocation", () => {
   const fills = [
     { id: "f1", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 32000, eval_tps: 40, shared_peak_mib: 100 },
@@ -34,7 +55,7 @@ test("keeps MoE shared allocation ambiguous", () => {
     ok: true, vram_peak_mib: 7000, shared_peak_mib: 2000,
   }], 8192).get("m");
   assert.equal(policy.memory_state, "moe_shared_ambiguous");
-  assert.equal(policy.residency, "mixed-expected");
+  assert.equal(policy.residency, "mixed-pressure");
 });
 
 test("uses safety budget minus baseline for VRAM pressure", () => {

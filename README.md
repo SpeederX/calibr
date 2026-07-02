@@ -222,6 +222,12 @@ shared spill. On AMD/Linux, GTT via `radeontop` feeds the same
 `shared_peak_mib` signal when available. NVIDIA/Linux usually fails cleanly
 instead of silently spilling.
 
+When a run scope collected enough comparable context points, calibr can also
+show predictive context-risk fields. These are separate from observed safety:
+observed safety comes from the run that actually happened; next-step/cliff
+predictions require measured context-growth data for the same model/KV/offload
+profile and remain unknown when that sweep data is missing.
+
 The report also records RAM, VRAM/shared memory, GPU power, temperature,
 utilization, headroom, and load/throughput fields. New full-metrics runs retain
 a per-run timeline covering warm-up, streaming prefill, reasoning/answer

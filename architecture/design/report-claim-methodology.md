@@ -205,9 +205,14 @@ light-fit -> comfortable -> loaded -> max-usage -> stretch
   max-usage.
 - `max-usage`: uses most of the machine but still has an explainable safety
   margin.
-- `stretch`: runs at or beyond the practical resource edge, such as very high
-  VRAM pressure, high shared-memory pressure, or high RAM pressure for the
-  model's architecture.
+- `stretch`: runs at or beyond the practical resource edge, based on observed
+  evidence such as high shared-memory pressure, spill-risk / spill-confirmed
+  residency, mixed-pressure, or architecture-specific RAM pressure.
+
+High VRAM fill ratio alone is not enough to call a run `stretch`. A dense run
+can be at very high dedicated-VRAM utilization and remain a healthy
+`max-usage` candidate when shared memory stays near the noise floor and
+throughput remains stable.
 
 For dense CUDA runs, VRAM pressure is the primary input because dedicated VRAM
 is usually the first practical bottleneck. For MoE and other RAM-assisted
@@ -233,12 +238,17 @@ Resource fit says how much of the machine is loaded. Residency says whether
 the run is operating in an intended memory regime or paying an unintended
 transfer/paging cost.
 
+Residency is an observed/present-tense classification. It uses what the run
+actually measured: dedicated VRAM, shared memory, RAM, throughput, spread, and
+failure state. Predictive claims about a future context step are separate and
+require a measured context-growth slope.
+
 Initial residency states:
 
 - `vram-only`: dense/context-only run stayed within dedicated VRAM, below the
   pressure threshold.
 - `vram-pressure`: dense/context-only run stayed within dedicated VRAM but used
-  at least 90% of the available VRAM run budget.
+  a high share of the available VRAM run budget.
 - `shared-allocated`: shared memory grew above the configured significance
   threshold, but correlated throughput degradation was not confirmed.
 - `spill-risk`: shared memory grew above threshold and KV-fill validation is
@@ -247,7 +257,7 @@ Initial residency states:
   correlated across the estimated cliff.
 - `mixed-expected`: MoE, CPU expert, or partial-offload run where RAM/shared
   memory is part of the intended strategy.
-- `mixed-pressure`: mixed/offload run close to the available VRAM run budget.
+- `mixed-pressure`: mixed/offload run with significant shared-memory pressure.
 - `memory-failed`: load or execution failed with a memory-related cause.
 
 Available VRAM run budget:
@@ -255,8 +265,13 @@ Available VRAM run budget:
 ```text
 vram_available_for_run = vram_safety_budget_mib - vram_baseline_mib
 vram_pressure_ratio    = vram_run_peak_mib / vram_available_for_run
-vram-pressure          = vram_pressure_ratio >= 0.90
 ```
+
+`vram_pressure_ratio` is a descriptive fill signal. It is useful for display
+and for saying that a run is heavily loaded, but it is not proof of spill and
+must not be the only reason a run becomes `stretch`. `stretch` needs observed
+pressure evidence such as significant shared memory, spill-risk /
+spill-confirmed residency, mixed-pressure, or measured degradation.
 
 For dense/context-only runs, RAM is not part of the normal residency decision
 unless shared memory rises. For MoE and explicit partial-offload runs, mixed
@@ -286,6 +301,66 @@ spill/paging pressure.
 Existing VRAM-safety thresholds can remain useful as anticipatory warnings, but
 they should be treated as policy heuristics rather than the source of truth for
 confirmed spill.
+
+### Observed vs predictive memory claims
+
+The report must keep present-tense observations separate from future-tense
+predictions:
+
+```text
+observed / present:
+  this run used X VRAM, Y shared memory, Z RAM, and reached this throughput
+
+predictive / future:
+  the next context/KV step is likely to hit the memory wall
+```
+
+Observed claims are always available for a completed run. Predictive claims are
+available only when calibr has a comparable context-growth slope:
+
+```text
+context_growth_mib_per_1k =
+  delta(run dedicated VRAM + shared allocation) / delta(context_tokens / 1024)
+```
+
+The slope is measured only from comparable rows:
+
+- same model and variant;
+- same K/V cache profile;
+- same parallelism;
+- same offload / MoE regime;
+- baseline context rows where context is the changing dimension.
+
+Use `run dedicated VRAM + shared allocation` rather than dedicated VRAM alone.
+Once WDDM spill starts, dedicated VRAM can flatten while shared memory carries
+the additional KV/context allocation.
+
+Prediction policy:
+
+```text
+measured slope          -> allowed for next-step/cliff prediction
+cached measured slope   -> allowed only for the same profile key
+cross-model estimate    -> not allowed for report claims
+missing slope           -> prediction is unknown
+```
+
+Do not infer a slope from a similar architecture or model size for normal
+report claims. A cross-model estimate can be used only as an explicitly
+speculative planning probe, and should be treated like a conservative unknown
+in user-facing reporting.
+
+This distinction keeps `spill-risk` and `spill-imminent` from collapsing:
+
+```text
+spill-risk      = shared memory grew now; validation is missing or incomplete
+spill-imminent  = the next step is predicted to cross the wall from measured
+                  slope + current absolute headroom
+```
+
+The first is observed. The second is predictive and may be unavailable. For
+next-step risk, the estimated overflow should exceed the configured
+shared-memory significance threshold; a tiny predicted overflow is not enough
+to claim meaningful spill risk.
 
 Grounding examples from the local RTX 2070 data:
 

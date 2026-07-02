@@ -15,6 +15,28 @@ classified Tier A and then page hard at runtime (see
 
 ## Approach
 
+The historical percentage heuristic below remains useful as an early planning
+guardrail, but it should not be treated as a portable physical boundary. A
+fixed percentage reserves a margin that scales with the GPU size, while the
+next allocation event that causes spill is usually model/workload-sized:
+another context block, another layer, or an allocator transient. A 10% reserve
+on 4 GB and a 10% reserve on 96 GB are not equivalent physical margins.
+
+Preferred future shape for context planning:
+
+```text
+available_for_run = measured/system VRAM budget - pre-run baseline
+headroom_mib      = available_for_run - run_dedicated_vram
+next_step_cost    = measured_context_growth_mib_per_1k * next_ctx_delta / 1024
+risk              = next_step_cost - headroom_mib > shared_significance_threshold
+```
+
+`measured_context_growth_mib_per_1k` must come from the same model/variant/KV
+profile/parallel/offload regime, or from a cached measurement of that same
+profile. Do not use a similar-model architectural estimate for report claims.
+If no slope exists, the prediction is unknown and planning should fall back to a
+conservative probe.
+
 ```
 vram_safety_budget_mib = vram_total_mib × vram_safety_budget_pct
 needed_for_tier_A      = model_size + mmproj_size + overhead_mib
@@ -43,6 +65,9 @@ check entirely and go straight to Tier B with a `--n-cpu-moe` sweep.
   (Mamba, Phi) might draw less or more overhead.
 - `overhead_mib` is one number. A per-architecture override could shave a
   few percent off the budget for known-lean families.
+- Percentage reserves do not scale cleanly across hardware. Fixed OS/driver
+  baseline and allocator noise are absolute MiB-scale effects, while percentage
+  margins scale with installed VRAM.
 
 ## Takeaway (empirical, RTX 2070, Qwen3.5)
 

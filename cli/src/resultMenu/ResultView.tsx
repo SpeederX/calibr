@@ -309,6 +309,14 @@ function DetailView({
             </Text>
           )}
           {sel.residency_reason && <Text dimColor>{sel.residency_reason}</Text>}
+          {sel.context_growth_confidence === "measured" && (
+            <Text>
+              <Text dimColor>context growth: </Text>{sel.context_growth_mib_per_1k ?? "â€”"} MiB/1k
+              {sel.next_context_step_cost_mib != null ? ` Â· next step ${sel.next_context_step_cost_mib} MiB` : ""}
+              {sel.next_context_step_headroom_mib != null ? ` Â· headroom ${sel.next_context_step_headroom_mib} MiB` : ""}
+              {sel.next_context_step_risk ? ` Â· ${sel.next_context_step_risk}` : ""}
+            </Text>
+          )}
           {sel.recommendation && (
             <Text>
               <Text dimColor>recommendation: </Text>{sel.recommendation}

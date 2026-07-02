@@ -154,11 +154,34 @@ Planning heuristic based on installed VRAM, configured safety percentage, and
 estimated non-weight overhead. It narrows candidate configs; measured fit and
 spill determine actual safety.
 
+The safety budget is not proof that a measured run is safe, nor is a fixed
+percentage portable across hardware sizes. A fixed OS/driver baseline has a
+large effect on small GPUs and a tiny effect on large GPUs. Future planning
+should prefer measured absolute headroom and measured context-growth cost when
+those values are available.
+
 ### VRAM available for run
 
 `VRAM safety budget - VRAM baseline`. This is the budget calibr uses when
-classifying whether a measured run is close to the practical VRAM wall. The
-initial pressure threshold is 90% of this value.
+reporting how much of the configured run budget was consumed. This ratio is a
+descriptive pressure signal, not proof of spill and not a universal hardware
+boundary.
+
+### Context growth slope
+
+Measured memory growth per 1k context tokens for comparable context-sweep
+points:
+
+```text
+context_growth_mib_per_1k =
+  delta(run dedicated VRAM + shared allocation) / delta(context_tokens / 1024)
+```
+
+It is only valid when the points use the same model, variant, KV-cache profile,
+parallelism, and offload/MoE regime. It may be used to predict whether the next
+context step is likely to hit the wall. If no comparable sweep exists, the
+predictive fields are unavailable; calibr must not infer them from a similar
+model.
 
 ### Residency
 
@@ -168,10 +191,10 @@ hardware counter.
 
 Current states:
 
-- **vram-only** — dense/context-only run stayed within dedicated VRAM, below
-  the pressure threshold.
+- **vram-only** — dense/context-only run stayed within dedicated VRAM, without
+  significant shared allocation.
 - **vram-pressure** — dense/context-only run stayed within dedicated VRAM but
-  used at least 90% of `VRAM available for run`.
+  consumed a high share of the available VRAM run budget.
 - **shared-allocated** — shared memory grew above the configured significance
   threshold, but correlated throughput degradation was not confirmed.
 - **spill-risk** — shared memory grew above threshold and KV-fill validation is
@@ -180,7 +203,8 @@ Current states:
   correlated across the estimated cliff.
 - **mixed-expected** — MoE, CPU expert, or partial-offload run where RAM/shared
   memory is part of the intended strategy.
-- **mixed-pressure** — mixed/offload run close to the VRAM run budget.
+- **mixed-pressure** — mixed/offload run with significant shared-memory
+  pressure.
 - **memory-failed** — load or execution failed with a memory-related cause.
 
 ### Resource fit
@@ -195,12 +219,23 @@ The initial numeric anchor uses `VRAM run / VRAM available for run`:
 - `< 25%`: `light-fit`
 - `25-40%`: `comfortable`
 - `40-80%`: `loaded`
-- `80-95%`: `max-usage`
-- `>= 95%`: `stretch`
+- `>= 80%`: `max-usage`
+
+`stretch` is evidence-based rather than ratio-only. Shared-memory pressure,
+spill-risk/spill-confirmed residency, or mixed-pressure can raise the bucket to
+`stretch`. A high VRAM ratio alone describes a heavily loaded run, not
+confirmed spill.
 
 Shared-memory pressure can raise the bucket. MoE and explicit offload are
 classified as mixed residency first, then resource fit is interpreted as a
 mixed CPU/GPU regime rather than dense spill by default.
+
+Observed and predictive claims are separate:
+
+- observed/present claims use counters from the run: VRAM, shared memory, RAM,
+  throughput, spread, and failures;
+- predictive/future claims such as next-step risk or estimated cliff require a
+  measured context-growth slope from comparable points, or remain unknown.
 
 ### Usability
 

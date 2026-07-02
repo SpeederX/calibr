@@ -558,6 +558,12 @@ export interface Result {
   residency_reason?: string | null;
   vram_available_for_run_mib?: number | null;
   vram_pressure_ratio?: number | null;
+  context_growth_mib_per_1k?: number | null;
+  context_growth_confidence?: "measured" | "unavailable" | string | null;
+  context_growth_source?: string | null;
+  next_context_step_headroom_mib?: number | null;
+  next_context_step_cost_mib?: number | null;
+  next_context_step_risk?: "ok" | "imminent" | "unknown" | string | null;
   resource_fit?: string | null;
   usability?: string | null;
   degradation?: string | null;

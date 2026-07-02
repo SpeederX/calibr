@@ -357,6 +357,53 @@ confirmed spill only after the configured confirmation threshold. For
 it remains diagnostic and affects fit only when llama.cpp explicitly reports
 a fit failure. Throughput degradation remains the empirical cost signal.
 
+### `vram_available_for_run_mib` and `vram_pressure_ratio`
+
+`vram_available_for_run_mib` is the configured VRAM run budget after subtracting
+the pre-run baseline:
+
+```text
+vram_available_for_run_mib = vram_safety_budget_mib - vram_baseline_mib
+vram_pressure_ratio = VRAM run / vram_available_for_run_mib
+```
+
+The ratio is descriptive. It tells how much of the configured run budget was
+used, but it is not proof of spill and does not by itself make a run `stretch`.
+Observed shared-memory growth and throughput behavior carry the stronger spill
+claim.
+
+### `context_growth_mib_per_1k`
+
+Measured memory growth per 1k context tokens, derived only when calibr has at
+least three comparable context-sweep points for the same model, variant,
+K/V-cache profile, parallelism, and offload/MoE regime:
+
+```text
+context_growth_mib_per_1k =
+  delta(VRAM run + shared_peak_mib) / delta(context_tokens / 1024)
+```
+
+The field is `null` when the current benchmark scope did not collect enough
+comparable points. calibr does not infer this value from similar models for
+normal report claims.
+
+### `next_context_step_risk`
+
+Predictive field derived from measured context growth, current dedicated VRAM
+headroom, and the next available context point in the same measured profile:
+
+```text
+next_context_step_cost_mib =
+  context_growth_mib_per_1k * next_context_delta / 1024
+
+next_context_step_risk = imminent
+  when next_context_step_cost_mib - next_context_step_headroom_mib
+       exceeds the shared-memory significance threshold
+```
+
+Values are `ok`, `imminent`, or `unknown`. `unknown` means the slope or next
+context point is unavailable; it is not a hidden estimate.
+
 ### `ram_used_peak_mib`
 
 Peak reduction in available system RAM:
