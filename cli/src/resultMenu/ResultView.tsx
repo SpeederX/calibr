@@ -317,6 +317,7 @@ function DetailView({
               {sel.next_context_step_risk ? ` Â· ${sel.next_context_step_risk}` : ""}
             </Text>
           )}
+          {sel.next_context_step_reason && <Text dimColor>{sel.next_context_step_reason}</Text>}
           {sel.recommendation && (
             <Text>
               <Text dimColor>recommendation: </Text>{sel.recommendation}

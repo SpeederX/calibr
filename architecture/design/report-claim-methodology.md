@@ -362,6 +362,12 @@ next-step risk, the estimated overflow should exceed the configured
 shared-memory significance threshold; a tiny predicted overflow is not enough
 to claim meaningful spill risk.
 
+`unknown` and `not-applicable` must remain distinct:
+
+- `unknown`: calibr lacks a comparable measured next context step or slope;
+- `not-applicable`: the run is already at the model's declared maximum context,
+  so no next context step exists.
+
 Grounding examples from the local RTX 2070 data:
 
 - `Qwen 9B @ 65k`: VRAM-saturated, little shared growth, stable throughput.

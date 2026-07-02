@@ -401,8 +401,16 @@ next_context_step_risk = imminent
        exceeds the shared-memory significance threshold
 ```
 
-Values are `ok`, `imminent`, or `unknown`. `unknown` means the slope or next
-context point is unavailable; it is not a hidden estimate.
+Values are `ok`, `imminent`, `unknown`, or `not-applicable`.
+
+- `ok`: the measured next context step is not predicted to create significant
+  shared-memory pressure.
+- `imminent`: the measured next context step is predicted to cross the
+  significant shared-memory threshold.
+- `unknown`: the slope or next context point is unavailable; it is not a hidden
+  estimate.
+- `not-applicable`: the run is already at the model's declared maximum context,
+  so there is no next context step to predict.
 
 ### `ram_used_peak_mib`
 

@@ -37,7 +37,8 @@ export interface MemoryPolicyFields {
   context_growth_source: string | null;
   next_context_step_headroom_mib: number | null;
   next_context_step_cost_mib: number | null;
-  next_context_step_risk: "ok" | "imminent" | "unknown";
+  next_context_step_risk: "ok" | "imminent" | "unknown" | "not-applicable";
+  next_context_step_reason: string | null;
   residency: ResidencyState;
   residency_reason: string;
   vram_available_for_run_mib: number | null;
@@ -360,6 +361,7 @@ export function deriveMemoryPolicies(
         ? Math.max(0, availableBudget - runPeak)
         : null;
       const rowContext = contextTokens(row);
+      const modelMaxContext = n(row.gguf_context_length);
       const nextContext = rowContext !== null
         ? group
           .map((candidate) => contextTokens(candidate))
@@ -369,9 +371,19 @@ export function deriveMemoryPolicies(
       const nextContextCost = contextGrowth.slopeMibPer1k !== null && rowContext !== null && nextContext !== null
         ? ((nextContext - rowContext) / 1024) * contextGrowth.slopeMibPer1k
         : null;
-      const nextContextRisk = nextContextCost === null || headroomToRunBudget === null
-        ? "unknown"
-        : nextContextCost - headroomToRunBudget > sharedThresholdMib ? "imminent" : "ok";
+      const atModelMaxContext = rowContext !== null && modelMaxContext !== null && rowContext >= modelMaxContext;
+      const nextContextRisk = atModelMaxContext
+        ? "not-applicable"
+        : nextContextCost === null || headroomToRunBudget === null
+          ? "unknown"
+          : nextContextCost - headroomToRunBudget > sharedThresholdMib ? "imminent" : "ok";
+      const nextContextReason = atModelMaxContext
+        ? "The run is already at the model's declared maximum context, so there is no next context step to predict."
+        : nextContextRisk === "unknown"
+          ? "No comparable measured next context step is available for this profile."
+          : nextContextRisk === "imminent"
+            ? "The measured context-growth slope predicts significant shared-memory pressure at the next context step."
+            : "The measured context-growth slope does not predict significant shared-memory pressure at the next context step.";
       const saturation = vramTotalMib > 0 ? (n(row.vram_peak_mib) ?? 0) / vramTotalMib : 0;
       let state: MemoryState = saturation >= 0.92 ? "saturated" : "dedicated";
       let reason = state === "saturated"
@@ -438,6 +450,7 @@ export function deriveMemoryPolicies(
         next_context_step_headroom_mib: roundOne(headroomToRunBudget),
         next_context_step_cost_mib: roundOne(nextContextCost),
         next_context_step_risk: nextContextRisk,
+        next_context_step_reason: nextContextReason,
         residency,
         residency_reason: residencyReason,
         vram_available_for_run_mib: availableBudget,

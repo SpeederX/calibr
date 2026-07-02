@@ -37,6 +37,18 @@ test("does not predict next context risk without comparable sweep data", () => {
   assert.equal(policy.next_context_step_risk, "unknown");
 });
 
+test("marks next context risk as not applicable at model max context", () => {
+  const rows = [
+    { id: "a", model: "G", variant: "E4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 16384", gguf_context_length: 131072, vram_peak_mib: 4200, shared_peak_mib: 100 },
+    { id: "b", model: "G", variant: "E4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 32768", gguf_context_length: 131072, vram_peak_mib: 4400, shared_peak_mib: 120 },
+    { id: "c", model: "G", variant: "E4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 131072", gguf_context_length: 131072, vram_peak_mib: 5600, shared_peak_mib: 200 },
+  ];
+  const policy = deriveMemoryPolicies(rows, 8192).get("c");
+  assert.equal(policy.context_growth_confidence, "measured");
+  assert.equal(policy.next_context_step_risk, "not-applicable");
+  assert.match(policy.next_context_step_reason, /maximum context/);
+});
+
 test("confirms degradation only when KV-fill crosses the cliff with shared allocation", () => {
   const fills = [
     { id: "f1", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 32000, eval_tps: 40, shared_peak_mib: 100 },

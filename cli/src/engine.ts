@@ -563,7 +563,8 @@ export interface Result {
   context_growth_source?: string | null;
   next_context_step_headroom_mib?: number | null;
   next_context_step_cost_mib?: number | null;
-  next_context_step_risk?: "ok" | "imminent" | "unknown" | string | null;
+  next_context_step_risk?: "ok" | "imminent" | "unknown" | "not-applicable" | string | null;
+  next_context_step_reason?: string | null;
   resource_fit?: string | null;
   usability?: string | null;
   degradation?: string | null;

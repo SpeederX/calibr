@@ -236,6 +236,8 @@ Observed and predictive claims are separate:
   throughput, spread, and failures;
 - predictive/future claims such as next-step risk or estimated cliff require a
   measured context-growth slope from comparable points, or remain unknown.
+  If the run is already at the model's declared maximum context, next-step risk
+  is `not-applicable` rather than `ok` or `unknown`.
 
 ### Usability
 
