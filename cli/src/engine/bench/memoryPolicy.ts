@@ -325,25 +325,29 @@ export function deriveMemoryPolicies(
     const fills = group
       .filter((row) => row.ok === true && row.workload_kind === "kv-fill")
       .map((row) => ({
+        id: String(row.id ?? ""),
         tokens: n(row.kv_fill_cached_tokens) ?? n(row.kv_fill_target_tokens),
         eval: n(row.eval_tps),
         shared: n(row.shared_peak_mib) ?? 0,
       }))
-      .filter((p): p is { tokens: number; eval: number; shared: number } => p.tokens !== null && p.eval !== null)
+      .filter((p): p is { id: string; tokens: number; eval: number; shared: number } => p.tokens !== null && p.eval !== null)
       .sort((a, b) => a.tokens - b.tokens);
 
-    let degradation: number | null = null;
-    let correlated = false;
+    const degradationById = new Map<string, { pct: number; correlated: boolean }>();
     if (estimatedCliff !== null) {
-      const before = fills.filter((point) => point.tokens < estimatedCliff);
-      const after = fills.find((point) => point.tokens >= estimatedCliff);
-      if (before.length >= 2 && after) {
+      const afterCliff = fills.filter((point) => point.tokens >= estimatedCliff);
+      for (const after of afterCliff) {
+        const before = fills.filter((point) => point.tokens < after.tokens && point.tokens < estimatedCliff);
+        if (before.length < 2) continue;
         const a = before.at(-2)!;
         const b = before.at(-1)!;
         const cleanSlope = (b.eval - a.eval) / Math.max(1, b.tokens - a.tokens);
         const expected = Math.max(0.001, b.eval + cleanSlope * (after.tokens - b.tokens));
-        degradation = Math.max(0, (expected - after.eval) / expected);
-        correlated = after.shared > sharedThresholdMib && degradation > degradationThreshold;
+        const degradation = Math.max(0, (expected - after.eval) / expected);
+        degradationById.set(after.id, {
+          pct: degradation,
+          correlated: after.shared > sharedThresholdMib && degradation > degradationThreshold,
+        });
       }
     }
 
@@ -389,6 +393,8 @@ export function deriveMemoryPolicies(
       let reason = state === "saturated"
         ? "Dedicated VRAM is near capacity; no significant shared allocation was observed."
         : "The measured allocation remained in dedicated VRAM.";
+      const rowDegradation = degradationById.get(String(row.id ?? "")) ?? null;
+      const correlated = rowDegradation?.correlated === true;
       if (shared > 0 && shared <= sharedThresholdMib) {
         state = "shared_allocated";
         reason = "Shared allocation increased, but stayed below the configured significance threshold.";
@@ -433,7 +439,7 @@ export function deriveMemoryPolicies(
         residency = "shared-allocated";
         residencyReason = "Shared allocation exceeded the significance threshold, but correlated degradation was not confirmed.";
       }
-      const cliffDegradationPct = degradation === null ? null : Math.round(degradation * 1000) / 10;
+      const cliffDegradationPct = rowDegradation === null ? null : Math.round(rowDegradation.pct * 1000) / 10;
       const resourceFit = resourceFitFromPressure(pressureRatio, residency, shared, sharedThresholdMib);
       const usability = usabilityFromEval(row);
       const degradationLabel = degradationBand(cliffDegradationPct);

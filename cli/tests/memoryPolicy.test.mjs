@@ -55,7 +55,14 @@ test("confirms degradation only when KV-fill crosses the cliff with shared alloc
     { id: "f2", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 65000, eval_tps: 35, shared_peak_mib: 150 },
     { id: "f3", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 140000, eval_tps: 12, shared_peak_mib: 900 },
   ];
-  const policy = deriveMemoryPolicies([...base, ...fills], 8192).get("c");
+  const policies = deriveMemoryPolicies([...base, ...fills], 8192);
+  const baselinePolicy = policies.get("c");
+  assert.equal(baselinePolicy.memory_state, "spill_risk");
+  assert.equal(baselinePolicy.residency, "shared-allocated");
+  assert.equal(baselinePolicy.degradation, "unknown");
+  assert.equal(baselinePolicy.cliff_degradation_pct, null);
+
+  const policy = policies.get("f3");
   assert.equal(policy.memory_state, "spill_correlated_degradation");
   assert.equal(policy.residency, "spill-confirmed");
   assert.ok(policy.cliff_degradation_pct > 20);

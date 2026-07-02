@@ -542,8 +542,9 @@ and a minimum-sample rule.
 Attribution is per row, not per model:
 
 ```text
-rows at/beyond the estimated cliff -> carry the measured cliff degradation
-rows below the estimated cliff    -> degradation unknown unless separately
+diagnostic KV-fill rows at/beyond the estimated cliff
+                                  -> carry the measured cliff degradation
+all other rows                    -> degradation unknown unless separately
                                      measured
 ```
 
