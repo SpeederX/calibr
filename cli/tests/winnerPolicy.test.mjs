@@ -85,3 +85,20 @@ test("explicit row roles control winner eligibility", () => {
   ], "speed");
   assert.equal(winners.m.id, "candidate");
 });
+
+test("limited confidence only wins as an explicit fallback", () => {
+  const withReliable = groupWinners([
+    { id: "limited-fast", model: "m", ok: true, eval_tps: 100, measurement_confidence: "limited" },
+    { id: "reliable-slower", model: "m", ok: true, eval_tps: 50, measurement_confidence: "reliable" },
+  ], "speed");
+  assert.equal(withReliable.m.id, "reliable-slower");
+  assert.equal(withReliable.m._fallback, undefined);
+
+  const onlyLimited = groupWinners([
+    { id: "limited-fast", model: "m", ok: true, eval_tps: 100, measurement_confidence: "limited" },
+    { id: "limited-slow", model: "m", ok: true, eval_tps: 50, measurement_confidence: "limited" },
+    { id: "partial", model: "m", ok: true, eval_tps: 500, measurement_confidence: "partial" },
+  ], "speed");
+  assert.equal(onlyLimited.m.id, "limited-fast");
+  assert.equal(onlyLimited.m._fallback, true);
+});

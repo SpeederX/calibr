@@ -627,8 +627,25 @@ function isWinnerEligible(result) {
     return rowRole(result) === "candidate";
 }
 
+function measurementConfidence(result) {
+    return typeof result.measurement_confidence === "string"
+        ? result.measurement_confidence.trim().toLowerCase()
+        : "";
+}
+
+function isNormalWinnerEligible(result) {
+    if (!isWinnerEligible(result))
+        return false;
+    const confidence = measurementConfidence(result);
+    return confidence === "" || confidence === "reliable" || confidence === "noisy";
+}
+
+function isLimitedWinnerFallbackEligible(result) {
+    return isWinnerEligible(result) && measurementConfidence(result) === "limited";
+}
+
 function computeAnchors(results) {
-    const ok = results.filter((r) => r.ok && isWinnerEligible(r));
+    const ok = results.filter((r) => r.ok && isNormalWinnerEligible(r));
     const evalMax = Math.max(1, ...ok.map((r) => finiteNumber(r.eval_tps)));
     const effs = ok
         .filter((r) => finiteNumber(r.gpu_power_peak_w) > 0)
@@ -702,23 +719,43 @@ function isBetterWinner(candidate, current, profile, options = {}) {
 
 function groupWinners(results, profile, options = {}) {
     const byModel = {};
-    const fallbacks = {};
+    const normalFallbacks = {};
+    const limitedByModel = {};
+    const limitedFallbacks = {};
     for (const result of results) {
         if (!result.ok || !isWinnerEligible(result))
             continue;
         const model = String(result.model ?? result.id ?? "");
         if (!model)
             continue;
+        const normalEligible = isNormalWinnerEligible(result);
+        const limitedEligible = isLimitedWinnerFallbackEligible(result);
+        if (!normalEligible && !limitedEligible)
+            continue;
         const score = winnerScore(result, profile, options);
-        if (score > -Infinity && isBetterWinner(result, byModel[model], profile, options)) {
+        if (normalEligible && score > -Infinity && isBetterWinner(result, byModel[model], profile, options)) {
             byModel[model] = { ...result, _score: score };
         }
+        else if (limitedEligible && score > -Infinity && isBetterWinner(result, limitedByModel[model], profile, options)) {
+            limitedByModel[model] = { ...result, _score: score };
+        }
         const speedScore = winnerScore(result, "speed", options);
-        if (isBetterWinner(result, fallbacks[model], "speed", options)) {
-            fallbacks[model] = { ...result, _score: speedScore };
+        if (normalEligible && isBetterWinner(result, normalFallbacks[model], "speed", options)) {
+            normalFallbacks[model] = { ...result, _score: speedScore };
+        }
+        else if (limitedEligible && isBetterWinner(result, limitedFallbacks[model], "speed", options)) {
+            limitedFallbacks[model] = { ...result, _score: speedScore };
         }
     }
-    for (const [model, fallback] of Object.entries(fallbacks)) {
+    for (const [model, fallback] of Object.entries(normalFallbacks)) {
+        if (!byModel[model])
+            byModel[model] = { ...fallback, _fallback: true };
+    }
+    for (const [model, fallback] of Object.entries(limitedByModel)) {
+        if (!byModel[model])
+            byModel[model] = { ...fallback, _fallback: true };
+    }
+    for (const [model, fallback] of Object.entries(limitedFallbacks)) {
         if (!byModel[model])
             byModel[model] = { ...fallback, _fallback: true };
     }

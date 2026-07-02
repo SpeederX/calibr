@@ -17,6 +17,7 @@ export interface WinnerPolicyResult {
   control_kind?: string | null;
   row_role?: string | null;
   fair_control_target_id?: string | null;
+  measurement_confidence?: string | null;
   [key: string]: unknown;
 }
 
@@ -91,8 +92,24 @@ export function isWinnerEligible(result: WinnerPolicyResult): boolean {
   return rowRole(result) === "candidate";
 }
 
+export function measurementConfidence(result: WinnerPolicyResult): string {
+  return typeof result.measurement_confidence === "string"
+    ? result.measurement_confidence.trim().toLowerCase()
+    : "";
+}
+
+export function isNormalWinnerEligible(result: WinnerPolicyResult): boolean {
+  if (!isWinnerEligible(result)) return false;
+  const confidence = measurementConfidence(result);
+  return confidence === "" || confidence === "reliable" || confidence === "noisy";
+}
+
+export function isLimitedWinnerFallbackEligible(result: WinnerPolicyResult): boolean {
+  return isWinnerEligible(result) && measurementConfidence(result) === "limited";
+}
+
 export function computeAnchors(results: WinnerPolicyResult[]): WinnerPolicyAnchors {
-  const ok = results.filter((r) => r.ok && isWinnerEligible(r));
+  const ok = results.filter((r) => r.ok && isNormalWinnerEligible(r));
   const evalMax = Math.max(1, ...ok.map((r) => finiteNumber(r.eval_tps)));
   const effs = ok
     .filter((r) => finiteNumber(r.gpu_power_peak_w) > 0)
@@ -182,25 +199,41 @@ export function groupWinners<T extends WinnerPolicyResult>(
   options: WinnerPolicyOptions = {},
 ): Record<string, WinnerWithMeta<T>> {
   const byModel: Record<string, WinnerWithMeta<T>> = {};
-  const fallbacks: Record<string, WinnerWithMeta<T>> = {};
+  const normalFallbacks: Record<string, WinnerWithMeta<T>> = {};
+  const limitedByModel: Record<string, WinnerWithMeta<T>> = {};
+  const limitedFallbacks: Record<string, WinnerWithMeta<T>> = {};
 
   for (const result of results) {
     if (!result.ok || !isWinnerEligible(result)) continue;
     const model = String(result.model ?? result.id ?? "");
     if (!model) continue;
 
+    const normalEligible = isNormalWinnerEligible(result);
+    const limitedEligible = isLimitedWinnerFallbackEligible(result);
+    if (!normalEligible && !limitedEligible) continue;
+
     const score = winnerScore(result, profile, options);
-    if (score > -Infinity && isBetterWinner(result, byModel[model], profile, options)) {
+    if (normalEligible && score > -Infinity && isBetterWinner(result, byModel[model], profile, options)) {
       byModel[model] = { ...result, _score: score };
+    } else if (limitedEligible && score > -Infinity && isBetterWinner(result, limitedByModel[model], profile, options)) {
+      limitedByModel[model] = { ...result, _score: score };
     }
 
     const speedScore = winnerScore(result, "speed", options);
-    if (isBetterWinner(result, fallbacks[model], "speed", options)) {
-      fallbacks[model] = { ...result, _score: speedScore };
+    if (normalEligible && isBetterWinner(result, normalFallbacks[model], "speed", options)) {
+      normalFallbacks[model] = { ...result, _score: speedScore };
+    } else if (limitedEligible && isBetterWinner(result, limitedFallbacks[model], "speed", options)) {
+      limitedFallbacks[model] = { ...result, _score: speedScore };
     }
   }
 
-  for (const [model, fallback] of Object.entries(fallbacks)) {
+  for (const [model, fallback] of Object.entries(normalFallbacks)) {
+    if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
+  }
+  for (const [model, fallback] of Object.entries(limitedByModel)) {
+    if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
+  }
+  for (const [model, fallback] of Object.entries(limitedFallbacks)) {
     if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
   }
   return byModel;
@@ -214,6 +247,9 @@ export function createReportWinnerPolicySource(): string {
     isSafe,
     rowRole,
     isWinnerEligible,
+    measurementConfidence,
+    isNormalWinnerEligible,
+    isLimitedWinnerFallbackEligible,
     computeAnchors,
     winnerScore,
     lowerMemoryTieBreak,
