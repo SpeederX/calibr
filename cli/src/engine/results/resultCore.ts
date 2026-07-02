@@ -34,6 +34,13 @@ export interface BenchItem {
   model_path?: string;
   mmproj_path?: string | null;
   extra_args?: string;
+  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_policy_reason?: string | null;
+  nommap_required_mib?: number | null;
+  ram_available_before_load_mib?: number | null;
+  mmap_rescue_reason?: string | null;
+  mmap_rescue_alloc_bytes?: number | null;
+  mmap_original_extra_args?: string | null;
 }
 
 export interface BenchConfig {
@@ -123,6 +130,13 @@ export interface BenchRun {
   ram_baseline_mib?: number | null;
   ram_used_peak_mib?: number | null;
   disk_read_peak_mb_s?: number | null;
+  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_policy_reason?: string | null;
+  nommap_required_mib?: number | null;
+  ram_available_before_load_mib?: number | null;
+  mmap_rescue_reason?: string | null;
+  mmap_rescue_alloc_bytes?: number | null;
+  mmap_original_extra_args?: string | null;
   telemetry?: BenchTelemetryPoint[];
   failure?: import("../bench/failurePolicy.js").RuntimeFailure | null;
 }
@@ -157,7 +171,7 @@ export interface ResultCoreSession {
   llama_server_version?: string;
 }
 
-export const METRIC_SCHEMA_VERSION = 5;
+export const METRIC_SCHEMA_VERSION = 6;
 
 export const METRIC_GLOSSARY = {
   load_ms: "Process start to /v1/models readiness; model load plus backend initialization.",
@@ -549,6 +563,13 @@ export function aggregateBenchResult(payload: {
     model_path: item.model_path,
     mmproj_path: item.mmproj_path,
     extra_args: item.extra_args,
+    mmap_mode: item.mmap_mode ?? first.mmap_mode ?? null,
+    mmap_policy_reason: item.mmap_policy_reason ?? first.mmap_policy_reason ?? null,
+    nommap_required_mib: item.nommap_required_mib ?? first.nommap_required_mib ?? null,
+    ram_available_before_load_mib: item.ram_available_before_load_mib ?? first.ram_available_before_load_mib ?? null,
+    mmap_rescue_reason: item.mmap_rescue_reason ?? first.mmap_rescue_reason ?? null,
+    mmap_rescue_alloc_bytes: item.mmap_rescue_alloc_bytes ?? first.mmap_rescue_alloc_bytes ?? null,
+    mmap_original_extra_args: item.mmap_original_extra_args ?? first.mmap_original_extra_args ?? null,
     requested_context_size: argInt(extraArgs, ["--ctx-size", "-c"]),
     requested_cache_type_k: argValue(extraArgs, ["--cache-type-k", "-ctk"]),
     requested_cache_type_v: argValue(extraArgs, ["--cache-type-v", "-ctv"]),

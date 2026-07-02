@@ -36,6 +36,43 @@ auto parallelism, mmap behavior, or other llama.cpp defaults. It is useful for
 user intuition and value storytelling, but it is not necessarily a fair
 workload-equivalent baseline.
 
+### mmap policy and frontier load claims
+
+`mmap` is not a model-architecture property. It is a llama.cpp loading mode:
+with mmap enabled, GGUF tensors can remain file-backed and page in on demand;
+with `--no-mmap`, llama.cpp eagerly allocates host memory for the model. The
+same model can therefore load with mmap and fail with `--no-mmap`.
+
+calibr records mmap provenance on each result:
+
+- `no-mmap` — calibr intentionally requested eager host allocation;
+- `mmap-chosen` — calibr left mmap enabled before load because the model files
+  exceeded RAM currently available before load, or because base args already
+  allowed mmap;
+- `mmap-forced-after-oom` — calibr first tried `--no-mmap`, observed a load-time
+  host-allocation OOM, then retried the same config with mmap;
+- `unknown` — legacy or external result without provenance.
+
+The planning rule is deliberately empirical and absolute, not percentage-based:
+
+```text
+if model_total_size_mib + mmproj_size_mib > ram_available_before_load_mib:
+  choose mmap before load
+else:
+  try no-mmap; if load fails with host-allocation OOM, retry with mmap
+```
+
+The size check is only a pre-filter to avoid obviously impossible no-mmap
+loads. The authoritative signal is the observed load result. A frontier model
+that loads and generates with mmap must not be reported as "does not fit" just
+because a forced `--no-mmap` candidate failed. Such failures are non-comparable
+for frontier claims unless the claim explicitly says it is about no-mmap.
+
+`mmap_mode` also changes how RAM and disk telemetry should be read. With mmap,
+low process residency plus runtime disk I/O can indicate storage-bound paging;
+with `--no-mmap`, high private/working-set memory and host allocation OOM are
+expected failure modes.
+
 ### Fair comparison baseline
 
 Fair baseline answers:

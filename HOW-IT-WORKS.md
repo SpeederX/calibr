@@ -60,9 +60,10 @@ headless experiments, diagnostics, and resuming a specific artifact boundary.
      llama.cpp defaults that may choose the model's full context;
    - for MoE models, estimate expert tensor placement from GGUF metadata and
      load-probe an initial `--n-cpu-moe` allocation anchor;
-     for huge multi-shard MoE GGUFs, mmap is kept enabled even if the global
-     base args contain `--no-mmap`, avoiding very large host allocation
-     failures observed on frontier-sized shards;
+   - choose mmap/no-mmap empirically from absolute RAM, not from model class:
+     if model files plus projector exceed available RAM before load, keep mmap
+     enabled; otherwise `--no-mmap` may be tried, and a host-allocation load
+     OOM is rescued by retrying the same config with mmap;
    - for dense models, estimate an initial GPU-layer position from GGUF tensor
      storage, then run bounded load-only probes against the detected VRAM
      budget;

@@ -157,6 +157,46 @@ function splitArgs(value: string | undefined): string[] {
   return String(value ?? "").split(/\s+/).filter(Boolean);
 }
 
+function hasArg(value: string | undefined, flag: string): boolean {
+  return splitArgs(value).includes(flag);
+}
+
+function removeArg(value: string | undefined, flag: string): string {
+  return splitArgs(value).filter((arg) => arg !== flag).join(" ");
+}
+
+function hostAllocationBytes(stderr: string): number | null {
+  const matches = [...stderr.matchAll(/(?:failed to allocate|alloc(?:ate|ation).*?failed).*?size\s+(\d+)/gi)];
+  const values = matches
+    .map((match) => Number(match[1]))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  return values.length ? Math.max(...values) : null;
+}
+
+function shouldMmapRescue(item: BenchItem, run: BenchRun): boolean {
+  return hasArg(item.extra_args, "--no-mmap")
+    && run.failure?.cause === "load_oom"
+    && run.failure.phase === "load";
+}
+
+function mmapRescuePayload(
+  payload: BenchCoordinatorPayload,
+  failedRun: BenchRun,
+): BenchCoordinatorPayload {
+  const rescuedItem: BenchItem = {
+    ...payload.item,
+    extra_args: removeArg(payload.item.extra_args, "--no-mmap"),
+    mmap_mode: "mmap-forced-after-oom",
+    mmap_policy_reason: "no_mmap_load_oom_rescue",
+    mmap_rescue_reason: "host_allocation_failed",
+    mmap_rescue_alloc_bytes: typeof failedRun.mmap_rescue_alloc_bytes === "number"
+      ? failedRun.mmap_rescue_alloc_bytes
+      : null,
+    mmap_original_extra_args: payload.item.extra_args ?? "",
+  };
+  return { ...payload, item: rescuedItem };
+}
+
 function serverArgs(payload: BenchCoordinatorPayload, capabilities: LlamaCapabilities): string[] {
   const port = payload.cfg.bench?.port ?? 18080;
   const slotSavePath = join(dirname(payload.logFile), "slots");
@@ -343,6 +383,13 @@ async function runOne(
     ram_baseline_mib: ramBaseline,
     ram_used_peak_mib: 0,
     disk_read_peak_mb_s: 0,
+    mmap_mode: payload.item.mmap_mode ?? (hasArg(payload.item.extra_args, "--no-mmap") ? "no-mmap" : "unknown"),
+    mmap_policy_reason: payload.item.mmap_policy_reason ?? null,
+    nommap_required_mib: payload.item.nommap_required_mib ?? null,
+    ram_available_before_load_mib: payload.item.ram_available_before_load_mib ?? null,
+    mmap_rescue_reason: payload.item.mmap_rescue_reason ?? null,
+    mmap_rescue_alloc_bytes: payload.item.mmap_rescue_alloc_bytes ?? null,
+    mmap_original_extra_args: payload.item.mmap_original_extra_args ?? null,
     telemetry: [],
   };
 
@@ -525,6 +572,13 @@ async function runOne(
   appendFileSync(payload.logFile, `===== RUN ${runIndex} =====\n[CMD] ${executable} ${args.join(" ")}\n\n===== STDERR (run ${runIndex}) =====\n${stderr}\n`, "utf8");
   emit(payload.eventFile, "[phase] run_complete");
   const finalized = finalizeBenchRun({ run, stderr, cfg: payload.cfg });
+  if (hasArg(payload.item.extra_args, "--no-mmap")) {
+    const allocBytes = hostAllocationBytes(stderr);
+    if (allocBytes !== null) {
+      finalized.mmap_rescue_reason = "host_allocation_failed";
+      finalized.mmap_rescue_alloc_bytes = allocBytes;
+    }
+  }
   finalized.failure = classifyRuntimeFailure({
     ok: finalized.ok,
     ready: finalized.ready,
@@ -589,24 +643,44 @@ export async function runBenchCoordinator(
     }
     const count = Math.max(1, Math.trunc(payload.runs));
     const maxAttempts = 3;
+    let effectivePayload = payload;
     for (let i = 0; i < count; i++) {
       if (count > 1) emit(payload.eventFile, `  run ${i + 1}/${count}`);
       let completed = false;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         if (attempt > 1) emit(payload.eventFile, `  retry ${attempt}/${maxAttempts}`);
-        const run = await runOne(payload, i, capabilities, deps, attempt, maxAttempts);
+        const run = await runOne(effectivePayload, i, capabilities, deps, attempt, maxAttempts);
         attempts.push(run);
         if (run.ok === true) {
           runs.push(run);
           completed = true;
           break;
         }
+        if (shouldMmapRescue(effectivePayload.item, run)) {
+          emit(payload.eventFile, "  mmap rescue: no-mmap load OOM, retrying same config with mmap");
+          effectivePayload = mmapRescuePayload(effectivePayload, run);
+          const rescueRun = await runOne(effectivePayload, i, capabilities, deps, attempt, maxAttempts);
+          attempts.push(rescueRun);
+          if (rescueRun.ok === true) {
+            runs.push(rescueRun);
+            completed = true;
+            break;
+          }
+          return {
+            ok: false,
+            runs,
+            attempts,
+            result: failureResult(effectivePayload.item, effectivePayload.cfg, rescueRun, effectivePayload.session),
+            error: typeof rescueRun.error === "string" ? rescueRun.error : "benchmark run failed after mmap rescue",
+            failure: rescueRun.failure,
+          };
+        }
         if (!run.failure?.retryable || run.failure.retry_exhausted) {
           return {
             ok: false,
             runs,
             attempts,
-            result: failureResult(payload.item, payload.cfg, run, payload.session),
+            result: failureResult(effectivePayload.item, effectivePayload.cfg, run, effectivePayload.session),
             error: typeof run.error === "string" ? run.error : "benchmark run failed",
             failure: run.failure,
           };
@@ -625,10 +699,10 @@ export async function runBenchCoordinator(
       }
     }
     const result = aggregateBenchResult({
-      item: payload.item,
-      cfg: payload.cfg,
+      item: effectivePayload.item,
+      cfg: effectivePayload.cfg,
       runs,
-      session: payload.session,
+      session: effectivePayload.session,
     });
     result.failure_reason = null;
     return { ok: true, result, runs, attempts };

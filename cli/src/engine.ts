@@ -584,6 +584,13 @@ export interface Result {
   } | null;
   unsupported_architecture?: string | null;
   extra_args?: string;
+  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_policy_reason?: string | null;
+  nommap_required_mib?: number | null;
+  ram_available_before_load_mib?: number | null;
+  mmap_rescue_reason?: string | null;
+  mmap_rescue_alloc_bytes?: number | null;
+  mmap_original_extra_args?: string | null;
   timestamp?: string;
   run_started_at?: string | null;
   run_ended_at?: string | null;

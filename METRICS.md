@@ -412,6 +412,51 @@ Values are `ok`, `imminent`, `unknown`, or `not-applicable`.
 - `not-applicable`: the run is already at the model's declared maximum context,
   so there is no next context step to predict.
 
+### `mmap_mode`
+
+How calibr loaded the model with respect to llama.cpp mmap behavior:
+
+```text
+no-mmap                = calibr requested --no-mmap
+mmap-chosen           = calibr left mmap enabled before load
+mmap-forced-after-oom = --no-mmap failed at load with host allocation OOM,
+                         then calibr retried the same config with mmap
+unknown               = legacy/external result without provenance
+```
+
+`mmap_mode` is provenance, not a speed metric. It changes how RAM and disk
+metrics should be interpreted. With mmap enabled, model pages can remain
+file-backed and be faulted in on demand. With `--no-mmap`, llama.cpp tries to
+allocate host memory eagerly; huge models can fail at load even when they would
+generate slowly with mmap.
+
+Planning chooses mmap directly only when:
+
+```text
+model_total_size_mib + mmproj_size_mib > ram_available_before_load_mib
+```
+
+Otherwise calibr can try `--no-mmap`; if the observed load error is a host
+allocation OOM, it retries with mmap and records the rescue fields below.
+
+### `nommap_required_mib` and `ram_available_before_load_mib`
+
+Inputs used for mmap planning:
+
+```text
+nommap_required_mib = model_total_size_mib + mmproj_size_mib
+ram_available_before_load_mib = available system RAM before planning/load
+```
+
+These are absolute MiB values, not percentages.
+
+### `mmap_rescue_reason` and `mmap_rescue_alloc_bytes`
+
+Set when calibr rescues a `--no-mmap` load failure by retrying with mmap.
+`mmap_rescue_reason = host_allocation_failed` means llama.cpp failed during
+load while allocating host memory. `mmap_rescue_alloc_bytes` stores the largest
+allocation size parsed from llama-server stderr when available.
+
 ### `ram_used_peak_mib`
 
 Peak reduction in available system RAM:

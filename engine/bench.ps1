@@ -356,6 +356,13 @@ function New-AggregatedBenchResult {
         model_path      = $item.model_path
         mmproj_path     = $item.mmproj_path
         extra_args      = $item.extra_args
+        mmap_mode       = $item.mmap_mode
+        mmap_policy_reason = $item.mmap_policy_reason
+        nommap_required_mib = $item.nommap_required_mib
+        ram_available_before_load_mib = $item.ram_available_before_load_mib
+        mmap_rescue_reason = $item.mmap_rescue_reason
+        mmap_rescue_alloc_bytes = $item.mmap_rescue_alloc_bytes
+        mmap_original_extra_args = $item.mmap_original_extra_args
         requested_context_size = Get-BenchArgInt -Args $item.extra_args -Names @('--ctx-size', '-c')
         requested_cache_type_k = Get-BenchArgValue -Args $item.extra_args -Names @('--cache-type-k', '-ctk')
         requested_cache_type_v = Get-BenchArgValue -Args $item.extra_args -Names @('--cache-type-v', '-ctv')
@@ -1682,6 +1689,13 @@ function Invoke-OneBench {
                 model_path      = $item.model_path
                 mmproj_path     = $item.mmproj_path
                 extra_args      = $item.extra_args
+                mmap_mode       = $item.mmap_mode
+                mmap_policy_reason = $item.mmap_policy_reason
+                nommap_required_mib = $item.nommap_required_mib
+                ram_available_before_load_mib = $item.ram_available_before_load_mib
+                mmap_rescue_reason = $item.mmap_rescue_reason
+                mmap_rescue_alloc_bytes = $item.mmap_rescue_alloc_bytes
+                mmap_original_extra_args = $item.mmap_original_extra_args
                 vram_before_mib = $r.vram_before_mib
                 vram_peak_mib   = $r.vram_peak_mib
                 vram_baseline_mib = $r.vram_baseline_mib

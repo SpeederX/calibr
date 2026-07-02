@@ -73,6 +73,15 @@ function Test-MultiShardGguf {
     return $false
 }
 
+function Get-SystemRamAvailableMib {
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        return [int]([math]::Round($os.FreePhysicalMemory / 1024))
+    } catch {
+        return 0
+    }
+}
+
 function Remove-PlanFlag {
     param([string]$Args, [string]$Flag)
     if (-not $Args) { return "" }
@@ -81,17 +90,30 @@ function Remove-PlanFlag {
 }
 
 function Get-ModelPlanBaseArgs {
-    param($Meta, [string]$BaseArgs)
+    param($Meta, [string]$BaseArgs, [int]$RamAvailableBeforeLoadMib = 0)
     $resolved = [string]$BaseArgs
-    # Huge MoE / multi-shard models can require tens of GiB of CUDA_Host memory
-    # when --no-mmap is forced. Keep the normal project default for ordinary
-    # models, but let llama.cpp mmap the shards for these cases. This is a
-    # planning policy, not a benchmark metric change: the emitted run config
-    # records the effective args and can still be compared against vanilla.
-    if ($Meta.is_moe -and (Test-MultiShardGguf -Meta $Meta)) {
+    $need = 0
+    if ($null -ne $Meta.size_mib) { $need += [int]$Meta.size_mib }
+    if ($null -ne $Meta.mmproj_mib) { $need += [int]$Meta.mmproj_mib }
+    $hasNoMmap = $resolved -match '(^|\s)--no-mmap(\s|$)'
+    $mode = if ($hasNoMmap) { 'no-mmap' } else { 'mmap-chosen' }
+    $reason = if ($hasNoMmap) { 'model_size_within_available_ram_before_load' } else { 'base_args_allow_mmap' }
+    # --no-mmap asks llama.cpp to allocate the model eagerly in host memory.
+    # If the model files are larger than RAM currently available before load,
+    # mmap is chosen directly. Ambiguous cases still try --no-mmap and are
+    # rescued at bench time if the observed load error is a host allocation OOM.
+    if ($hasNoMmap -and $need -gt 0 -and $RamAvailableBeforeLoadMib -gt 0 -and $need -gt $RamAvailableBeforeLoadMib) {
         $resolved = Remove-PlanFlag -Args $resolved -Flag '--no-mmap'
+        $mode = 'mmap-chosen'
+        $reason = 'model_size_exceeds_available_ram_before_load'
     }
-    return $resolved.Trim()
+    return [pscustomobject]@{
+        args = $resolved.Trim()
+        mmap_mode = $mode
+        mmap_policy_reason = $reason
+        nommap_required_mib = $need
+        ram_available_before_load_mib = $RamAvailableBeforeLoadMib
+    }
 }
 
 function Get-CatalogLevelMap {
@@ -261,7 +283,8 @@ function New-PlanItem {
         $FitOffset = $null,
         [ValidateSet("", "kv_rescue")]
         [string]$ConditionalKind = "",
-        [string]$ConditionalSourceId = ""
+        [string]$ConditionalSourceId = "",
+        $MmapPolicy = $null
     )
     # IDs used to be 'T{idx:D3}_{model_variant}_{label}'. The idx prefix made
     # them NON-deterministic across plan regenerations: re-running discover
@@ -306,6 +329,10 @@ function New-PlanItem {
         kv_fill_target_tokens = $KvFillTokens
         label       = "$($meta.model) $($meta.variant) @ $identityLabel"
         extra_args  = $extraArgs
+        mmap_mode = if ($MmapPolicy -and $MmapPolicy.mmap_mode) { $MmapPolicy.mmap_mode } elseif ($extraArgs -match '(^|\s)--no-mmap(\s|$)') { 'no-mmap' } else { 'unknown' }
+        mmap_policy_reason = if ($MmapPolicy) { $MmapPolicy.mmap_policy_reason } else { $null }
+        nommap_required_mib = if ($MmapPolicy) { $MmapPolicy.nommap_required_mib } else { $null }
+        ram_available_before_load_mib = if ($MmapPolicy) { $MmapPolicy.ram_available_before_load_mib } else { $null }
     }
     if ($Calibration -and $Calibration.calibrated) {
         $item.planning_mode = if ($Calibration.planning_mode) { $Calibration.planning_mode } else { "adaptive-offload" }
@@ -408,6 +435,7 @@ function Invoke-Plan {
     # session policy explicitly; direct raw plan calls derive it from
     # -ContextSizes. KV per size comes from the matching default, else q8_0.
     $ctxCandidates = $cfg.context_candidates
+    $ramAvailableBeforeLoadMib = Get-SystemRamAvailableMib
     $ctxOverride = @($PlanningPolicy.context_sizes | ForEach-Object { [int]$_ })
     if ($ctxOverride -and $ctxOverride.Count -gt 0) {
         $kvByCtx = @{}
@@ -430,9 +458,11 @@ function Invoke-Plan {
         Write-Host ("[planning] model {0}/{1}: {2} ({3})" -f `
             $planningModelIndex, $planningModelTotal, $m.model, $(if ($m.is_moe) { 'MoE' } else { 'dense' })) `
             -ForegroundColor Cyan
-        $modelBase = Get-ModelPlanBaseArgs -Meta $m -BaseArgs $base
+        $mmapPolicy = Get-ModelPlanBaseArgs -Meta $m -BaseArgs $base -RamAvailableBeforeLoadMib $ramAvailableBeforeLoadMib
+        $modelBase = [string]$mmapPolicy.args
         if ($modelBase -ne $base) {
-            Write-Host ("  planning args adjusted for multi-shard MoE: --no-mmap disabled") -ForegroundColor DarkYellow
+            Write-Host ("  planning args adjusted: --no-mmap disabled ({0}; need {1} MiB, RAM avail {2} MiB)" -f `
+                $mmapPolicy.mmap_policy_reason, $mmapPolicy.nommap_required_mib, $mmapPolicy.ram_available_before_load_mib) -ForegroundColor DarkYellow
         }
         $sweep = Get-SweepKind -meta $m -cfg $cfg
         $calibration = $null
@@ -562,7 +592,8 @@ function Invoke-Plan {
                     $primary = New-PlanItem `
                         -meta $m -sweep $sweep -level $level -extraArgs $argStr `
                         -label "ctx=$($c.ctx)_$($kv.label)" -idx $idx `
-                        -Calibration $calibration -CalibrationId $calibrationId
+                        -Calibration $calibration -CalibrationId $calibrationId `
+                        -MmapPolicy $mmapPolicy
                     $plan += $primary
                     $idx++
                     $rescueSettings = $cfg.planning.kv_rescue
@@ -583,7 +614,8 @@ function Invoke-Plan {
                             -meta $m -sweep $sweep -level $level -extraArgs $rescueArgs `
                             -label "ctx=$($c.ctx)_${rescueLabel}_rescue" -idx $idx `
                             -Calibration $calibration -CalibrationId $calibrationId `
-                            -ConditionalKind "kv_rescue" -ConditionalSourceId $primary.id)
+                            -ConditionalKind "kv_rescue" -ConditionalSourceId $primary.id `
+                            -MmapPolicy $mmapPolicy)
                         $idx++
                     }
                 }
@@ -627,7 +659,8 @@ function Invoke-Plan {
                             -PrefillTokens $profile.prefill_tokens `
                             -KvFillTokens $profile.kv_fill_tokens `
                             -Calibration $calibration `
-                            -CalibrationId $calibrationId)
+                            -CalibrationId $calibrationId `
+                            -MmapPolicy $mmapPolicy)
                         $idx++
                     }
                 }
@@ -661,7 +694,8 @@ function Invoke-Plan {
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level -extraArgs $argStr `
                         -label "ncpumoe_$n" -idx $idx -Calibration $calibration `
-                        -CalibrationId $calibrationId -FitOffset $fitOffset)
+                        -CalibrationId $calibrationId -FitOffset $fitOffset `
+                        -MmapPolicy $mmapPolicy)
                     $idx++
                 }
             }
@@ -685,7 +719,8 @@ function Invoke-Plan {
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level -extraArgs $argStr `
                         -label "ngl_$n" -idx $idx -Calibration $calibration `
-                        -CalibrationId $calibrationId -FitOffset $fitOffset)
+                        -CalibrationId $calibrationId -FitOffset $fitOffset `
+                        -MmapPolicy $mmapPolicy)
                     $idx++
                 }
             }

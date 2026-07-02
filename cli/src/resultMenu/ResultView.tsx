@@ -281,6 +281,16 @@ function DetailView({
           )}
           {calibrationFromResult(sel) && <Text color="magenta">{calibrationFromResult(sel)}</Text>}
           <Text dimColor>{sel.extra_args ?? ""}</Text>
+          {sel.mmap_mode && (
+            <Text dimColor>
+              mmap: {sel.mmap_mode}
+              {sel.mmap_policy_reason ? ` Â· ${sel.mmap_policy_reason}` : ""}
+              {typeof sel.nommap_required_mib === "number" && typeof sel.ram_available_before_load_mib === "number"
+                ? ` Â· no-mmap need ${sel.nommap_required_mib} MiB / RAM avail ${sel.ram_available_before_load_mib} MiB`
+                : ""}
+              {sel.mmap_rescue_reason ? ` Â· rescue ${sel.mmap_rescue_reason}` : ""}
+            </Text>
+          )}
           {sel.error && <Text color="red">error: {sel.error}</Text>}
           {sel.failure && (
             <Text color="yellow">

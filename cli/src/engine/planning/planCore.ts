@@ -1,5 +1,6 @@
 import type { GgufBlockTensorBytes } from "./offloadEstimator.js";
 import { inferRowRole, type RowRole } from "../rowRole.js";
+import { freemem } from "node:os";
 
 export interface PlanMeta {
   path: string;
@@ -28,6 +29,7 @@ export interface PlanConfig {
     vram_safety_budget_mib?: number | null;
     cpu_cores_physical?: number | null;
     cpu_threads_logical?: number | null;
+    system_ram_available_mib?: number | null;
   };
   planning?: {
     overhead_mib?: number | null;
@@ -106,6 +108,10 @@ export interface PlanItem {
   kv_fill_target_tokens: number;
   label: string;
   extra_args: string;
+  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown";
+  mmap_policy_reason?: string | null;
+  nommap_required_mib?: number | null;
+  ram_available_before_load_mib?: number | null;
 }
 
 function asInt(value: unknown, fallback = 0): number {
@@ -116,17 +122,53 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).pop() || "";
 }
 
-function isMultiShardGguf(path: string): boolean {
-  return /-\d{5}-of-\d{5}\.gguf$/i.test(baseName(path));
+function removeFlag(args: string, flag: string): string {
+  return args.split(/\s+/).filter((arg) => arg && arg !== flag).join(" ");
 }
 
-function modelBaseArgs(meta: Pick<PlanMeta, "is_moe" | "path">, base: string): string {
-  // Multi-shard MoE/frontier models can require very large CUDA_Host
-  // allocations when --no-mmap is forced. Keep the normal default elsewhere,
-  // but let llama.cpp mmap shards for these cases; the effective args remain
-  // recorded in each plan row.
-  if (!meta.is_moe || !isMultiShardGguf(meta.path)) return base;
-  return base.split(/\s+/).filter((arg) => arg && arg !== "--no-mmap").join(" ");
+function hasFlag(args: string, flag: string): boolean {
+  return args.split(/\s+/).includes(flag);
+}
+
+interface MmapPlanPolicy {
+  baseArgs: string;
+  mode: PlanItem["mmap_mode"];
+  reason: string | null;
+  nommapRequiredMib: number | null;
+  ramAvailableBeforeLoadMib: number | null;
+}
+
+function modelBaseArgs(
+  meta: Pick<PlanMeta, "path" | "size_mib" | "mmproj_mib">,
+  base: string,
+  ramAvailableBeforeLoadMib: number,
+): MmapPlanPolicy {
+  const nommapRequiredMib = asInt(meta.size_mib) + asInt(meta.mmproj_mib);
+  if (!hasFlag(base, "--no-mmap")) {
+    return {
+      baseArgs: base.trim(),
+      mode: "mmap-chosen",
+      reason: "base_args_allow_mmap",
+      nommapRequiredMib,
+      ramAvailableBeforeLoadMib,
+    };
+  }
+  if (nommapRequiredMib > 0 && ramAvailableBeforeLoadMib > 0 && nommapRequiredMib > ramAvailableBeforeLoadMib) {
+    return {
+      baseArgs: removeFlag(base, "--no-mmap"),
+      mode: "mmap-chosen",
+      reason: "model_size_exceeds_available_ram_before_load",
+      nommapRequiredMib,
+      ramAvailableBeforeLoadMib,
+    };
+  }
+  return {
+    baseArgs: base.trim(),
+    mode: "no-mmap",
+    reason: "model_size_within_available_ram_before_load",
+    nommapRequiredMib,
+    ramAvailableBeforeLoadMib,
+  };
 }
 
 export function contextCandidateKv(candidate: {
@@ -249,6 +291,7 @@ export function newPlanItem(
   label: string,
   workload: PlanWorkload = {},
   controlKind: PlanItem["control_kind"] = null,
+  mmapPolicy?: MmapPlanPolicy,
 ): PlanItem {
   const sanitizedModel = `${meta.model}_${meta.variant}`.replace(/[^\w]/g, "_").slice(0, 40);
   const workloadKind = workload.kind ?? "baseline";
@@ -275,6 +318,10 @@ export function newPlanItem(
     kv_fill_target_tokens: asInt(workload.kvFillTokens),
     label: `${meta.model} ${meta.variant} @ ${identityLabel}`,
     extra_args: extraArgs,
+    mmap_mode: mmapPolicy?.mode ?? (hasFlag(extraArgs, "--no-mmap") ? "no-mmap" : "unknown"),
+    mmap_policy_reason: mmapPolicy?.reason ?? null,
+    nommap_required_mib: mmapPolicy?.nommapRequiredMib ?? null,
+    ram_available_before_load_mib: mmapPolicy?.ramAvailableBeforeLoadMib ?? null,
   };
 }
 
@@ -317,6 +364,8 @@ export function invokePlan(
     ? ` --threads ${cfg.hardware.cpu_cores_physical} --threads-batch ${cfg.hardware.cpu_threads_logical ?? cfg.hardware.cpu_cores_physical}`
     : "";
   const base = `${cfg.base_args ?? ""}${threads}`;
+  const ramAvailableBeforeLoadMib = asInt(cfg.hardware?.system_ram_available_mib)
+    || Math.trunc(freemem() / 1024 / 1024);
   const levelMap = getCatalogLevelMap(modelsCatalog, presets);
   const contextMap = getCatalogMaxContextMap(modelsCatalog);
 
@@ -341,7 +390,8 @@ export function invokePlan(
     if (opts.level && level !== opts.level) continue;
 
     const perModelCap = name && contextMap[name] ? contextMap[name] : asInt(meta.gguf_context_length);
-    const perModelBase = modelBaseArgs(meta, base);
+    const mmapPolicy = modelBaseArgs(meta, base, ramAvailableBeforeLoadMib);
+    const perModelBase = mmapPolicy.baseArgs;
     const suffix = perModelBase ? ` ${perModelBase}` : "";
     plan.push(newPlanItem(meta, sweep, level, "", "vanilla_llama_cpp", {}, "vanilla"));
     if (sweep === "context") {
@@ -368,7 +418,7 @@ export function invokePlan(
         const kv = contextCandidateKv(candidate);
         const label = `ctx=${candidate.ctx}_${kv.label}`;
         const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
-        const primary = newPlanItem(meta, sweep, level, args, label);
+        const primary = newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy);
         plan.push(primary);
         const rescue = cfg.planning?.kv_rescue;
         const rescueK = rescue?.kv_k ?? "q4_0";
@@ -379,7 +429,7 @@ export function invokePlan(
           const rescueKv = contextCandidateKv({ kv_k: rescueK, kv_v: rescueV });
           const rescueLabel = `ctx=${candidate.ctx}_${rescueKv.label}_rescue`;
           const rescueArgs = `--ctx-size ${candidate.ctx} --gpu-layers 99 --cache-type-k ${rescueK} --cache-type-v ${rescueV}${suffix}`;
-          const rescueItem = newPlanItem(meta, sweep, level, rescueArgs, rescueLabel);
+          const rescueItem = newPlanItem(meta, sweep, level, rescueArgs, rescueLabel, {}, null, mmapPolicy);
           rescueItem.conditional_kind = "kv_rescue";
           rescueItem.conditional_source_id = primary.id;
           plan.push(rescueItem);
@@ -395,18 +445,18 @@ export function invokePlan(
         for (const workload of workloadProfilesForContext(anchor.ctx, cfg, opts.workloadSweep ?? "baseline")) {
           const target = workload.kind === "prefill" ? workload.prefillTokens : workload.kvFillTokens;
           const label = `ctx=${anchor.ctx}_${kv.label}`;
-          plan.push(newPlanItem(meta, sweep, level, args, label, workload));
+          plan.push(newPlanItem(meta, sweep, level, args, label, workload, null, mmapPolicy));
         }
       }
     } else if (sweep === "moe-cpu") {
       for (const n of cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]) {
         const args = `--ctx-size 16384 --gpu-layers 99 --n-cpu-moe ${n} --cache-type-k q8_0 --cache-type-v q8_0${suffix}`;
-        plan.push(newPlanItem(meta, sweep, level, args, `ncpumoe_${n}`));
+        plan.push(newPlanItem(meta, sweep, level, args, `ncpumoe_${n}`, {}, null, mmapPolicy));
       }
     } else {
       for (const n of cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]) {
         const args = `--ctx-size 16384 --gpu-layers ${n} --cache-type-k q8_0 --cache-type-v q8_0${suffix}`;
-        plan.push(newPlanItem(meta, sweep, level, args, `ngl_${n}`));
+        plan.push(newPlanItem(meta, sweep, level, args, `ngl_${n}`, {}, null, mmapPolicy));
       }
     }
   }

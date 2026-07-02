@@ -239,6 +239,23 @@ Observed and predictive claims are separate:
   If the run is already at the model's declared maximum context, next-step risk
   is `not-applicable` rather than `ok` or `unknown`.
 
+### mmap mode
+
+llama.cpp loading mode provenance for model files:
+
+- **no-mmap** — calibr requested `--no-mmap`; model data is loaded eagerly into
+  host memory, which gives cleaner RAM attribution for models that fit.
+- **mmap-chosen** — calibr left mmap enabled before load because model files
+  plus projector exceeded available RAM before load, or the base/control
+  profile did not request `--no-mmap`.
+- **mmap-forced-after-oom** — calibr tried `--no-mmap`, observed a load-time
+  host-allocation OOM, then retried the same config with mmap.
+- **unknown** — legacy or external result without mmap provenance.
+
+mmap mode is not a performance metric. It defines how RAM, process residency,
+and disk-I/O telemetry should be interpreted. A `--no-mmap` failure is not a
+frontier-model fit claim unless the claim is specifically about no-mmap loading.
+
 ### Usability
 
 Whether the measured decode speed is practical for the intended use:

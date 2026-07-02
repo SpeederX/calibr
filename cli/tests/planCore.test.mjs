@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { contextCandidateKv, invokePlan, newPlanItem, workloadProfilesForContext } from "../dist/engine/planning/planCore.js";
 
 const cfg = {
-  hardware: { vram_safety_budget_mib: 8000, cpu_cores_physical: 6, cpu_threads_logical: 12 },
+  hardware: { vram_safety_budget_mib: 8000, cpu_cores_physical: 6, cpu_threads_logical: 12, system_ram_available_mib: 32000 },
   planning: {
     overhead_mib: 1200,
     moecpu_sweep: [28, 30],
@@ -155,18 +155,26 @@ test("invokePlan matches the PowerShell-equivalent mixed-sweep fixture", () => {
   ]);
 });
 
-test("multi-shard MoE plan keeps mmap enabled while ordinary MoE keeps base args", () => {
-  const multiShardMoe = {
+test("plan chooses mmap when model files exceed RAM available before load", () => {
+  const hugeMoe = {
     ...catalog[1],
     path: "D:\\models\\frontier\\gpt-oss-120b\\gpt-oss-120b-mxfp4-00001-of-00003.gguf",
     model: "gpt-oss-120b",
     variant: "mxfp4",
+    size_mib: 60_000,
   };
-  const plan = invokePlan([catalog[1], multiShardMoe], cfg, modelsCatalog, presets);
+  const lowRamCfg = {
+    ...cfg,
+    hardware: { ...cfg.hardware, system_ram_available_mib: 16_000 },
+  };
+  const plan = invokePlan([catalog[1], hugeMoe], lowRamCfg, modelsCatalog, presets);
   const ordinary = plan.find((item) => item.model === "Qwen3.6-35B-A3B" && item.label.includes("ncpumoe_28"));
   const sharded = plan.find((item) => item.model === "gpt-oss-120b" && item.label.includes("ncpumoe_28"));
-  assert.ok(ordinary?.extra_args.includes("--no-mmap"));
+  assert.ok(!ordinary?.extra_args.includes("--no-mmap"));
+  assert.equal(ordinary?.mmap_mode, "mmap-chosen");
+  assert.equal(ordinary?.mmap_policy_reason, "model_size_exceeds_available_ram_before_load");
   assert.ok(!sharded?.extra_args.includes("--no-mmap"));
+  assert.equal(sharded?.mmap_mode, "mmap-chosen");
   assert.ok(sharded?.extra_args.includes("--gpu-layers 99 --n-cpu-moe 28"));
 });
 
