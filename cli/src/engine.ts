@@ -541,6 +541,9 @@ export interface Result {
   sweep?: "context" | "moe-cpu" | "offload" | string | null;
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
   row_role?: "candidate" | "raw_control" | "fair_control" | "diagnostic" | string | null;
+  fair_control_target_id?: string | null;
+  fair_control_matched_dims?: string[] | null;
+  fair_control_reason?: string | null;
   conditional_kind?: "kv_rescue" | null;
   conditional_source_id?: string | null;
   model: string;

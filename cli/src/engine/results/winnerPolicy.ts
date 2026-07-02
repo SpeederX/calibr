@@ -16,6 +16,7 @@ export interface WinnerPolicyResult {
   workload_kind?: string | null;
   control_kind?: string | null;
   row_role?: string | null;
+  fair_control_target_id?: string | null;
   [key: string]: unknown;
 }
 
@@ -71,12 +72,16 @@ export function isSafe(result: WinnerPolicyResult, confirmMib = DEFAULT_CONFIRM_
 }
 
 export function rowRole(result: WinnerPolicyResult): "candidate" | "raw_control" | "fair_control" | "diagnostic" {
+  const fairTarget = typeof result.fair_control_target_id === "string" ? result.fair_control_target_id.trim() : "";
   const explicit = typeof result.row_role === "string" ? result.row_role : "";
-  if (explicit === "candidate" || explicit === "raw_control" || explicit === "fair_control" || explicit === "diagnostic") {
+  // fair_control requires a declared target candidate; undeclared matched rows
+  // (including legacy rows that predate the target field) are diagnostics.
+  if (explicit === "fair_control") return fairTarget ? "fair_control" : "diagnostic";
+  if (explicit === "candidate" || explicit === "raw_control" || explicit === "diagnostic") {
     return explicit;
   }
   if (result.control_kind === "vanilla") return "raw_control";
-  if (result.control_kind === "vanilla-matched") return "fair_control";
+  if (result.control_kind === "vanilla-matched") return fairTarget ? "fair_control" : "diagnostic";
   if (result.control_kind === "vanilla-adjacent" || result.control_kind) return "diagnostic";
   if (result.workload_kind && result.workload_kind !== "baseline") return "diagnostic";
   return "candidate";

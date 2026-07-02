@@ -98,13 +98,21 @@ function Get-BenchArgInt {
 
 function Get-BenchRowRole {
     param($Item)
+    $fairTarget = if ($Item -and $Item.fair_control_target_id) { [string]$Item.fair_control_target_id } else { "" }
     if ($Item -and ($Item.PSObject.Properties.Name -contains 'row_role') -and $Item.row_role) {
+        # A row is a fair_control only when it declares which candidate profile
+        # it compares against; legacy matched rows predate the target field and
+        # fall back to diagnostic.
+        if ([string]$Item.row_role -eq 'fair_control' -and -not $fairTarget) { return "diagnostic" }
         return [string]$Item.row_role
     }
     $controlKind = if ($Item -and $Item.control_kind) { [string]$Item.control_kind } else { "" }
     $workloadKind = if ($Item -and $Item.workload_kind) { [string]$Item.workload_kind } else { "baseline" }
     if ($controlKind -eq "vanilla") { return "raw_control" }
-    if ($controlKind -eq "vanilla-matched") { return "fair_control" }
+    if ($controlKind -eq "vanilla-matched") {
+        if ($fairTarget) { return "fair_control" }
+        return "diagnostic"
+    }
     if ($controlKind -eq "vanilla-adjacent") { return "diagnostic" }
     if ($controlKind) { return "diagnostic" }
     if ($workloadKind -and $workloadKind -ne "baseline") { return "diagnostic" }
@@ -333,6 +341,9 @@ function New-AggregatedBenchResult {
         workload_kind   = if ($item.workload_kind) { $item.workload_kind } else { 'baseline' }
         control_kind    = $item.control_kind
         row_role        = Get-BenchRowRole -Item $item
+        fair_control_target_id = $item.fair_control_target_id
+        fair_control_matched_dims = $item.fair_control_matched_dims
+        fair_control_reason = $item.fair_control_reason
         prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
         kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
         reasoning_mode  = $item.reasoning_mode
@@ -1566,6 +1577,9 @@ function Invoke-OneBench {
             workload_kind = if ($item.workload_kind) { $item.workload_kind } else { 'baseline' }
             control_kind = $item.control_kind
             row_role = Get-BenchRowRole -Item $item
+            fair_control_target_id = $item.fair_control_target_id
+            fair_control_matched_dims = $item.fair_control_matched_dims
+            fair_control_reason = $item.fair_control_reason
             prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
             kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
             reasoning_mode = $item.reasoning_mode; template_note = $item.template_note
@@ -1679,6 +1693,9 @@ function Invoke-OneBench {
                 workload_kind   = if ($item.workload_kind) { $item.workload_kind } else { 'baseline' }
                 control_kind    = $item.control_kind
                 row_role        = Get-BenchRowRole -Item $item
+                fair_control_target_id = $item.fair_control_target_id
+                fair_control_matched_dims = $item.fair_control_matched_dims
+                fair_control_reason = $item.fair_control_reason
                 prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
                 kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
                 reasoning_mode  = $item.reasoning_mode

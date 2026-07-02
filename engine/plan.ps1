@@ -254,10 +254,16 @@ function Get-WorkloadProfilesForContext {
 function Get-PlanRowRole {
     param(
         [string]$ControlKind = "",
-        [string]$WorkloadKind = "baseline"
+        [string]$WorkloadKind = "baseline",
+        [string]$FairControlTargetId = ""
     )
     if ($ControlKind -eq "vanilla") { return "raw_control" }
-    if ($ControlKind -eq "vanilla-matched") { return "fair_control" }
+    if ($ControlKind -eq "vanilla-matched") {
+        # A matched row is a fair_control only when it declares which candidate
+        # profile it compares against; otherwise it stays a diagnostic.
+        if ($FairControlTargetId) { return "fair_control" }
+        return "diagnostic"
+    }
     if ($ControlKind -eq "vanilla-adjacent") { return "diagnostic" }
     if ($ControlKind) { return "diagnostic" }
     if ($WorkloadKind -and $WorkloadKind -ne "baseline") { return "diagnostic" }
@@ -284,7 +290,10 @@ function New-PlanItem {
         [ValidateSet("", "kv_rescue")]
         [string]$ConditionalKind = "",
         [string]$ConditionalSourceId = "",
-        $MmapPolicy = $null
+        $MmapPolicy = $null,
+        [string]$FairControlTargetId = "",
+        [string[]]$FairControlMatchedDims = @(),
+        [string]$FairControlReason = ""
     )
     # IDs used to be 'T{idx:D3}_{model_variant}_{label}'. The idx prefix made
     # them NON-deterministic across plan regenerations: re-running discover
@@ -322,7 +331,7 @@ function New-PlanItem {
         gguf_architecture = $meta.gguf_architecture
         workload_kind = $WorkloadKind
         control_kind = $(if ($ControlKind) { $ControlKind } else { $null })
-        row_role = Get-PlanRowRole -ControlKind $ControlKind -WorkloadKind $WorkloadKind
+        row_role = Get-PlanRowRole -ControlKind $ControlKind -WorkloadKind $WorkloadKind -FairControlTargetId $FairControlTargetId
         conditional_kind = $(if ($ConditionalKind) { $ConditionalKind } else { $null })
         conditional_source_id = $(if ($ConditionalSourceId) { $ConditionalSourceId } else { $null })
         prefill_target_tokens = $PrefillTokens
@@ -333,6 +342,11 @@ function New-PlanItem {
         mmap_policy_reason = if ($MmapPolicy) { $MmapPolicy.mmap_policy_reason } else { $null }
         nommap_required_mib = if ($MmapPolicy) { $MmapPolicy.nommap_required_mib } else { $null }
         ram_available_before_load_mib = if ($MmapPolicy) { $MmapPolicy.ram_available_before_load_mib } else { $null }
+    }
+    if ($ControlKind -eq "vanilla-matched") {
+        $item.fair_control_target_id = $(if ($FairControlTargetId) { $FairControlTargetId } else { $null })
+        $item.fair_control_matched_dims = $(if ($FairControlMatchedDims.Count -gt 0) { @($FairControlMatchedDims) } else { $null })
+        $item.fair_control_reason = $(if ($FairControlReason) { $FairControlReason } else { $null })
     }
     if ($Calibration -and ($Calibration.calibrated -or $Calibration.planning_mode)) {
         $item.planning_mode = if ($Calibration.planning_mode) { $Calibration.planning_mode } else { "adaptive-offload" }
@@ -579,6 +593,7 @@ function Invoke-Plan {
                     $modelCandidates = @($modelCandidates | Sort-Object { [int]$_.ctx })
                 }
                 $validCandidates = @()
+                $primaryIdByCtx = @{}
                 foreach ($c in $modelCandidates) {
                     $candidateGlobalCap = if ($c.from_model_max) { $absoluteCtxCap } else { $globalCtxCap }
                     if (-not (Test-CtxAllowedForModel -Ctx ([int]$c.ctx) -GlobalCap $candidateGlobalCap -PerModelCap $perModelCap)) {
@@ -596,6 +611,7 @@ function Invoke-Plan {
                         -Calibration $calibration -CalibrationId $calibrationId `
                         -MmapPolicy $mmapPolicy
                     $plan += $primary
+                    $primaryIdByCtx[[int]$c.ctx] = [string]$primary.id
                     $idx++
                     $rescueSettings = $cfg.planning.kv_rescue
                     $rescueEnabled = (-not $rescueSettings -or $rescueSettings.enabled -ne $false)
@@ -624,24 +640,39 @@ function Invoke-Plan {
                 if ($anchor.Count -gt 0) {
                     $anchorCtx = [int]$anchor[0].ctx
                     $anchorKv = Get-CompatibleContextCandidateKv -Candidate $anchor[0] -Capabilities $llamaCapabilities
+                    $anchorTargetId = [string]$primaryIdByCtx[$anchorCtx]
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level `
                         -extraArgs "--ctx-size $anchorCtx" `
                         -label "llama_cpp_matched_ctx=${anchorCtx}_default" -idx $idx `
-                        -ControlKind "vanilla-matched")
+                        -ControlKind "vanilla-matched" `
+                        -FairControlTargetId $anchorTargetId `
+                        -FairControlMatchedDims @('ctx') `
+                        -FairControlReason "raw llama.cpp constrained to the anchor candidate context")
                     $idx++
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level `
                         -extraArgs "--ctx-size $anchorCtx --parallel 1" `
                         -label "llama_cpp_matched_ctx=${anchorCtx}_parallel1" -idx $idx `
-                        -ControlKind "vanilla-matched")
+                        -ControlKind "vanilla-matched" `
+                        -FairControlTargetId $anchorTargetId `
+                        -FairControlMatchedDims @('ctx', 'parallel') `
+                        -FairControlReason "anchor context plus single-slot parallelism matching the candidate profile")
                     $idx++
                     if ($supportsCacheK -and $supportsCacheV) {
+                        $matchedKvLabel = if ($anchorKv.k -eq $anchorKv.v) {
+                            "kv=$($anchorKv.k)"
+                        } else {
+                            "kvk=$($anchorKv.k)_kvv=$($anchorKv.v)"
+                        }
                         $plan += (New-PlanItem `
                             -meta $m -sweep $sweep -level $level `
-                            -extraArgs "--ctx-size $anchorCtx --parallel 1 --cache-type-k $($anchorKv.k) --cache-type-v $($anchorKv.k)" `
-                            -label "llama_cpp_matched_ctx=${anchorCtx}_parallel1_kv=$($anchorKv.k)" -idx $idx `
-                            -ControlKind "vanilla-matched")
+                            -extraArgs "--ctx-size $anchorCtx --parallel 1 --cache-type-k $($anchorKv.k) --cache-type-v $($anchorKv.v)" `
+                            -label "llama_cpp_matched_ctx=${anchorCtx}_parallel1_${matchedKvLabel}" -idx $idx `
+                            -ControlKind "vanilla-matched" `
+                            -FairControlTargetId $anchorTargetId `
+                            -FairControlMatchedDims @('ctx', 'parallel', 'ctk', 'ctv') `
+                            -FairControlReason "anchor context, single slot, and candidate KV cache profile")
                         $idx++
                     }
                     $fitArg = if ($calibration -and $calibration.calibrated -and $supportsFit) { " --fit off" } else { "" }

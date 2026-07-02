@@ -85,9 +85,11 @@ presented as evidence for high-context behavior.
 Result-row purpose. `candidate` rows are calibr-generated configs eligible for
 recommendations and launcher winners. `raw_control` is the untouched llama.cpp
 default control. `fair_control` is a declared comparison baseline for a specific
-claim/profile. `diagnostic` rows are probes, ablations, prefill/KV-fill stress
-rows, or legacy adjacent controls. Controls and diagnostics explain claims but
-are not winner-eligible.
+claim/profile. A `fair_control` must declare `fair_control_target_id` and the
+matched comparison dimensions; matched rows without that target are diagnostics.
+`diagnostic` rows are probes, ablations, prefill/KV-fill stress rows, or legacy
+adjacent controls. Controls and diagnostics explain claims but are not
+winner-eligible.
 
 ### Launch profile
 
@@ -101,12 +103,14 @@ not directly comparable to calibrated configs until the launch profile is shown.
 
 A non-winner row used for comparison. `vanilla` is the raw llama.cpp-default
 control (`row_role = raw_control`). A matched/fair control constrains llama.cpp
-to a declared comparison profile (`row_role = fair_control`). Additional
+to a declared comparison profile (`row_role = fair_control`) and must record
+`fair_control_target_id`, `fair_control_matched_dims`, and a reason. Additional
 matched rows used only to attribute a speed gap to context, parallelism,
 KV-cache precision, or remaining runtime flags are diagnostics
-(`row_role = diagnostic`). Older result files may contain `vanilla-adjacent`;
-treat it as diagnostic unless a report explicitly promotes it to a fair
-comparison baseline. Controls are never launcher winners.
+(`row_role = diagnostic`). Older result files may contain `vanilla-adjacent` or
+untargeted `vanilla-matched`; treat them as diagnostic unless a report explicitly
+promotes them to a fair comparison baseline. Controls are never launcher
+winners.
 
 ### Winner
 

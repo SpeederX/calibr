@@ -12,6 +12,9 @@ export interface BenchItem {
   workload_kind?: "baseline" | "prefill" | "kv-fill";
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
   row_role?: RowRole | string | null;
+  fair_control_target_id?: string | null;
+  fair_control_matched_dims?: string[] | null;
+  fair_control_reason?: string | null;
   prefill_target_tokens?: number;
   kv_fill_target_tokens?: number;
   reasoning_mode?: string | null;
@@ -534,6 +537,9 @@ export function aggregateBenchResult(payload: {
     workload_kind: item.workload_kind ?? "baseline",
     control_kind: item.control_kind ?? null,
     row_role: inferRowRole(item),
+    fair_control_target_id: item.fair_control_target_id ?? null,
+    fair_control_matched_dims: item.fair_control_matched_dims ?? null,
+    fair_control_reason: item.fair_control_reason ?? null,
     prefill_target_tokens: int(item.prefill_target_tokens),
     kv_fill_target_tokens: int(item.kv_fill_target_tokens),
     reasoning_mode: item.reasoning_mode,

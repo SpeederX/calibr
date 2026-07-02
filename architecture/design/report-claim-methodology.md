@@ -122,6 +122,12 @@ raw default is faster, but it uses a smaller/easier context and default f16 KV.
 Claims must not imply "calibr beats vanilla" unless the displayed baseline is
 the exact baseline used for the delta.
 
+Fair controls are valid only when the row declares the candidate it is matched
+against (`fair_control_target_id`) and the matched dimensions
+(`fair_control_matched_dims`, for example `ctx`, `parallel`, `ctk`, `ctv`).
+Untargeted `vanilla-matched` rows are diagnostics, not fair baselines, because
+the report cannot reconstruct which candidate/profile they explain.
+
 ### Claim noise gate
 
 A measured delta may be stated as a claim only when it exceeds the noise of

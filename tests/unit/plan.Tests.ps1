@@ -187,13 +187,27 @@ Describe "Plan workload identity" {
         Assert-Equal "" $item.extra_args
     }
 
-    It "marks matched vanilla baselines as controls" {
+    It "marks matched vanilla baselines with a declared target as fair controls" {
+        $item = New-PlanItem -meta (_meta) -sweep "context" -level "middle" `
+            -extraArgs "--ctx-size 131072 --parallel 1" -label "llama_cpp_matched_ctx=131072_parallel1" `
+            -idx 1 -ControlKind "vanilla-matched" `
+            -FairControlTargetId "Model_Q4_K_M__ctx_131072_kv_q8_0" `
+            -FairControlMatchedDims @('ctx', 'parallel') `
+            -FairControlReason "anchor context plus single-slot parallelism"
+        Assert-Equal "vanilla-matched" $item.control_kind
+        Assert-Equal "fair_control" $item.row_role
+        Assert-Equal "--ctx-size 131072 --parallel 1" $item.extra_args
+        Assert-Equal "Model_Q4_K_M__ctx_131072_kv_q8_0" $item.fair_control_target_id
+        Assert-Equal 2 $item.fair_control_matched_dims.Count
+        Assert-Equal "ctx" $item.fair_control_matched_dims[0]
+    }
+
+    It "demotes matched vanilla baselines without a declared target to diagnostic" {
         $item = New-PlanItem -meta (_meta) -sweep "context" -level "middle" `
             -extraArgs "--ctx-size 131072 --parallel 1" -label "llama_cpp_matched_ctx=131072_parallel1" `
             -idx 1 -ControlKind "vanilla-matched"
         Assert-Equal "vanilla-matched" $item.control_kind
-        Assert-Equal "fair_control" $item.row_role
-        Assert-Equal "--ctx-size 131072 --parallel 1" $item.extra_args
+        Assert-Equal "diagnostic" $item.row_role
     }
 
     It "links a conditional KV rescue to its same-context primary config" {

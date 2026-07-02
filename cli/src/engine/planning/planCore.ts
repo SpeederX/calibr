@@ -102,6 +102,9 @@ export interface PlanItem {
   workload_kind: "baseline" | "prefill" | "kv-fill";
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
   row_role: RowRole;
+  fair_control_target_id?: string | null;
+  fair_control_matched_dims?: string[] | null;
+  fair_control_reason?: string | null;
   conditional_kind?: "kv_rescue" | null;
   conditional_source_id?: string | null;
   prefill_target_tokens: number;
@@ -329,22 +332,44 @@ function matchedVanillaBaselines(
   meta: PlanMeta,
   sweep: PlanItem["sweep"],
   level: string | null,
-  ctx: number,
-  cacheType = "q8_0",
+  anchor: { ctx: number; kvK: string; kvV: string },
+  targetId: string,
 ): PlanItem[] {
-  return [
-    newPlanItem(meta, sweep, level, `--ctx-size ${ctx}`, `llama_cpp_matched_ctx=${ctx}_default`, {}, "vanilla-matched"),
-    newPlanItem(meta, sweep, level, `--ctx-size ${ctx} --parallel 1`, `llama_cpp_matched_ctx=${ctx}_parallel1`, {}, "vanilla-matched"),
-    newPlanItem(
-      meta,
-      sweep,
-      level,
-      `--ctx-size ${ctx} --parallel 1 --cache-type-k ${cacheType} --cache-type-v ${cacheType}`,
-      `llama_cpp_matched_ctx=${ctx}_parallel1_kv=${cacheType}`,
-      {},
-      "vanilla-matched",
-    ),
+  const { ctx, kvK, kvV } = anchor;
+  const rows: Array<{ args: string; label: string; dims: string[]; reason: string }> = [
+    {
+      args: `--ctx-size ${ctx}`,
+      label: `llama_cpp_matched_ctx=${ctx}_default`,
+      dims: ["ctx"],
+      reason: "raw llama.cpp constrained to the anchor candidate context",
+    },
+    {
+      args: `--ctx-size ${ctx} --parallel 1`,
+      label: `llama_cpp_matched_ctx=${ctx}_parallel1`,
+      dims: ["ctx", "parallel"],
+      reason: "anchor context plus single-slot parallelism matching the candidate profile",
+    },
+    {
+      args: `--ctx-size ${ctx} --parallel 1 --cache-type-k ${kvK} --cache-type-v ${kvV}`,
+      label: kvK === kvV
+        ? `llama_cpp_matched_ctx=${ctx}_parallel1_kv=${kvK}`
+        : `llama_cpp_matched_ctx=${ctx}_parallel1_kvk=${kvK}_kvv=${kvV}`,
+      dims: ["ctx", "parallel", "ctk", "ctv"],
+      reason: "anchor context, single slot, and candidate KV cache profile",
+    },
   ];
+  return rows.map((row) => {
+    const item = newPlanItem(meta, sweep, level, row.args, row.label, {}, "vanilla-matched");
+    item.fair_control_target_id = targetId;
+    item.fair_control_matched_dims = row.dims;
+    item.fair_control_reason = row.reason;
+    item.row_role = inferRowRole({
+      control_kind: "vanilla-matched",
+      workload_kind: "baseline",
+      fair_control_target_id: targetId,
+    });
+    return item;
+  });
 }
 
 export function invokePlan(
@@ -414,12 +439,16 @@ export function invokePlan(
       }
       const validCandidates = modelCandidates.filter((candidate) =>
         testCtxAllowedForModel(candidate.ctx, candidate.fromModelMax ? absoluteCtxCap : globalCtxCap, perModelCap));
+      let anchorPrimaryId = "";
       for (const candidate of validCandidates) {
         const kv = contextCandidateKv(candidate);
         const label = `ctx=${candidate.ctx}_${kv.label}`;
         const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
         const primary = newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy);
         plan.push(primary);
+        // validCandidates is ctx-ascending, so the last primary written is the
+        // anchor candidate the matched baselines compare against.
+        anchorPrimaryId = primary.id;
         const rescue = cfg.planning?.kv_rescue;
         const rescueK = rescue?.kv_k ?? "q4_0";
         const rescueV = rescue?.kv_v ?? "q4_0";
@@ -438,7 +467,13 @@ export function invokePlan(
       const anchor = validCandidates.at(-1);
       if (anchor) {
         const kv = contextCandidateKv(anchor);
-        for (const probe of matchedVanillaBaselines(meta, sweep, level, anchor.ctx, kv.k)) {
+        for (const probe of matchedVanillaBaselines(
+          meta,
+          sweep,
+          level,
+          { ctx: anchor.ctx, kvK: kv.k, kvV: kv.v },
+          anchorPrimaryId,
+        )) {
           plan.push(probe);
         }
         const args = `--ctx-size ${anchor.ctx} --gpu-layers 99 --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;

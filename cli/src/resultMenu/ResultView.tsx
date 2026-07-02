@@ -40,12 +40,14 @@ const STATUS_ORDER: Record<ResultStatus, number> = {
 };
 
 function rowRoleFromResult(result: Result): "candidate" | "raw_control" | "fair_control" | "diagnostic" {
+  const fairTarget = typeof result.fair_control_target_id === "string" ? result.fair_control_target_id.trim() : "";
   const explicit = result.row_role;
-  if (explicit === "candidate" || explicit === "raw_control" || explicit === "fair_control" || explicit === "diagnostic") {
+  if (explicit === "fair_control") return fairTarget ? "fair_control" : "diagnostic";
+  if (explicit === "candidate" || explicit === "raw_control" || explicit === "diagnostic") {
     return explicit;
   }
   if (result.control_kind === "vanilla") return "raw_control";
-  if (result.control_kind === "vanilla-matched") return "fair_control";
+  if (result.control_kind === "vanilla-matched") return fairTarget ? "fair_control" : "diagnostic";
   if (result.control_kind === "vanilla-adjacent" || result.control_kind) return "diagnostic";
   if (result.workload_kind && result.workload_kind !== "baseline") return "diagnostic";
   return "candidate";
@@ -105,7 +107,7 @@ function launchProfileFromResult(result: Result): string {
 function workloadFromResult(result: Result): string {
   if (rowRoleFromResult(result) === "raw_control") return "raw llama.cpp control";
   if (rowRoleFromResult(result) === "fair_control") return "fair comparison control";
-  if (result.control_kind === "vanilla-adjacent") return "matched vanilla baseline (legacy)";
+  if (result.control_kind === "vanilla-adjacent") return "legacy matched diagnostic";
   if (result.workload_kind === "prefill") return `prefill ${result.workload_prompt_tokens ?? result.prefill_target_tokens ?? "?"} tok`;
   if (result.workload_kind === "kv-fill") {
     const cached = result.kv_fill_cached_tokens != null ? ` · ${result.kv_fill_cached_tokens} cached` : "";
