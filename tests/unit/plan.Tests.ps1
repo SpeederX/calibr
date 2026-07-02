@@ -176,12 +176,14 @@ Describe "Plan workload identity" {
             -extraArgs "--ctx-size 16384" -label "ctx=16384_kv=q8_0" -idx 1
         Assert-Equal "Model_Q4_K_M__ctx_16384_kv_q8_0" $item.id
         Assert-Equal "baseline" $item.workload_kind
+        Assert-Equal "candidate" $item.row_role
     }
 
     It "marks a vanilla llama.cpp control without tuning arguments" {
         $item = New-PlanItem -meta (_meta) -sweep "context" -level "middle" `
             -extraArgs "" -label "vanilla_llama_cpp" -idx 1 -ControlKind "vanilla"
         Assert-Equal "vanilla" $item.control_kind
+        Assert-Equal "raw_control" $item.row_role
         Assert-Equal "" $item.extra_args
     }
 
@@ -190,6 +192,7 @@ Describe "Plan workload identity" {
             -extraArgs "--ctx-size 131072 --parallel 1" -label "llama_cpp_matched_ctx=131072_parallel1" `
             -idx 1 -ControlKind "vanilla-matched"
         Assert-Equal "vanilla-matched" $item.control_kind
+        Assert-Equal "fair_control" $item.row_role
         Assert-Equal "--ctx-size 131072 --parallel 1" $item.extra_args
     }
 

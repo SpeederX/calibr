@@ -1,4 +1,5 @@
 import type { GgufBlockTensorBytes } from "./offloadEstimator.js";
+import { inferRowRole, type RowRole } from "../rowRole.js";
 
 export interface PlanMeta {
   path: string;
@@ -98,6 +99,7 @@ export interface PlanItem {
   gguf_architecture: string | null | undefined;
   workload_kind: "baseline" | "prefill" | "kv-fill";
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
+  row_role: RowRole;
   conditional_kind?: "kv_rescue" | null;
   conditional_source_id?: string | null;
   prefill_target_tokens: number;
@@ -268,6 +270,7 @@ export function newPlanItem(
     gguf_architecture: meta.gguf_architecture,
     workload_kind: workloadKind,
     control_kind: controlKind,
+    row_role: inferRowRole({ control_kind: controlKind, workload_kind: workloadKind }),
     prefill_target_tokens: asInt(workload.prefillTokens),
     kv_fill_target_tokens: asInt(workload.kvFillTokens),
     label: `${meta.model} ${meta.variant} @ ${identityLabel}`,

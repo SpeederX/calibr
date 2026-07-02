@@ -229,6 +229,19 @@ function Get-WorkloadProfilesForContext {
     return @($profiles)
 }
 
+function Get-PlanRowRole {
+    param(
+        [string]$ControlKind = "",
+        [string]$WorkloadKind = "baseline"
+    )
+    if ($ControlKind -eq "vanilla") { return "raw_control" }
+    if ($ControlKind -eq "vanilla-matched") { return "fair_control" }
+    if ($ControlKind -eq "vanilla-adjacent") { return "diagnostic" }
+    if ($ControlKind) { return "diagnostic" }
+    if ($WorkloadKind -and $WorkloadKind -ne "baseline") { return "diagnostic" }
+    return "candidate"
+}
+
 function New-PlanItem {
     param(
         $meta,
@@ -286,6 +299,7 @@ function New-PlanItem {
         gguf_architecture = $meta.gguf_architecture
         workload_kind = $WorkloadKind
         control_kind = $(if ($ControlKind) { $ControlKind } else { $null })
+        row_role = Get-PlanRowRole -ControlKind $ControlKind -WorkloadKind $WorkloadKind
         conditional_kind = $(if ($ConditionalKind) { $ConditionalKind } else { $null })
         conditional_source_id = $(if ($ConditionalSourceId) { $ConditionalSourceId } else { $null })
         prefill_target_tokens = $PrefillTokens

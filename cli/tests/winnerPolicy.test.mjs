@@ -76,3 +76,12 @@ test("diagnostic workloads never replace a baseline winner", () => {
   ], "speed");
   assert.equal(winners.m.id, "baseline");
 });
+
+test("explicit row roles control winner eligibility", () => {
+  const winners = groupWinners([
+    { id: "fair", model: "m", ok: true, eval_tps: 500, row_role: "fair_control" },
+    { id: "diag", model: "m", ok: true, eval_tps: 400, row_role: "diagnostic" },
+    { id: "candidate", model: "m", ok: true, eval_tps: 50, row_role: "candidate" },
+  ], "speed");
+  assert.equal(winners.m.id, "candidate");
+});

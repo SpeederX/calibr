@@ -80,6 +80,15 @@ prefill target establishes the short-prompt baseline, then prefill and KV-fill
 use context ratios such as 25/50/75/90%. Tiny fixed targets must not be
 presented as evidence for high-context behavior.
 
+### Row role
+
+Result-row purpose. `candidate` rows are calibr-generated configs eligible for
+recommendations and launcher winners. `raw_control` is the untouched llama.cpp
+default control. `fair_control` is a declared comparison baseline for a specific
+claim/profile. `diagnostic` rows are probes, ablations, prefill/KV-fill stress
+rows, or legacy adjacent controls. Controls and diagnostics explain claims but
+are not winner-eligible.
+
 ### Launch profile
 
 The pair of requested runtime flags and effective values observed from
@@ -90,15 +99,14 @@ not directly comparable to calibrated configs until the launch profile is shown.
 
 ### Control run
 
-A non-winner diagnostic run used for comparison. `vanilla` is the raw
-llama.cpp-default control. `vanilla-matched` controls add one launch constraint
-at a time near the calibrated context target so calibr can attribute a speed gap
-to context, parallelism, KV-cache precision, or the remaining runtime flags.
-Matched vanilla controls are preferred for throughput-uplift claims because
-they avoid comparing a small calibrated context against a much larger raw
-llama.cpp default context. Older result files may contain `vanilla-adjacent`;
-that is a legacy alias for matched vanilla. Controls are never launcher
-winners.
+A non-winner row used for comparison. `vanilla` is the raw llama.cpp-default
+control (`row_role = raw_control`). A matched/fair control constrains llama.cpp
+to a declared comparison profile (`row_role = fair_control`). Additional
+matched rows used only to attribute a speed gap to context, parallelism,
+KV-cache precision, or remaining runtime flags are diagnostics
+(`row_role = diagnostic`). Older result files may contain `vanilla-adjacent`;
+treat it as diagnostic unless a report explicitly promotes it to a fair
+comparison baseline. Controls are never launcher winners.
 
 ### Winner
 
@@ -145,6 +153,35 @@ proof of spill.
 Planning heuristic based on installed VRAM, configured safety percentage, and
 estimated non-weight overhead. It narrows candidate configs; measured fit and
 spill determine actual safety.
+
+### VRAM available for run
+
+`VRAM safety budget - VRAM baseline`. This is the budget calibr uses when
+classifying whether a measured run is close to the practical VRAM wall. The
+initial pressure threshold is 90% of this value.
+
+### Residency
+
+Memory-regime classification derived from measured VRAM run usage, shared
+memory growth, failure state, and workload/offload type. It is not a raw
+hardware counter.
+
+Current states:
+
+- **vram-only** — dense/context-only run stayed within dedicated VRAM, below
+  the pressure threshold.
+- **vram-pressure** — dense/context-only run stayed within dedicated VRAM but
+  used at least 90% of `VRAM available for run`.
+- **shared-allocated** — shared memory grew above the configured significance
+  threshold, but correlated throughput degradation was not confirmed.
+- **spill-risk** — shared memory grew above threshold and KV-fill validation is
+  missing, so high-context spill is a warning, not a confirmed claim.
+- **spill-confirmed** — shared growth and KV-fill throughput degradation are
+  correlated across the estimated cliff.
+- **mixed-expected** — MoE, CPU expert, or partial-offload run where RAM/shared
+  memory is part of the intended strategy.
+- **mixed-pressure** — mixed/offload run close to the VRAM run budget.
+- **memory-failed** — load or execution failed with a memory-related cause.
 
 ## Timing vocabulary
 

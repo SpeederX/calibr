@@ -145,6 +145,7 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.repeat_eval_tps, 55);
   assert.equal(result.eval_spread_pct, 32.7);
   assert.equal(result.workload_kind, "kv-fill");
+  assert.equal(result.row_role, "diagnostic");
   assert.equal(result.prefill_target_tokens, 0);
   assert.equal(result.kv_fill_target_tokens, 49152);
   assert.equal(result.planning_mode, "adaptive-offload");
@@ -176,6 +177,7 @@ test("aggregateBenchResult preserves vanilla control provenance", () => {
     runs: [run(0, 7000, 30, 410, 46)],
   });
   assert.equal(result.control_kind, "vanilla");
+  assert.equal(result.row_role, "raw_control");
   assert.equal(result.extra_args, "");
 });
 

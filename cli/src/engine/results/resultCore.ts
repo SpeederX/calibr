@@ -1,4 +1,5 @@
 import { deriveMemoryPolicies } from "../bench/memoryPolicy.js";
+import { inferRowRole, type RowRole } from "../rowRole.js";
 
 export interface BenchItem {
   id?: string;
@@ -10,6 +11,7 @@ export interface BenchItem {
   sweep?: string;
   workload_kind?: "baseline" | "prefill" | "kv-fill";
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
+  row_role?: RowRole | string | null;
   prefill_target_tokens?: number;
   kv_fill_target_tokens?: number;
   reasoning_mode?: string | null;
@@ -38,6 +40,7 @@ export interface BenchConfig {
   llama_server_exe?: string;
   hardware?: {
     vram_total_mib?: number | null;
+    vram_safety_budget_mib?: number | null;
   };
   wddm_detection?: {
     shared_delta_confirm_mib?: number | null;
@@ -394,6 +397,7 @@ export function runStats(result: Record<string, unknown>): {
 export function buildReportRows(
   results: Array<Record<string, unknown>>,
   vramTotalMib: number,
+  options: { vramSafetyBudgetMib?: number | null } = {},
 ): Array<Record<string, unknown>> {
   const coldByModel = new Map<string, { disk: number; loadMs: number | null }>();
   const ordered = [...results].sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")));
@@ -405,12 +409,15 @@ export function buildReportRows(
     if (!current || disk > current.disk) coldByModel.set(model, { disk, loadMs });
   }
 
-  const memoryPolicies = deriveMemoryPolicies(results, vramTotalMib);
+  const memoryPolicies = deriveMemoryPolicies(results, vramTotalMib, {
+    vramSafetyBudgetMib: options.vramSafetyBudgetMib ?? null,
+  });
   return results.map((result) => {
     const cold = coldByModel.get(String(result.model ?? ""));
     return {
       ...result,
       metric_schema_version: num(result.metric_schema_version) ?? METRIC_SCHEMA_VERSION,
+      row_role: inferRowRole(result),
       failure_reason: result.failure_reason ?? null,
       unsupported_architecture: result.unsupported_architecture ?? null,
       ready: result.ready ?? null,
@@ -512,6 +519,7 @@ export function aggregateBenchResult(payload: {
     sweep: item.sweep,
     workload_kind: item.workload_kind ?? "baseline",
     control_kind: item.control_kind ?? null,
+    row_role: inferRowRole(item),
     prefill_target_tokens: int(item.prefill_target_tokens),
     kv_fill_target_tokens: int(item.kv_fill_target_tokens),
     reasoning_mode: item.reasoning_mode,

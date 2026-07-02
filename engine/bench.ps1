@@ -96,6 +96,21 @@ function Get-BenchArgInt {
     return $null
 }
 
+function Get-BenchRowRole {
+    param($Item)
+    if ($Item -and ($Item.PSObject.Properties.Name -contains 'row_role') -and $Item.row_role) {
+        return [string]$Item.row_role
+    }
+    $controlKind = if ($Item -and $Item.control_kind) { [string]$Item.control_kind } else { "" }
+    $workloadKind = if ($Item -and $Item.workload_kind) { [string]$Item.workload_kind } else { "baseline" }
+    if ($controlKind -eq "vanilla") { return "raw_control" }
+    if ($controlKind -eq "vanilla-matched") { return "fair_control" }
+    if ($controlKind -eq "vanilla-adjacent") { return "diagnostic" }
+    if ($controlKind) { return "diagnostic" }
+    if ($workloadKind -and $workloadKind -ne "baseline") { return "diagnostic" }
+    return "candidate"
+}
+
 function Update-AdaptiveSpeedSweepState {
     # Ordered offload/MoE sweeps normally rise toward a throughput peak and
     # then decline. Keep enough post-peak evidence to confirm the direction,
@@ -317,6 +332,7 @@ function New-AggregatedBenchResult {
         sweep           = $item.sweep
         workload_kind   = if ($item.workload_kind) { $item.workload_kind } else { 'baseline' }
         control_kind    = $item.control_kind
+        row_role        = Get-BenchRowRole -Item $item
         prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
         kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
         reasoning_mode  = $item.reasoning_mode
@@ -1519,6 +1535,9 @@ function Invoke-OneBench {
         }
         $cachedResult | Add-Member -NotePropertyName bench_session_id -NotePropertyValue $(if ($script:BENCH_SESSION_ID) { $script:BENCH_SESSION_ID } else { 'unknown' }) -Force
         $cachedResult | Add-Member -NotePropertyName bench_session_started_at -NotePropertyValue $(if ($script:BENCH_SESSION_STARTED_AT) { $script:BENCH_SESSION_STARTED_AT } else { '' }) -Force
+        if (-not ($cachedResult.PSObject.Properties.Name -contains 'row_role') -or -not $cachedResult.row_role) {
+            $cachedResult | Add-Member -NotePropertyName row_role -NotePropertyValue (Get-BenchRowRole -Item $cachedResult) -Force
+        }
         $cachedResult | Add-Member -NotePropertyName cache_reused -NotePropertyValue $true -Force
         $cachedResult | ConvertTo-Json -Depth 10 | Out-File -Encoding utf8 $jsonFile
         return $cachedResult
@@ -1539,6 +1558,7 @@ function Invoke-OneBench {
             series = $item.series; level = $item.level; sweep = $item.sweep
             workload_kind = if ($item.workload_kind) { $item.workload_kind } else { 'baseline' }
             control_kind = $item.control_kind
+            row_role = Get-BenchRowRole -Item $item
             prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
             kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
             reasoning_mode = $item.reasoning_mode; template_note = $item.template_note
@@ -1651,6 +1671,7 @@ function Invoke-OneBench {
                 sweep           = $item.sweep
                 workload_kind   = if ($item.workload_kind) { $item.workload_kind } else { 'baseline' }
                 control_kind    = $item.control_kind
+                row_role        = Get-BenchRowRole -Item $item
                 prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
                 kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
                 reasoning_mode  = $item.reasoning_mode
@@ -2158,6 +2179,7 @@ function Copy-PlanItemForDynamicContext {
     $clone['conditional_kind'] = $null
     $clone['conditional_source_id'] = $null
     $clone['workload_kind'] = 'baseline'
+    $clone['row_role'] = 'candidate'
     $clone['prefill_target_tokens'] = 0
     $clone['kv_fill_target_tokens'] = 0
     $clone['dynamic_plan_reason'] = $Reason

@@ -38,11 +38,40 @@ function safetyTag(r: Result, threshold: number): { text: string; color: string;
 const STATUS_ORDER: Record<ResultStatus, number> = {
   safe: 0, wddm: 0, high: 0, fail: 1, noload: 2, na: 3,
 };
+
+function rowRoleFromResult(result: Result): "candidate" | "raw_control" | "fair_control" | "diagnostic" {
+  const explicit = result.row_role;
+  if (explicit === "candidate" || explicit === "raw_control" || explicit === "fair_control" || explicit === "diagnostic") {
+    return explicit;
+  }
+  if (result.control_kind === "vanilla") return "raw_control";
+  if (result.control_kind === "vanilla-matched") return "fair_control";
+  if (result.control_kind === "vanilla-adjacent" || result.control_kind) return "diagnostic";
+  if (result.workload_kind && result.workload_kind !== "baseline") return "diagnostic";
+  return "candidate";
+}
+
+function roleLabel(result: Result): string {
+  switch (rowRoleFromResult(result)) {
+    case "candidate": return "cand";
+    case "raw_control": return "raw";
+    case "fair_control": return "fair";
+    case "diagnostic": return "diag";
+  }
+}
+
+const ROLE_ORDER: Record<ReturnType<typeof rowRoleFromResult>, number> = {
+  candidate: 0, raw_control: 1, fair_control: 2, diagnostic: 3,
+};
+
 function sortDrillConfigs(configs: Result[], threshold: number): Result[] {
   return [...configs].sort((a, b) => {
     const sa = STATUS_ORDER[classifyResult(a, threshold)];
     const sb = STATUS_ORDER[classifyResult(b, threshold)];
     if (sa !== sb) return sa - sb;
+    const ra = ROLE_ORDER[rowRoleFromResult(a)];
+    const rb = ROLE_ORDER[rowRoleFromResult(b)];
+    if (ra !== rb) return ra - rb;
     return (b.eval_tps ?? -1) - (a.eval_tps ?? -1);
   });
 }
@@ -74,8 +103,8 @@ function launchProfileFromResult(result: Result): string {
 }
 
 function workloadFromResult(result: Result): string {
-  if (result.control_kind === "vanilla") return "vanilla llama.cpp control";
-  if (result.control_kind === "vanilla-matched") return "matched vanilla baseline";
+  if (rowRoleFromResult(result) === "raw_control") return "raw llama.cpp control";
+  if (rowRoleFromResult(result) === "fair_control") return "fair comparison control";
   if (result.control_kind === "vanilla-adjacent") return "matched vanilla baseline (legacy)";
   if (result.workload_kind === "prefill") return `prefill ${result.workload_prompt_tokens ?? result.prefill_target_tokens ?? "?"} tok`;
   if (result.workload_kind === "kv-fill") {
@@ -215,7 +244,7 @@ function DetailView({
       <Box marginTop={1} flexDirection="column">
         <Box>
           <Text dimColor>
-            {"  "}{"config".padEnd(50)} {"safe".padEnd(6)} {" eval t/s"} {" prompt t/s"} {" vram".padStart(9)} {" ctx".padStart(7)} {" kv"}
+            {"  "}{"config".padEnd(50)} {"role".padEnd(5)} {"safe".padEnd(6)} {" eval t/s"} {" prompt t/s"} {" vram".padStart(9)} {" ctx".padStart(7)} {" kv"}
           </Text>
         </Box>
         {ordered.map((c, i) => {
@@ -226,6 +255,9 @@ function DetailView({
               <Text color={selected ? "cyan" : undefined} inverse={selected}>
                 {selected ? "▶ " : "  "}
                 {c.id.padEnd(50)}{" "}
+              </Text>
+              <Text color={rowRoleFromResult(c) === "candidate" ? "green" : "gray"}>
+                {roleLabel(c).padEnd(5)}{" "}
               </Text>
               <Text color={tag.color}>{tag.text}</Text>
               <Text color={selected ? "cyan" : undefined} inverse={selected}>
@@ -238,6 +270,7 @@ function DetailView({
       {sel && (
         <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="gray" paddingX={1}>
           <Text bold>{sel.label}</Text>
+          <Text dimColor>row role: {rowRoleFromResult(sel)}</Text>
           <Text dimColor>workload: {workloadFromResult(sel)}</Text>
           <Text dimColor>launch profile: {launchProfileFromResult(sel)}</Text>
           {sel.workload_kind !== "baseline" && (
@@ -269,6 +302,13 @@ function DetailView({
             <Text dimColor>shared peak: </Text>{sel.shared_peak_mib ?? "—"} MiB ·{" "}
             <Text dimColor>saturation: </Text>{((sel.wddm_vram_saturation ?? 0) * 100).toFixed(0)}%
           </Text>
+          {sel.residency && (
+            <Text>
+              <Text dimColor>residency: </Text>{sel.residency}
+              {sel.vram_pressure_ratio != null ? ` · VRAM budget use ${(sel.vram_pressure_ratio * 100).toFixed(0)}%` : ""}
+            </Text>
+          )}
+          {sel.residency_reason && <Text dimColor>{sel.residency_reason}</Text>}
         </Box>
       )}
       {notice && <Box marginTop={1}><Text color="cyan">{notice}</Text></Box>}

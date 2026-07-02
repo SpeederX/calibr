@@ -77,7 +77,7 @@ function Get-ResultKvQuality {
 }
 
 function Invoke-TsReportPayload {
-    param($results, $cfg, [int]$vramTotal)
+    param($results, $cfg, [int]$vramTotal, [int]$vramSafetyBudget = 0)
     $script = Resolve-TsResultCoreScript
     if (-not $script) { return $null }
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
@@ -86,6 +86,7 @@ function Invoke-TsReportPayload {
         results      = @($results)
         cfg          = $cfg
         vramTotalMib = $vramTotal
+        vramSafetyBudgetMib = $vramSafetyBudget
     } | ConvertTo-Json -Compress -Depth 20
     $payloadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-report-payload-{0}.json" -f ([Guid]::NewGuid().ToString("N")))
     try {
@@ -188,13 +189,19 @@ function Invoke-Report {
         return $r.model
     }
 
+    function Test-WinnerEligible {
+        param($r)
+        if ($r.PSObject.Properties.Name -contains 'row_role' -and $r.row_role) {
+            return ([string]$r.row_role -eq 'candidate')
+        }
+        return (-not $r.control_kind -and (-not $r.workload_kind -or $r.workload_kind -eq 'baseline'))
+    }
+
     $confirmMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_delta_confirm_mib) {
         [int]$cfg.wddm_detection.shared_delta_confirm_mib
     } else { 500 }
     $winners = @{}
-    foreach ($r in ($results | Where-Object {
-        $_.ok -and -not $_.control_kind -and (-not $_.workload_kind -or $_.workload_kind -eq 'baseline')
-    })) {
+    foreach ($r in ($results | Where-Object { $_.ok -and (Test-WinnerEligible $_) })) {
         $key = Get-GroupKey -r $r -mode $GroupBy
         if (Test-IsBetterWinner -candidate $r -current $winners[$key] -preferSpeed:$PreferSpeed -sharedConfirmMib $confirmMib) {
             $winners[$key] = $r
@@ -254,7 +261,8 @@ function Invoke-Report {
 
     # Build HTML (compact, self-contained)
     $vramTotal = if ($cfg.hardware -and $cfg.hardware.vram_total_mib) { [int]$cfg.hardware.vram_total_mib } else { 0 }
-    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal
+    $vramSafetyBudget = if ($cfg.hardware -and $cfg.hardware.vram_safety_budget_mib) { [int]$cfg.hardware.vram_safety_budget_mib } else { 0 }
+    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal -vramSafetyBudget $vramSafetyBudget
     if (-not $reportPayload) { throw "TypeScript report payload builder unavailable. Run 'npm run build' or reinstall calibr." }
     $resJson = @($reportPayload.rows) | ConvertTo-Json -Depth 10 -Compress
     $cfgJson = $reportPayload.cfg | ConvertTo-Json -Depth 10 -Compress

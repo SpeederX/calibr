@@ -2,6 +2,7 @@ import { spawn, spawnSync, ChildProcess } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve, parse as parsePath } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildReportRows } from "./engine/results/resultCore.js";
 import { groupWinners, isSafe as winnerIsSafe, type WinnerWithMeta } from "./engine/results/winnerPolicy.js";
 import { planCatalogIntake } from "./engine/catalog/modelIntake.js";
 
@@ -539,6 +540,7 @@ export interface Result {
   level?: "low" | "middle" | "high" | "ultra" | string | null;
   sweep?: "context" | "moe-cpu" | "offload" | string | null;
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
+  row_role?: "candidate" | "raw_control" | "fair_control" | "diagnostic" | string | null;
   conditional_kind?: "kv_rescue" | null;
   conditional_source_id?: string | null;
   model: string;
@@ -552,6 +554,10 @@ export interface Result {
   vram_peak_mib?: number;
   shared_peak_mib?: number;
   wddm_vram_saturation?: number;
+  residency?: string | null;
+  residency_reason?: string | null;
+  vram_available_for_run_mib?: number | null;
+  vram_pressure_ratio?: number | null;
   fit_status?: string;
   failure_reason?: string | null;
   failure?: {
@@ -646,7 +652,10 @@ export function readResults(): Result[] {
     const r = readJsonSafe<Result | null>(join(CALIBR_RESULTS_DIR, f), null);
     if (r && typeof r === "object") out.push(r);
   }
-  return out;
+  const cfg = loadConfig();
+  return buildReportRows(out as unknown as Array<Record<string, unknown>>, cfg.hardware?.vram_total_mib ?? 0, {
+    vramSafetyBudgetMib: cfg.hardware?.vram_safety_budget_mib ?? null,
+  }) as unknown as Result[];
 }
 
 // Same rule the engine uses: safety beats speed; among equally-safe, higher eval_tps wins.

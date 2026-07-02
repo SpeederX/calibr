@@ -349,6 +349,7 @@
         <tr><td><code>delivery gap</code></td><td>Interval between consecutive non-empty text deltas received by the client.</td><td><code>current delta arrival - previous delta arrival</code></td><td>Describes delivery smoothness without claiming to be token latency.</td></tr>
         <tr><td><code>VRAM run</code></td><td>Dedicated VRAM attributed to the benchmark after baseline adjustment.</td><td><code>system peak - pre-run baseline</code></td><td>Avoids charging desktop/background VRAM to the model.</td></tr>
         <tr><td><code>shared peak</code></td><td>Shared/spill GPU memory growth above baseline.</td><td><code>shared peak - shared baseline</code></td><td>Flags WDDM paging and likely PCIe/RAM latency penalties.</td></tr>
+        <tr><td><code>residency</code></td><td>Memory regime inferred from VRAM run, shared growth, failures, and workload type.</td><td><code>VRAM run / (VRAM safety budget - baseline)</code> plus shared/spill evidence</td><td>Separates healthy VRAM-only, expected mixed/offload, and likely spill cases.</td></tr>
         <tr><td><code>RAM Δ</code></td><td>Peak reduction in available system RAM.</td><td><code>available baseline - minimum available</code></td><td>Exposes host-memory pressure and CPU/offload cost.</td></tr>
         <tr><td><code>CPU / GPU %</code></td><td>Average utilization across samples.</td><td><code>sum(sample %) / sample count</code></td><td>Shows whether a run is CPU-bound, GPU-bound, or underutilized.</td></tr>
       </tbody>
@@ -600,8 +601,24 @@ function isSafe(result, confirmMib = DEFAULT_CONFIRM_MIB) {
     return finiteNumber(result.shared_peak_mib) <= confirmMib;
 }
 
+function rowRole(result) {
+    const explicit = typeof result.row_role === "string" ? result.row_role : "";
+    if (explicit === "candidate" || explicit === "raw_control" || explicit === "fair_control" || explicit === "diagnostic") {
+        return explicit;
+    }
+    if (result.control_kind === "vanilla")
+        return "raw_control";
+    if (result.control_kind === "vanilla-matched")
+        return "fair_control";
+    if (result.control_kind === "vanilla-adjacent" || result.control_kind)
+        return "diagnostic";
+    if (result.workload_kind && result.workload_kind !== "baseline")
+        return "diagnostic";
+    return "candidate";
+}
+
 function isWinnerEligible(result) {
-    return !result.control_kind && (!result.workload_kind || result.workload_kind === "baseline");
+    return rowRole(result) === "candidate";
 }
 
 function computeAnchors(results) {
@@ -880,7 +897,8 @@ function vanillaClaim(w, configs) {
   const sameSession = controls.filter(c =>
     c.bench_session_started_at && c.bench_session_started_at === w.bench_session_started_at
   );
-  const control = preferredComparisonBaseline(sameSession) || preferredComparisonBaseline(controls);
+  const control = preferredRawControl(sameSession) || preferredRawControl(controls)
+    || preferredFairControl(sameSession) || preferredFairControl(controls);
   if (!control) return '';
   if (!control.ok && w.ok) {
     return '<span class="winner-stat level-low" title="The comparison baseline did not complete, while the selected calibr config did.">calibr made it usable</span>';
@@ -891,9 +909,9 @@ function vanillaClaim(w, configs) {
   const delta = tuned - base;
   const pct = delta / base * 100;
   const sign = delta >= 0 ? '+' : '';
-  const title = isVanillaMatched(control)
-    ? 'Selected config versus the matched vanilla baseline from the same session when available.'
-    : 'Selected config versus the raw llama.cpp default control; no matched baseline was available.';
+  const title = isRawControl(control)
+    ? 'Selected config versus the raw llama.cpp default control.'
+    : 'Selected config versus a declared fair-control baseline; no raw control was available.';
   return '<span class="winner-stat" title="' + title + '">' +
     'calibr ' + sign + fmt1(pct) + '% (' + sign + fmt1(delta) + ' t/s)</span>';
 }
@@ -922,7 +940,7 @@ function winnerSummary(w, configs) {
 
 // ===========================================================================
 // Vanilla-vs-config comparison panel: a radar/star chart (left) that scales
-// every axis against the matched vanilla baseline when available, plus a prefill/KV-fill load curve
+// every axis against the raw llama.cpp control when available, plus a prefill/KV-fill load curve
 // (right) showing how throughput holds up as context fills. Both are
 // presentation over existing result fields — no metric is recomputed here.
 // ===========================================================================
@@ -930,24 +948,33 @@ function winnerSummary(w, configs) {
 // A config is a real, pickable candidate (not a control, not a diagnostic
 // workload row). These are what the lean drilldown table and the radar use.
 function isRealConfig(c) {
-  return !c.control_kind && (!c.workload_kind || c.workload_kind === 'baseline');
+  return rowRole(c) === 'candidate';
+}
+function isRawControl(c) {
+  return rowRole(c) === 'raw_control' || c.control_kind === 'vanilla';
 }
 function isVanillaMatched(c) {
-  return c.control_kind === 'vanilla-matched' || c.control_kind === 'vanilla-adjacent';
+  return rowRole(c) === 'fair_control' || c.control_kind === 'vanilla-matched' || c.control_kind === 'vanilla-adjacent';
 }
 function isVanillaAdjacent(c) { return isVanillaMatched(c); }
 function isComparisonBaseline(c) {
-  return c.control_kind === 'vanilla' || isVanillaMatched(c);
+  return isRawControl(c) || rowRole(c) === 'fair_control' || isVanillaMatched(c);
 }
-function preferredComparisonBaseline(configs) {
+function preferredRawControl(configs) {
+  if (!configs || !configs.length) return null;
+  return configs.find(c => isRawControl(c)) || null;
+}
+function preferredFairControl(configs) {
   if (!configs || !configs.length) return null;
   return configs.find(c => isVanillaMatched(c) && /parallel1_kv/i.test(c.label || c.id || ''))
     || configs.find(c => isVanillaMatched(c))
-    || configs.find(c => c.control_kind === 'vanilla')
     || null;
 }
-function isWorkloadRow(c) {
+function isLoadCurveRow(c) {
   return c.workload_kind === 'prefill' || c.workload_kind === 'kv-fill';
+}
+function isDiagnosticRow(c) {
+  return rowRole(c) === 'diagnostic' || rowRole(c) === 'fair_control' || isVanillaMatched(c) || isLoadCurveRow(c);
 }
 
 // Human-friendly config description for the lean picker, instead of the raw
@@ -975,13 +1002,19 @@ function kvQuantLabel(c) {
 // The vanilla control runs llama.cpp defaults, whose KV cache is float16; pin
 // that so the baseline row never shows an empty/parsed value.
 function kvCacheLabel(c) {
-  if (c.control_kind === 'vanilla') return 'f16';
+  if (rowRole(c) === 'raw_control' || c.control_kind === 'vanilla') return 'f16';
   return kvQuantLabel(c) || '–';
 }
 function configIdentity(c) {
-  if (c.control_kind === 'vanilla') return 'Raw llama.cpp default control';
+  if (rowRole(c) === 'raw_control' || c.control_kind === 'vanilla') return 'Raw llama.cpp default control';
   if (isVanillaMatched(c)) return 'Matched vanilla baseline';
   return 'Calibrated';
+}
+function comparisonBaselineIdentity(c) {
+  if (!c) return 'Comparison baseline';
+  if (rowRole(c) === 'raw_control' || c.control_kind === 'vanilla') return 'Comparison baseline (raw llama.cpp default)';
+  if (isVanillaMatched(c)) return 'Comparison baseline (matched vanilla)';
+  return 'Comparison baseline';
 }
 
 // Pick the comparison baseline to reference, preferring the matched vanilla
@@ -992,10 +1025,10 @@ function vanillaControlFor(configs, ref) {
     .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
   if (ref && ref.bench_session_started_at) {
     const sameSession = controls.filter(c => c.bench_session_started_at === ref.bench_session_started_at);
-    const match = preferredComparisonBaseline(sameSession);
+    const match = preferredRawControl(sameSession) || preferredFairControl(sameSession);
     if (match) return match;
   }
-  return preferredComparisonBaseline(controls);
+  return preferredRawControl(controls) || preferredFairControl(controls);
 }
 
 // Radar axes. `dir:'up'` means higher is better (ratio = config/vanilla);
@@ -1164,10 +1197,11 @@ function radarCardId(model) { return 'cmp-radar-' + String(model).replace(/[^\w]
 // Inner of the radar card (title + chart). Re-rendered on row selection.
 function radarCardInner(vanilla, selected) {
   const label = selected ? selected.label : 'config';
+  const baselineLabel = vanilla && isVanillaMatched(vanilla) ? 'matched baseline' : 'raw vanilla';
   const body = (vanilla && selected)
     ? renderRadar(vanilla, selected)
     : '<div class="compare-empty">No vanilla or matched baseline in this run — nothing to compare against.</div>';
-  return '<h4>vanilla vs <span class="meta">' + escapeHtml(label) + '</span></h4>' + body;
+  return '<h4>' + baselineLabel + ' vs <span class="meta">' + escapeHtml(label) + '</span></h4>' + body;
 }
 
 // Single-row panel: configs (left) · radar (middle, vs vanilla) · load curve
@@ -1176,7 +1210,7 @@ function radarCardInner(vanilla, selected) {
 // comparison baseline to reference.
 function comparisonPanel(model, configs, selected, configsCardHtml) {
   const vanilla = vanillaControlFor(configs, selected);
-  const hasCurve = configs.some(isWorkloadRow);
+  const hasCurve = configs.some(isLoadCurveRow);
   const cards = [configsCardHtml];
   if (vanilla && selected) {
     cards.push('<div class="compare-card" id="' + radarCardId(model) + '">' + radarCardInner(vanilla, selected) + '</div>');
@@ -1230,18 +1264,22 @@ function renderModelsList() {
         '<span class="fail-summary">' + noWinnerSummary(configs) + '</span>' +
         '<span></span>';
 
-    // Split the dense config dump into a lean, pickable table (real configs +
-    // the raw vanilla control) and a collapsed diagnostics view (matched vanilla
-    // probes + prefill/KV-fill workload rows). The probes/workload rows are
-    // what made the old single table "complete no sense"; the multi-metric
-    // detail now lives in the comparison radar, the curves in the load chart.
-    const tableConfigs = configs.filter(c => !isVanillaAdjacent(c) && !isWorkloadRow(c));
-    const diagConfigs  = configs.filter(c => isVanillaAdjacent(c) || isWorkloadRow(c));
-
     // The radar compares vanilla against the selected config (default = winner
     // or fastest real config); clicking another real row re-targets it.
     const selected = defaultCompareConfig(configs, w);
     const selectedId = selected ? selected.id : null;
+    const comparisonBaseline = selected ? vanillaControlFor(configs, selected) : null;
+
+    // Split the dense config dump into a lean normal table and a collapsed
+    // diagnostics view. Normal report view stays anchored to raw llama.cpp
+    // control + calibr candidates; matched/ablation/load rows live below.
+    const rawVanilla = configs.find(c => isRawControl(c));
+    const tableConfigs = [];
+    if (rawVanilla) tableConfigs.push(rawVanilla);
+    else if (comparisonBaseline) tableConfigs.push(comparisonBaseline);
+    for (const c of configs.filter(isRealConfig)) tableConfigs.push(c);
+    const tableIds = new Set(tableConfigs.map(c => c.id));
+    const diagConfigs  = configs.filter(c => isDiagnosticRow(c) && !tableIds.has(c.id));
 
     // Lean picker with context + KV as their own columns, plus prompt/eval t/s
     // and fit. Level and per-config VRAM are dropped — level is in the model
@@ -1250,19 +1288,20 @@ function renderModelsList() {
     let rows = '';
     for (const c of tableConfigs) {
       const isWin = w && c.id === w.id;
+      const isComparisonBaseline = comparisonBaseline && c.id === comparisonBaseline.id;
       const selectable = isRealConfig(c);
       const cls = [isWin ? 'is-winner' : '', selectable ? 'cfg-row' : '', (selectable && c.id === selectedId) ? 'cfg-selected' : ''].filter(Boolean).join(' ');
       const ctx = configContextSize(c);
       rows += '<tr' + (cls ? ' class="' + cls + '"' : '') +
               (selectable ? ' data-select-cfg="' + escapeHtml(c.id) + '" data-model="' + escapeHtml(model) + '"' : '') + '>' +
-              '<td>' + configIdentity(c) +
-                (c.control_kind === 'vanilla' ? ' <span class="meta">control</span>' : '') + '</td>' +
+              '<td>' + (isComparisonBaseline ? comparisonBaselineIdentity(c) : configIdentity(c)) +
+                (isComparisonBaseline ? ' <span class="meta">used by chart</span>' : ((rowRole(c) === 'raw_control' || c.control_kind === 'vanilla') ? ' <span class="meta">control</span>' : '')) + '</td>' +
               '<td class="num">' + (ctx ? ctx : '–') + '</td>' +
               '<td class="num">' + kvCacheLabel(c) + '</td>' +
               '<td class="num">' + fmt1(c.prompt_tps) + '</td>' +
               '<td class="num"><b>' + fmt1(c.eval_tps) + '</b></td>' +
               '<td class="' + fitClass(c) + '">' + fitLabel(c) + '</td>' +
-              '<td>' + ((!c.control_kind && (!c.workload_kind || c.workload_kind === 'baseline')) ? '<a class="bat-link" href="#" data-cfg-id="' + c.id + '">&darr; bat</a>' : '') + '</td>' +
+              '<td>' + (isRealConfig(c) ? '<a class="bat-link" href="#" data-cfg-id="' + c.id + '">&darr; bat</a>' : '') + '</td>' +
               '</tr>';
     }
     const configsCard =
@@ -1272,8 +1311,8 @@ function renderModelsList() {
           '<th class="num">Prompt t/s</th><th class="num">Eval t/s</th><th>Fit</th><th></th>' +
         '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 
-    // Diagnostics audit table: keeps the probes/workload rows reachable with
-    // the launch profile that explains why vanilla and calibr differ.
+    // Diagnostics audit table: keeps fair controls, ablations, and workload
+    // rows reachable with the launch profile that explains why rows differ.
     let diagRows = '';
     for (const c of diagConfigs) {
       const wddm = confirmedSharedMib(c) > 0 ? '<span class="wddm">+' + confirmedSharedMib(c) + '</span>' : '-';
@@ -1296,11 +1335,11 @@ function renderModelsList() {
         '</tr></thead><tbody>' + diagRows + '</tbody></table>'
       : '';
     // Per-config throughput & memory bars (folded in from the old global
-    // section), plus the matched-vanilla / load-curve audit rows.
+    // section), plus the control / ablation / load-curve audit rows.
     const diagBars = modelDiagnosticBars(model, tableConfigs);
     const diagHtml = (diagBars || auditTable)
       ? '<details class="diag-details"><summary>diagnostics · per-config throughput &amp; memory bars' +
-          (diagConfigs.length ? ' · ' + diagConfigs.length + ' matched-vanilla / load-curve row' + (diagConfigs.length === 1 ? '' : 's') + ' (excluded from winner selection)' : '') +
+          (diagConfigs.length ? ' · ' + diagConfigs.length + ' control / ablation / load-curve row' + (diagConfigs.length === 1 ? '' : 's') + ' (excluded from winner selection)' : '') +
           '</summary>' + diagBars + auditTable + '</details>'
       : '';
 
@@ -1574,10 +1613,10 @@ function renderScatter() {
   const innerW = W - M.l - M.r, innerH = H - M.t - M.b;
   const cap = (CFG.hardware && CFG.hardware.vram_total_mib) ? CFG.hardware.vram_total_mib : 8192;
   const ramTotal = (CFG.hardware && CFG.hardware.system_ram_total_mib) ? CFG.hardware.system_ram_total_mib : 0;
-  // Prefill / KV-fill diagnostic rows share the anchor config's footprint at
+  // Prefill / KV-fill and ablation diagnostics share anchor footprints at
   // varying times, which only adds a chaotic cluster here; keep the scatter to
-  // baseline/real configs and the vanilla control.
-  const pts = VIEW.filter(d => d.ok && d.time_total_sec != null && !isWorkloadRow(d)).map(d => ({
+  // candidate configs and the raw llama.cpp control.
+  const pts = VIEW.filter(d => d.ok && d.time_total_sec != null && (isRealConfig(d) || isRawControl(d))).map(d => ({
     d: d,
     x: d.time_total_sec,
     y: effectiveMemoryUsedMib(d, STATE.adjustScatterBaseline)
@@ -1862,6 +1901,16 @@ function renderWddmWatchlist() {
 function fitLabel(c) {
   if (!c) return '-';
   if (c.ok) {
+    switch (c.residency) {
+      case 'vram-only': return 'VRAM only';
+      case 'vram-pressure': return 'VRAM pressure';
+      case 'shared-allocated': return 'shared allocated';
+      case 'spill-risk': return 'might spill at high context';
+      case 'spill-confirmed': return 'spill confirmed';
+      case 'mixed-expected': return 'mixed expected';
+      case 'mixed-pressure': return 'mixed pressure';
+      case 'memory-failed': return 'memory failed';
+    }
     if (c.memory_state === 'spill_correlated_degradation') return 'spill + degradation';
     if (c.memory_state === 'spill_risk') return 'might spill at high context';
     if (c.memory_state === 'moe_shared_ambiguous') return 'MoE shared: ambiguous';
@@ -1978,7 +2027,7 @@ function layersLabel(d) {
 }
 
 function workloadLabel(d) {
-  if (d.control_kind === 'vanilla') return 'vanilla control';
+  if (rowRole(d) === 'raw_control' || d.control_kind === 'vanilla') return 'vanilla control';
   if (isVanillaMatched(d)) return 'matched vanilla baseline';
   const kind = d.workload_kind || 'baseline';
   if (kind === 'prefill') return 'prefill ' + (d.workload_prompt_tokens ?? d.prefill_target_tokens ?? '?') + ' tok';
@@ -1990,7 +2039,7 @@ function workloadLabel(d) {
 }
 
 function workloadTitle(d) {
-  if (d.control_kind === 'vanilla') return 'Untuned llama.cpp control. Only model/support assets and benchmark harness networking are supplied.';
+  if (rowRole(d) === 'raw_control' || d.control_kind === 'vanilla') return 'Untuned llama.cpp control. Only model/support assets and benchmark harness networking are supplied.';
   if (isVanillaMatched(d)) return 'Untuned llama.cpp baseline constrained to the calibrated comparison context/profile. It is excluded from winner selection and used as the fair comparison reference when available.';
   const kind = d.workload_kind || 'baseline';
   if (kind === 'baseline') return 'Standard measured request.';
@@ -2028,7 +2077,7 @@ function launchProfileTitle(d) {
     'effective n_parallel: ' + requestedOrDefault(d.effective_n_parallel),
     'flash attention: ' + requestedOrDefault(d.flash_attention_state)
   ];
-  if (d.control_kind === 'vanilla') {
+  if (rowRole(d) === 'raw_control' || d.control_kind === 'vanilla') {
     parts.push('vanilla uses llama.cpp defaults; compare throughput with calibrated configs only after checking this profile');
   } else if (isVanillaMatched(d)) {
     parts.push('matched vanilla constrains llama.cpp to the comparison context/profile; it is safer for throughput claims than the raw default control');
@@ -2154,7 +2203,7 @@ document.addEventListener('click', e => {
   tab.classList.add('active');
   const model = tabsEl.dataset.model;
   const m = BAR_METRICS.find(x => x.key === tab.dataset.metric) || BAR_METRICS[0];
-  const configs = VIEW.filter(c => c.model === model && !isVanillaAdjacent(c) && !isWorkloadRow(c));
+  const configs = VIEW.filter(c => c.model === model && (isRealConfig(c) || isRawControl(c)));
   const content = document.getElementById(diagBarsId(model));
   if (content) content.innerHTML = metricBars(configs, m);
 });

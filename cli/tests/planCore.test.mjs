@@ -77,6 +77,9 @@ test("invokePlan matches the PowerShell-equivalent mixed-sweep fixture", () => {
   const plan = invokePlan(catalog, cfg, modelsCatalog, presets);
   assert.equal(plan.filter((p) => p.control_kind === "vanilla").length, 3);
   assert.equal(plan.filter((p) => p.control_kind === "vanilla-matched").length, 3);
+  assert.ok(plan.filter((p) => p.control_kind === "vanilla").every((p) => p.row_role === "raw_control"));
+  assert.ok(plan.filter((p) => p.control_kind === "vanilla-matched").every((p) => p.row_role === "fair_control"));
+  assert.ok(plan.filter((p) => p.workload_kind && p.workload_kind !== "baseline").every((p) => p.row_role === "diagnostic"));
   assert.deepEqual(plan.filter((p) => !p.control_kind).map((p) => ({
     id: p.id,
     model: p.model,

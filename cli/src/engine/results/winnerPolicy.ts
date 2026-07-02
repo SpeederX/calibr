@@ -15,6 +15,7 @@ export interface WinnerPolicyResult {
   extra_args?: string | null;
   workload_kind?: string | null;
   control_kind?: string | null;
+  row_role?: string | null;
   [key: string]: unknown;
 }
 
@@ -69,8 +70,20 @@ export function isSafe(result: WinnerPolicyResult, confirmMib = DEFAULT_CONFIRM_
   return finiteNumber(result.shared_peak_mib) <= confirmMib;
 }
 
+export function rowRole(result: WinnerPolicyResult): "candidate" | "raw_control" | "fair_control" | "diagnostic" {
+  const explicit = typeof result.row_role === "string" ? result.row_role : "";
+  if (explicit === "candidate" || explicit === "raw_control" || explicit === "fair_control" || explicit === "diagnostic") {
+    return explicit;
+  }
+  if (result.control_kind === "vanilla") return "raw_control";
+  if (result.control_kind === "vanilla-matched") return "fair_control";
+  if (result.control_kind === "vanilla-adjacent" || result.control_kind) return "diagnostic";
+  if (result.workload_kind && result.workload_kind !== "baseline") return "diagnostic";
+  return "candidate";
+}
+
 export function isWinnerEligible(result: WinnerPolicyResult): boolean {
-  return !result.control_kind && (!result.workload_kind || result.workload_kind === "baseline");
+  return rowRole(result) === "candidate";
 }
 
 export function computeAnchors(results: WinnerPolicyResult[]): WinnerPolicyAnchors {
@@ -194,6 +207,7 @@ export function createReportWinnerPolicySource(): string {
     ctxValue,
     kvQualityValue,
     isSafe,
+    rowRole,
     isWinnerEligible,
     computeAnchors,
     winnerScore,

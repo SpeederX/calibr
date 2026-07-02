@@ -11,6 +11,7 @@ const base = [
 test("shared growth without KV-fill is risk, not confirmed degradation", () => {
   const policy = deriveMemoryPolicies(base, 8192).get("c");
   assert.equal(policy.memory_state, "spill_risk");
+  assert.equal(policy.residency, "spill-risk");
   assert.match(policy.memory_state_reason, /Might spill/);
   assert.ok(policy.estimated_cliff_tokens > 65536);
 });
@@ -23,6 +24,7 @@ test("confirms degradation only when KV-fill crosses the cliff with shared alloc
   ];
   const policy = deriveMemoryPolicies([...base, ...fills], 8192).get("c");
   assert.equal(policy.memory_state, "spill_correlated_degradation");
+  assert.equal(policy.residency, "spill-confirmed");
   assert.ok(policy.cliff_degradation_pct > 20);
 });
 
@@ -32,4 +34,17 @@ test("keeps MoE shared allocation ambiguous", () => {
     ok: true, vram_peak_mib: 7000, shared_peak_mib: 2000,
   }], 8192).get("m");
   assert.equal(policy.memory_state, "moe_shared_ambiguous");
+  assert.equal(policy.residency, "mixed-expected");
+});
+
+test("uses safety budget minus baseline for VRAM pressure", () => {
+  const [safe, pressure] = [
+    { id: "s", model: "D", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6000, vram_baseline_mib: 1000, shared_peak_mib: 0 },
+    { id: "p", model: "E", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6500, vram_baseline_mib: 1000, shared_peak_mib: 0 },
+  ];
+  const policies = deriveMemoryPolicies([safe, pressure], 8192, { vramSafetyBudgetMib: 7782 });
+  assert.equal(policies.get("s").residency, "vram-only");
+  assert.equal(policies.get("p").residency, "vram-pressure");
+  assert.equal(policies.get("p").vram_available_for_run_mib, 6782);
+  assert.ok(policies.get("p").vram_pressure_ratio >= 0.9);
 });

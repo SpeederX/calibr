@@ -22,12 +22,17 @@ interface ResultCorePayload {
   result?: Record<string, unknown>;
   results?: Array<Record<string, unknown>>;
   vramTotalMib?: number;
+  vramSafetyBudgetMib?: number;
   sharedConfirmMib?: number;
   session?: unknown;
 }
 
 function failure(error: string): Record<string, unknown> {
   return { ok: false, error };
+}
+
+function positiveNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 function readStdin(): Promise<string> {
@@ -102,7 +107,9 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
     if (!Array.isArray(payload.results)) return failure("report-fields requires results[]");
     return {
       ok: true,
-      result: buildReportRows(payload.results, payload.vramTotalMib ?? 0),
+      result: buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
+        vramSafetyBudgetMib: positiveNumber(payload.vramSafetyBudgetMib),
+      }),
     };
   }
   if (payload.action === "report-payload") {
@@ -118,7 +125,9 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
     return {
       ok: true,
       result: {
-        rows: buildReportRows(payload.results, payload.vramTotalMib ?? 0),
+        rows: buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
+          vramSafetyBudgetMib: positiveNumber(payload.vramSafetyBudgetMib) ?? positiveNumber(hardware.vram_safety_budget_mib),
+        }),
         cfg,
       },
     };
