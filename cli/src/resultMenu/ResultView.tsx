@@ -309,6 +309,15 @@ function DetailView({
             </Text>
           )}
           {sel.residency_reason && <Text dimColor>{sel.residency_reason}</Text>}
+          {sel.recommendation && (
+            <Text>
+              <Text dimColor>recommendation: </Text>{sel.recommendation}
+              {sel.resource_fit ? ` · fit ${sel.resource_fit}` : ""}
+              {sel.usability ? ` · ${sel.usability}` : ""}
+              {sel.measurement_confidence ? ` · ${sel.measurement_confidence}` : ""}
+            </Text>
+          )}
+          {sel.recommendation_reason && <Text dimColor>{sel.recommendation_reason}</Text>}
         </Box>
       )}
       {notice && <Box marginTop={1}><Text color="cyan">{notice}</Text></Box>}

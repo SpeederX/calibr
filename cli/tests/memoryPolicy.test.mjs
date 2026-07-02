@@ -40,11 +40,28 @@ test("keeps MoE shared allocation ambiguous", () => {
 test("uses safety budget minus baseline for VRAM pressure", () => {
   const [safe, pressure] = [
     { id: "s", model: "D", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6000, vram_baseline_mib: 1000, shared_peak_mib: 0 },
-    { id: "p", model: "E", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6500, vram_baseline_mib: 1000, shared_peak_mib: 0 },
+    { id: "p", model: "E", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6200, vram_baseline_mib: 1000, shared_peak_mib: 0 },
   ];
   const policies = deriveMemoryPolicies([safe, pressure], 8192, { vramSafetyBudgetMib: 7782 });
   assert.equal(policies.get("s").residency, "vram-only");
   assert.equal(policies.get("p").residency, "vram-pressure");
+  assert.equal(policies.get("p").resource_fit, "max-usage");
+  assert.equal(policies.get("p").usability, "unusable");
   assert.equal(policies.get("p").vram_available_for_run_mib, 6782);
   assert.ok(policies.get("p").vram_pressure_ratio >= 0.9);
+});
+
+test("derives recommendation axes from resource fit and usability", () => {
+  const rows = [
+    { id: "light", model: "R", variant: "1B", ok: true, vram_peak_mib: 1000, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 80 },
+    { id: "loaded", model: "S", variant: "4B", ok: true, vram_peak_mib: 4500, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 40 },
+    { id: "crawl", model: "T", variant: "120B", ok: true, vram_peak_mib: 7600, vram_baseline_mib: 0, shared_peak_mib: 2200, eval_tps: 1.5 },
+  ];
+  const policies = deriveMemoryPolicies(rows, 8192, { vramSafetyBudgetMib: 7782 });
+  assert.equal(policies.get("light").resource_fit, "light-fit");
+  assert.equal(policies.get("light").recommendation, "efficient-candidate");
+  assert.equal(policies.get("loaded").resource_fit, "loaded");
+  assert.equal(policies.get("loaded").recommendation, "right-sized-candidate");
+  assert.equal(policies.get("crawl").usability, "crawl");
+  assert.equal(policies.get("crawl").recommendation, "experimental");
 });

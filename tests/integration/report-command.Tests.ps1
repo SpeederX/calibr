@@ -63,6 +63,8 @@ Describe "report.template.html structure (v1.2 redesign)" {
     }
     It "surfaces failure_reason for failed configs and 'no winner' models" {
         Assert-True ($tpl -match 'function fitLabel')                "fitLabel helper missing"
+        Assert-True ($tpl -match 'function recommendationLabel')     "recommendationLabel helper missing"
+        Assert-True ($tpl -match 'right-sized-candidate')            "recommendation labels missing from template"
         Assert-True ($tpl -match 'function failureLabel')            "failureLabel helper missing"
         Assert-True ($tpl -match 'function noWinnerSummary')         "noWinnerSummary helper missing"
         Assert-True ($tpl -match 'unsupported_architecture')         "structured unsupported architecture case missing from fitLabel"

@@ -183,6 +183,39 @@ Current states:
 - **mixed-pressure** — mixed/offload run close to the VRAM run budget.
 - **memory-failed** — load or execution failed with a memory-related cause.
 
+### Resource fit
+
+How much the run config loads this machine, independent of model size and
+speed:
+
+`light-fit`, `comfortable`, `loaded`, `max-usage`, `stretch`.
+
+The initial numeric anchor uses `VRAM run / VRAM available for run`:
+
+- `< 25%`: `light-fit`
+- `25-40%`: `comfortable`
+- `40-80%`: `loaded`
+- `80-95%`: `max-usage`
+- `>= 95%`: `stretch`
+
+Shared-memory pressure can raise the bucket. MoE and explicit offload are
+classified as mixed residency first, then resource fit is interpreted as a
+mixed CPU/GPU regime rather than dense spill by default.
+
+### Usability
+
+Whether the measured decode speed is practical for the intended use:
+
+- `usable`: `eval_tps >= 7`
+- `slow`: `3 <= eval_tps < 7`
+- `crawl`: `0 < eval_tps < 3`
+- `unusable`: no practical measured response
+
+### Recommendation
+
+Derived verdict from status, usability, degradation, resource fit and
+confidence. `right-sized` is a recommendation, not a raw resource-fit bucket.
+
 ## Timing vocabulary
 
 ### Server clock

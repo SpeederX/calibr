@@ -558,6 +558,12 @@ export interface Result {
   residency_reason?: string | null;
   vram_available_for_run_mib?: number | null;
   vram_pressure_ratio?: number | null;
+  resource_fit?: string | null;
+  usability?: string | null;
+  degradation?: string | null;
+  measurement_confidence?: string | null;
+  recommendation?: string | null;
+  recommendation_reason?: string | null;
   fit_status?: string;
   failure_reason?: string | null;
   failure?: {
