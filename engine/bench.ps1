@@ -2626,15 +2626,30 @@ function Invoke-Bench {
                     -State $currentState -EvalTps ([double]$r.eval_tps) -ConfigId ([string]$item.id) `
                     -DeclineTolerancePct $declineTolerance -DescendingPointsToStop $descendingPoints
                 $speedSweepStates[$speedKey] = $decision.state
+                $speedStopAllowed = $true
+                if ($item.sweep -eq 'moe-cpu') {
+                    $currentMoe = if ($r.requested_n_cpu_moe -ne $null) {
+                        [int]$r.requested_n_cpu_moe
+                    } else {
+                        Get-BenchArgInt -Args $item.extra_args -Names @('--n-cpu-moe', '-ncmoe')
+                    }
+                    $anchors = @()
+                    if ($item.structural_n_cpu_moe -ne $null) { $anchors += [int]$item.structural_n_cpu_moe }
+                    if ($item.verified_n_cpu_moe -ne $null) { $anchors += [int]$item.verified_n_cpu_moe }
+                    if ($null -ne $currentMoe -and $anchors.Count -gt 0) {
+                        $ridgeHigh = ([int]($anchors | Measure-Object -Maximum).Maximum) + 2
+                        if ($currentMoe -lt $ridgeHigh) { $speedStopAllowed = $false }
+                    }
+                }
 
                 $r | Add-Member -NotePropertyName speed_sweep_relation -NotePropertyValue $decision.relation -Force
                 $r | Add-Member -NotePropertyName speed_sweep_best_eval_tps -NotePropertyValue $decision.state.best_eval_tps -Force
                 $r | Add-Member -NotePropertyName speed_sweep_below_peak_count -NotePropertyValue $decision.state.below_peak_count -Force
-                $r | Add-Member -NotePropertyName speed_sweep_stop_triggered -NotePropertyValue ($decision.should_stop -and -not $fullCurve) -Force
+                $r | Add-Member -NotePropertyName speed_sweep_stop_triggered -NotePropertyValue ($decision.should_stop -and -not $fullCurve -and $speedStopAllowed) -Force
                 $resultFile = Join-Path $CALIBR_RESULTS_DIR "$($item.id).json"
                 $r | ConvertTo-Json -Depth 10 | Out-File -Encoding utf8 $resultFile
 
-                if ($decision.should_stop -and -not $fullCurve) {
+                if ($decision.should_stop -and -not $fullCurve -and $speedStopAllowed) {
                     $bestEval = [math]::Round([double]$decision.state.best_eval_tps, 2)
                     $abandoned[$sweepAbandonmentKey] = "adaptive speed sweep passed its peak ($bestEval t/s); $descendingPoints descending points confirmed"
                     Write-Host ("  -> adaptive stop: peak {0} t/s at {1}; later {2} configs in this sweep will be skipped" -f `
