@@ -122,6 +122,29 @@ raw default is faster, but it uses a smaller/easier context and default f16 KV.
 Claims must not imply "calibr beats vanilla" unless the displayed baseline is
 the exact baseline used for the delta.
 
+### Claim noise gate
+
+A measured delta may be stated as a claim only when it exceeds the noise of
+the measurements behind it:
+
+```text
+claimable when: abs(delta_pct) > combined_noise_band_pct
+combined_noise_band_pct = max(spread_candidate_pct, spread_baseline_pct, 5%)
+```
+
+Below the gate, the claim must be worded as parity:
+
+```text
+parity within noise (delta +2.1%, noise band 5%)
+```
+
+The gate applies only to measured metrics: eval/prompt throughput, power,
+memory peaks. Declared config dimensions — context size, KV-cache profile,
+parallelism — are facts, not measurements, and carry no noise band; "+75%
+context" needs no gate. The `max(...)` combination is a deliberate simple
+start; it can be refined (for example quadrature) once spreads are tracked on
+both sides of every claim.
+
 ## Objectives and constraints
 
 Objectives rank candidates. Constraints filter candidates before ranking.
@@ -180,19 +203,25 @@ Capability class is an a-priori model attribute. It is a rough proxy, not a
 quality benchmark. It should be declared explicitly so the report does not
 pretend that runtime metrics measure model intelligence.
 
-Initial size bands:
+Size bands are contiguous and total: every parameter count maps to exactly one
+band, with no gaps between bands.
 
-- `micro`: about 0-2B parameters;
-- `small`: about 3-4B parameters;
-- `medium`: about 7-9B parameters;
-- `large`: about 12-14B parameters;
-- `xlarge`: about 20-35B parameters;
-- `frontier`: about 70B+ parameters.
+- `micro`: < 3B parameters;
+- `small`: 3B to < 7B;
+- `medium`: 7B to < 14B;
+- `large`: 14B to < 35B;
+- `xlarge`: 35B to < 70B;
+- `frontier`: >= 70B.
 
-MoE models should display both total and active parameters when known. The
-capability class is normally based on total model scale unless the catalog
-provides a better override. Example: `Gemma 26B-A4B` can be shown as
-`xlarge, active ~4B`.
+Capability class is derived at report time from catalog/GGUF parameter counts.
+It is never persisted in result rows, so a future band revision applies
+retroactively to all stored results without data migration.
+
+MoE models should display both total and active parameters when known. Total
+parameters describe weight/theoretical capacity; active parameters describe
+the average per-token compute cost. The capability class is normally based on
+total model scale unless the catalog provides a better override. Example:
+`Gemma 26B-A4B` can be shown as `large, active ~4B`.
 
 ### By hardware fit
 
@@ -263,11 +292,21 @@ Shared-memory pressure is tracked as a separate class and can raise the minimum
 resource-fit bucket:
 
 ```text
-none       < 500 MiB
-minor      500-1024 MiB
-pressure   1024-2048 MiB
+none       < shared_noise_floor_mib   (default 500)
+minor      floor - 1024 MiB
+pressure   1024 - 2048 MiB
 high       > 2048 MiB
 ```
+
+These MiB values are empirical per-machine policy defaults, calibrated on the
+original WDDM / RTX 2070 8 GB machine. They are not universal laws and they
+are deliberately not pure percentages of VRAM: shared memory includes fixed
+OS/driver components that do not scale with VRAM size. They must live as named
+config keys (`shared_noise_floor_mib`, `shared_pressure_mib`,
+`shared_high_mib`) with one source of truth: the winner safety policy and the
+residency/memory policy must read the same noise floor
+(`wddm_detection.shared_delta_confirm_mib` today), not keep independent
+copies of the same constant.
 
 ### Residency and spill state
 
@@ -309,6 +348,14 @@ and for saying that a run is heavily loaded, but it is not proof of spill and
 must not be the only reason a run becomes `stretch`. `stretch` needs observed
 pressure evidence such as significant shared memory, spill-risk /
 spill-confirmed residency, mixed-pressure, or measured degradation.
+
+Resource fit is **session-scoped**. The denominator subtracts the session VRAM
+baseline, so the same config can legitimately carry different fit labels in
+different sessions (a browser or IDE open during one session changes the
+budget). Cross-session views must display the session baseline next to fit
+labels and must not blindly rank rows by resource fit computed against
+different baselines. Ranking across sessions is done on measured metrics; fit
+is shown as session context.
 
 For dense/context-only runs, RAM is not part of the normal residency decision
 unless shared memory rises. For MoE and explicit partial-offload runs, mixed
@@ -430,6 +477,12 @@ when the other axes also support that verdict
 Usability is not resource fit. It describes whether the measured speed is
 practical for the intended use.
 
+The current measure is **decode usability**: it looks at `eval_tps` only.
+Interactive usability is a stronger claim that also needs prefill / TTFT /
+request latency, and is future work. Until that exists, report wording must
+not say "usable chat" from decode throughput alone; a config can decode fast
+and still take a minute of prefill at high context.
+
 Initial bands can be simple and adjustable:
 
 - `usable`: eval throughput is comfortably above the interactive floor;
@@ -466,13 +519,32 @@ fast and max-usage, while Qwen 9B at very high context can remain above
 the interactive usability floor but lose most of its throughput due to spill or
 context pressure.
 
-A starting dense-model calculation:
+The implemented dense-model measurement is cliff-based, from the KV-fill
+diagnostic:
 
 ```text
-plateau_eval = median eval_tps of nearby stable/safe configs in the same
-               model + variant + cache profile family
-degradation_pct = 1 - current_eval_tps / plateau_eval
+expected_eval    = eval extrapolated from the clean pre-cliff KV-fill trend
+degradation_pct  = max(0, (expected_eval - measured_eval) / expected_eval)
 ```
+
+An earlier draft defined degradation against the median of "nearby stable/safe
+configs". That formulation was dropped: "nearby" was undefined and the
+definition was circular (whether a config counts as safe partly depends on
+degradation evidence). It can return later only with a non-circular anchor
+and a minimum-sample rule.
+
+Attribution is per row, not per model:
+
+```text
+rows at/beyond the estimated cliff -> carry the measured cliff degradation
+rows below the estimated cliff    -> degradation unknown unless separately
+                                     measured
+```
+
+A model with a measured cliff at high context must not propagate that
+degradation label to its low-context rows. `unknown` is not `none`: rules must
+not treat a missing measurement as evidence of health, and must not demote a
+row for lacking KV-fill coverage.
 
 Initial bands:
 
@@ -515,8 +587,22 @@ orthogonal to both resource fit and usability.
   did not complete the normal measurement contract.
 - `failed`: no measured result can be used for ranking.
 
-Confidence should affect claim wording and winner eligibility. It should not be
+Confidence affects claim wording and winner eligibility. It should not be
 encoded as a resource-fit bucket.
+
+Winner eligibility gate:
+
+```text
+reliable, noisy   -> eligible for normal winner selection
+limited           -> eligible only as an explicitly marked fallback, when the
+                     model has no reliable/noisy candidate; the winner claim
+                     must be worded as tentative
+partial, failed   -> never a winner
+```
+
+The fallback must be deterministic and explicit (a marked fallback winner, not
+a silent promotion). No distance heuristics: either the model has a
+reliable/noisy candidate or it does not.
 
 ### Result status
 
@@ -555,7 +641,7 @@ Initial neutral recommendation tree:
 4. degradation == critical
    -> stretch compromise
 
-5. degradation == severe and resource_fit in {max-usage, stretch}
+5. degradation == severe
    -> stretch compromise
 
 6. resource_fit == stretch
@@ -573,6 +659,13 @@ Initial neutral recommendation tree:
 10. resource_fit == light-fit
    -> efficient candidate
 ```
+
+Severe or critical degradation always demotes to `stretch compromise`,
+regardless of resource fit. When that combination appears with a *sane* fit
+(`comfortable` or `loaded`), the pairing is anomalous: throughput collapse
+without resource pressure suggests a polluted measurement or external
+interference rather than a genuine hardware edge. That row's measurement
+confidence is capped at `noisy` so the claim wording reflects the suspicion.
 
 Confidence does not normally select the recommendation class. It modulates the
 claim strength:
@@ -619,20 +712,29 @@ row_role == candidate
 Control and diagnostic rows remain visible because they explain claims, but
 they do not win normal recommendation categories.
 
-Open point: current `llama_cpp_matched_*` rows can follow the largest profile
-generated by the planner, such as Qwen 9B matched at 262k context. That can be
-useful as an extreme diagnostic, but it is not automatically a fair baseline
-for the raw vanilla row or for the best calibr candidate. A `fair_control` row
-should match a declared candidate/profile and the report must state which
-candidate/profile it is comparing against.
-
-Baseline policy still needs one explicit decision before implementation:
+Decided baseline policy (July 2026):
 
 - raw default remains the "what llama.cpp does by itself" control row;
-- fair baseline should be generated against a declared target candidate/profile,
+- fair baseline is generated against a declared target candidate/profile,
   not against the largest or most extreme planner profile by accident;
 - diagnostic matched rows may still exist, but must be marked as `diagnostic`
   unless they are the declared `fair_control` for a specific claim.
+
+A `fair_control` row must record its target at generation time:
+
+```text
+fair_control_target_id     = id of the candidate row/profile it matches
+fair_control_matched_dims  = declared matched dimensions, e.g.
+                             [ctx, parallel, ctk, ctv, fa]
+fair_control_reason        = short human-readable statement of what the
+                             comparison is for
+```
+
+These fields are part of the stored row schema, not report-time derivation: a
+matched row generated without a declared target cannot be repaired later and
+must be classified as `diagnostic`, not `fair_control`. Historical
+`llama_cpp_matched_*` rows that follow the largest planner profile (such as
+Qwen 9B matched at 262k context) are extreme diagnostics, not fair baselines.
 
 Normal report views and diagnostic drilldowns should stay separate:
 
