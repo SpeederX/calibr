@@ -350,7 +350,7 @@
         <tr><td><code>VRAM run</code></td><td>Dedicated VRAM attributed to the benchmark after baseline adjustment.</td><td><code>system peak - pre-run baseline</code></td><td>Avoids charging desktop/background VRAM to the model.</td></tr>
         <tr><td><code>shared peak</code></td><td>Shared/spill GPU memory growth above baseline.</td><td><code>shared peak - shared baseline</code></td><td>Flags WDDM paging and likely PCIe/RAM latency penalties.</td></tr>
         <tr><td><code>residency</code></td><td>Memory regime inferred from VRAM run, shared growth, failures, and workload type.</td><td><code>VRAM run / (VRAM safety budget - baseline)</code> plus shared/spill evidence</td><td>Separates healthy VRAM-only, expected mixed/offload, and likely spill cases.</td></tr>
-        <tr><td><code>recommendation</code></td><td>Derived verdict from resource fit, usability, degradation, confidence and status.</td><td><code>ordered policy tree: failed → usability → degradation → resource_fit</code></td><td>Turns raw measurements into an explainable candidate label without hiding tradeoffs.</td></tr>
+        <tr><td><code>recommendation</code></td><td>Derived verdict from resource fit, decode usability, degradation, confidence and status.</td><td><code>ordered policy tree: failed → decode usability → degradation → resource_fit</code></td><td>Turns raw measurements into an explainable candidate label without hiding tradeoffs.</td></tr>
         <tr><td><code>RAM Δ</code></td><td>Peak reduction in available system RAM.</td><td><code>available baseline - minimum available</code></td><td>Exposes host-memory pressure and CPU/offload cost.</td></tr>
         <tr><td><code>CPU / GPU %</code></td><td>Average utilization across samples.</td><td><code>sum(sample %) / sample count</code></td><td>Shows whether a run is CPU-bound, GPU-bound, or underutilized.</td></tr>
       </tbody>
@@ -932,6 +932,12 @@ document.addEventListener('click', e => {
 function fmt1(v)  { return (v == null) ? '-' : (+v).toFixed(1); }
 function fmt0(v)  { return (v == null) ? '-' : Math.round(+v).toString(); }
 function fmt2(v)  { return (v == null) ? '-' : (+v).toFixed(2); }
+function evalSpreadPct(d) {
+  return Number.isFinite(+d.eval_spread_pct) ? Math.max(0, +d.eval_spread_pct) : 0;
+}
+function claimNoiseBandPct(a, b) {
+  return Math.max(evalSpreadPct(a), evalSpreadPct(b), 5);
+}
 
 function vanillaClaim(w, configs) {
   const controls = configs
@@ -952,9 +958,14 @@ function vanillaClaim(w, configs) {
   const delta = tuned - base;
   const pct = delta / base * 100;
   const sign = delta >= 0 ? '+' : '';
+  const noiseBand = claimNoiseBandPct(w, control);
   const title = isRawControl(control)
     ? 'Selected config versus the raw llama.cpp default control.'
     : 'Selected config versus a declared fair-control baseline; no raw control was available.';
+  if (Math.abs(pct) <= noiseBand) {
+    return '<span class="winner-stat" title="' + title + ' Delta is within the combined run-spread/noise gate.">' +
+      'calibr parity within noise (' + sign + fmt1(pct) + '%, band ' + fmt1(noiseBand) + '%)</span>';
+  }
   return '<span class="winner-stat" title="' + title + '">' +
     'calibr ' + sign + fmt1(pct) + '% (' + sign + fmt1(delta) + ' t/s)</span>';
 }
@@ -2028,7 +2039,7 @@ function recommendationTitle(c) {
   const parts = [];
   if (c.recommendation) parts.push('recommendation: ' + c.recommendation);
   if (c.resource_fit) parts.push('resource fit: ' + c.resource_fit);
-  if (c.usability) parts.push('usability: ' + c.usability);
+  if (c.usability) parts.push('decode usability: ' + c.usability);
   if (c.degradation) parts.push('degradation: ' + c.degradation);
   if (c.measurement_confidence) parts.push('confidence: ' + c.measurement_confidence);
   if (c.recommendation_reason) parts.push(c.recommendation_reason);

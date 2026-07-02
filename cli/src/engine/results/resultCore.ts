@@ -414,7 +414,7 @@ export function runStats(result: Record<string, unknown>): {
 export function buildReportRows(
   results: Array<Record<string, unknown>>,
   vramTotalMib: number,
-  options: { vramSafetyBudgetMib?: number | null } = {},
+  options: { vramSafetyBudgetMib?: number | null; sharedThresholdMib?: number | null } = {},
 ): Array<Record<string, unknown>> {
   const coldByModel = new Map<string, { disk: number; loadMs: number | null }>();
   const ordered = [...results].sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")));
@@ -428,6 +428,7 @@ export function buildReportRows(
 
   const memoryPolicies = deriveMemoryPolicies(results, vramTotalMib, {
     vramSafetyBudgetMib: options.vramSafetyBudgetMib ?? null,
+    sharedThresholdMib: options.sharedThresholdMib ?? undefined,
   });
   return results.map((result) => {
     const cold = coldByModel.get(String(result.model ?? ""));

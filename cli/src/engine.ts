@@ -678,6 +678,7 @@ export function readResults(): Result[] {
   const cfg = loadConfig();
   return buildReportRows(out as unknown as Array<Record<string, unknown>>, cfg.hardware?.vram_total_mib ?? 0, {
     vramSafetyBudgetMib: cfg.hardware?.vram_safety_budget_mib ?? null,
+    sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? null,
   }) as unknown as Result[];
 }
 

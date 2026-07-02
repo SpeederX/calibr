@@ -109,6 +109,7 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
       ok: true,
       result: buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
         vramSafetyBudgetMib: positiveNumber(payload.vramSafetyBudgetMib),
+        sharedThresholdMib: positiveNumber(payload.sharedConfirmMib),
       }),
     };
   }
@@ -127,6 +128,7 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
       result: {
         rows: buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
           vramSafetyBudgetMib: positiveNumber(payload.vramSafetyBudgetMib) ?? positiveNumber(hardware.vram_safety_budget_mib),
+          sharedThresholdMib: positiveNumber(payload.sharedConfirmMib) ?? positiveNumber((cfg.wddm_detection as Record<string, unknown> | undefined)?.shared_delta_confirm_mib),
         }),
         cfg,
       },

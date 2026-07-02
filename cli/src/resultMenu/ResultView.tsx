@@ -334,7 +334,7 @@ function DetailView({
             <Text>
               <Text dimColor>recommendation: </Text>{sel.recommendation}
               {sel.resource_fit ? ` · fit ${sel.resource_fit}` : ""}
-              {sel.usability ? ` · ${sel.usability}` : ""}
+              {sel.usability ? ` · decode ${sel.usability}` : ""}
               {sel.measurement_confidence ? ` · ${sel.measurement_confidence}` : ""}
             </Text>
           )}

@@ -77,7 +77,7 @@ function Get-ResultKvQuality {
 }
 
 function Invoke-TsReportPayload {
-    param($results, $cfg, [int]$vramTotal, [int]$vramSafetyBudget = 0)
+    param($results, $cfg, [int]$vramTotal, [int]$vramSafetyBudget = 0, [int]$sharedConfirmMib = 500)
     $script = Resolve-TsResultCoreScript
     if (-not $script) { return $null }
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
@@ -87,6 +87,7 @@ function Invoke-TsReportPayload {
         cfg          = $cfg
         vramTotalMib = $vramTotal
         vramSafetyBudgetMib = $vramSafetyBudget
+        sharedConfirmMib = $sharedConfirmMib
     } | ConvertTo-Json -Compress -Depth 20
     $payloadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-report-payload-{0}.json" -f ([Guid]::NewGuid().ToString("N")))
     try {
@@ -262,7 +263,7 @@ function Invoke-Report {
     # Build HTML (compact, self-contained)
     $vramTotal = if ($cfg.hardware -and $cfg.hardware.vram_total_mib) { [int]$cfg.hardware.vram_total_mib } else { 0 }
     $vramSafetyBudget = if ($cfg.hardware -and $cfg.hardware.vram_safety_budget_mib) { [int]$cfg.hardware.vram_safety_budget_mib } else { 0 }
-    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal -vramSafetyBudget $vramSafetyBudget
+    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal -vramSafetyBudget $vramSafetyBudget -sharedConfirmMib $confirmMib
     if (-not $reportPayload) { throw "TypeScript report payload builder unavailable. Run 'npm run build' or reinstall calibr." }
     $resJson = @($reportPayload.rows) | ConvertTo-Json -Depth 10 -Compress
     $cfgJson = $reportPayload.cfg | ConvertTo-Json -Depth 10 -Compress
