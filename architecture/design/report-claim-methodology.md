@@ -307,12 +307,12 @@ high       > 2048 MiB
 These MiB values are empirical per-machine policy defaults, calibrated on the
 original WDDM / RTX 2070 8 GB machine. They are not universal laws and they
 are deliberately not pure percentages of VRAM: shared memory includes fixed
-OS/driver components that do not scale with VRAM size. They must live as named
-config keys (`shared_noise_floor_mib`, `shared_pressure_mib`,
-`shared_high_mib`) with one source of truth: the winner safety policy and the
-residency/memory policy must read the same noise floor
-(`wddm_detection.shared_delta_confirm_mib` today), not keep independent
-copies of the same constant.
+OS/driver components that do not scale with VRAM size. The confirmation floor
+must have one source of truth: the winner safety policy and the
+residency/memory policy read `wddm_detection.shared_delta_confirm_mib`, not
+independent hard-coded copies. The higher `minor` / `pressure` / `high` bands
+are still empirical defaults and should become explicit per-machine policy
+keys before being treated as cross-hardware methodology.
 
 ### Residency and spill state
 
