@@ -36,7 +36,7 @@ proof that a run is safe.
 ```text
 vram_run_mib               = vram_peak_mib - vram_baseline_mib
 vram_available_for_run_mib = vram_budget_mib - vram_baseline_mib
-vram_run_headroom_mib      = vram_available_for_run_mib - vram_run_mib
+vram_run_headroom_mib      = vram_budget_mib - observed_total_vram_peak_mib
 vram_pressure_ratio        = vram_run_mib / vram_available_for_run_mib
 ```
 

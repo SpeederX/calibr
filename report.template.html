@@ -633,15 +633,33 @@ function measurementConfidence(result) {
         : "";
 }
 
+function decodeUsability(result) {
+    return typeof result.decode_usability === "string"
+        ? result.decode_usability.trim().toLowerCase()
+        : "";
+}
+
+function isUsabilityWinnerEligible(result) {
+    const usability = decodeUsability(result);
+    return usability === ""
+        || usability === "slow"
+        || usability === "chat"
+        || usability === "fast-chat"
+        || usability === "coding-agent"
+        || usability === "ultra-fast";
+}
+
 function isNormalWinnerEligible(result) {
     if (!isWinnerEligible(result))
+        return false;
+    if (!isUsabilityWinnerEligible(result))
         return false;
     const confidence = measurementConfidence(result);
     return confidence === "" || confidence === "reliable" || confidence === "noisy";
 }
 
 function isLimitedWinnerFallbackEligible(result) {
-    return isWinnerEligible(result) && measurementConfidence(result) === "limited";
+    return isWinnerEligible(result) && isUsabilityWinnerEligible(result) && measurementConfidence(result) === "limited";
 }
 
 function computeAnchors(results) {

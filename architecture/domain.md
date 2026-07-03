@@ -220,12 +220,22 @@ speed:
 
 `light-fit`, `comfortable`, `loaded`, `max-usage`, `stretch`.
 
-The initial numeric anchor uses `VRAM run / VRAM available for run`:
+The numeric anchor uses absolute VRAM headroom against the session's canonical
+driver/runtime budget, not a universal percentage:
 
-- `< 25%`: `light-fit`
-- `25-40%`: `comfortable`
-- `40-80%`: `loaded`
-- `>= 80%`: `max-usage`
+```text
+vram_run_headroom_mib = vram_budget_mib - observed_total_vram_peak_mib
+```
+
+Initial tiered bands:
+
+| `vram_budget_mib` | light-fit headroom | comfortable headroom | loaded headroom | max-usage headroom |
+|---:|---:|---:|---:|---:|
+| <= 4096 | >= 2048 MiB | >= 1024 MiB | >= 512 MiB | >= 0 MiB |
+| <= 8192 | >= 4096 MiB | >= 2048 MiB | >= 1024 MiB | >= 0 MiB |
+| <= 16384 | >= 6144 MiB | >= 4096 MiB | >= 2048 MiB | >= 0 MiB |
+| <= 24576 | >= 12288 MiB | >= 8192 MiB | >= 4096 MiB | >= 0 MiB |
+| > 24576 | >= 24576 MiB | >= 16384 MiB | >= 8192 MiB | >= 0 MiB |
 
 `stretch` is evidence-based rather than ratio-only. Shared-memory pressure,
 spill-risk/spill-confirmed residency, or mixed-pressure can raise the bucket to
@@ -264,12 +274,26 @@ frontier-model fit claim unless the claim is specifically about no-mmap loading.
 
 ### Usability
 
-Whether the measured decode speed is practical for the intended use:
+Whether the measured decode speed is practical for the intended use. Top-level
+`usability` follows `decode_usability`; first-response latency is tracked as
+`response_usability` and interpreted separately.
 
-- `usable`: `eval_tps >= 7`
+- `ultra-fast`: `eval_tps >= 100`
+- `coding-agent`: `40 <= eval_tps < 100`
+- `fast-chat`: `15 <= eval_tps < 40`
+- `chat`: `7 <= eval_tps < 15`
 - `slow`: `3 <= eval_tps < 7`
 - `crawl`: `0 < eval_tps < 3`
 - `unusable`: no practical measured response
+
+`response_usability` bands are:
+
+- `instant`: first-response / prefill proxy <= 1 s
+- `responsive`: <= 3 s
+- `waiting`: <= 10 s
+- `background`: <= 30 s
+- `blocked`: > 30 s
+- `unknown`: legacy or external row without a latency signal
 
 ### Recommendation
 

@@ -78,7 +78,7 @@ test("severe degradation demotes even when resource fit is not at the edge", () 
     { id: "f3", model: "A", variant: "4B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 98000, eval_tps: 20, vram_peak_mib: 4500, shared_peak_mib: 0 },
   ];
   const policy = deriveMemoryPolicies(rows, 8192).get("f3");
-  assert.equal(policy.resource_fit, "loaded");
+  assert.equal(policy.resource_fit, "comfortable");
   assert.equal(policy.degradation, "severe");
   assert.equal(policy.recommendation, "stretch-compromise");
   assert.equal(policy.measurement_confidence, "noisy");
@@ -96,7 +96,7 @@ test("keeps MoE shared allocation ambiguous", () => {
 test("uses canonical budget minus baseline for VRAM pressure", () => {
   const [safe, pressure] = [
     { id: "s", model: "D", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6000, vram_baseline_mib: 1000, shared_peak_mib: 0 },
-    { id: "p", model: "E", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6200, vram_baseline_mib: 1000, shared_peak_mib: 0 },
+    { id: "p", model: "E", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 7100, vram_baseline_mib: 1000, shared_peak_mib: 0 },
   ];
   const policies = deriveMemoryPolicies([safe, pressure], 8192, { vramBudgetMib: 7782 });
   assert.equal(policies.get("s").residency, "vram-only");
@@ -104,7 +104,7 @@ test("uses canonical budget minus baseline for VRAM pressure", () => {
   assert.equal(policies.get("p").resource_fit, "max-usage");
   assert.equal(policies.get("p").usability, "unusable");
   assert.equal(policies.get("p").vram_available_for_run_mib, 6782);
-  assert.ok(policies.get("p").vram_pressure_ratio >= 0.9);
+  assert.ok(policies.get("p").vram_run_headroom_mib < 1024);
 });
 
 test("uses canonical VRAM budget and records NVIDIA provenance", () => {
@@ -132,7 +132,7 @@ test("uses canonical VRAM budget and records NVIDIA provenance", () => {
   assert.equal(policy.vram_run_headroom_mib, 806);
 });
 
-test("top-level usability combines decode speed and response latency", () => {
+test("decode usability stays primary while response usability reports interactivity", () => {
   const row = {
     id: "slow-response",
     model: "L",
@@ -144,16 +144,16 @@ test("top-level usability combines decode speed and response latency", () => {
     e2e_ttft_ms: 12_000,
   };
   const policy = deriveMemoryPolicies([row], 8192).get("slow-response");
-  assert.equal(policy.decode_usability, "usable");
-  assert.equal(policy.response_usability, "crawl");
-  assert.equal(policy.usability, "crawl");
+  assert.equal(policy.decode_usability, "fast-chat");
+  assert.equal(policy.response_usability, "background");
+  assert.equal(policy.usability, "fast-chat");
   assert.equal(policy.response_usability_ms, 12_000);
 });
 
 test("derives recommendation axes from resource fit and usability", () => {
   const rows = [
     { id: "light", model: "R", variant: "1B", ok: true, vram_peak_mib: 1000, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 80 },
-    { id: "loaded", model: "S", variant: "4B", ok: true, vram_peak_mib: 4500, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 40 },
+    { id: "loaded", model: "S", variant: "4B", ok: true, vram_peak_mib: 6200, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 40 },
     { id: "crawl", model: "T", variant: "120B", ok: true, vram_peak_mib: 7600, vram_baseline_mib: 0, shared_peak_mib: 2200, eval_tps: 1.5 },
   ];
   const policies = deriveMemoryPolicies(rows, 8192, { vramBudgetMib: 7782 });

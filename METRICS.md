@@ -357,10 +357,11 @@ confirmed spill only after the configured confirmation threshold. For
 it remains diagnostic and affects fit only when llama.cpp explicitly reports
 a fit failure. Throughput degradation remains the empirical cost signal.
 
-### `vram_available_for_run_mib` and `vram_pressure_ratio`
+### `vram_available_for_run_mib`, `vram_pressure_ratio`, and headroom
 
-`vram_available_for_run_mib` is the configured VRAM run budget after subtracting
-the pre-run baseline:
+`vram_available_for_run_mib` is the descriptive run budget after subtracting
+the pre-run baseline. `vram_pressure_ratio` shows how much of that session-local
+run budget the benchmark consumed:
 
 ```text
 vram_available_for_run_mib = vram_budget_mib - vram_baseline_mib
@@ -379,33 +380,52 @@ used, but it is not proof of spill and does not by itself make a run `stretch`.
 Observed shared-memory growth and throughput behavior carry the stronger spill
 claim.
 
-`vram_run_headroom_mib` is the signed remaining run budget:
+`vram_run_headroom_mib` is the signed remaining driver/runtime budget after the
+observed total VRAM peak:
 
 ```text
-vram_run_headroom_mib = vram_available_for_run_mib - VRAM run
+vram_run_headroom_mib = vram_budget_mib - observed total VRAM peak
 ```
 
 A negative value means the run exceeded the configured/driver usable budget.
+Resource-fit decisions use this absolute MiB headroom plus observed
+shared-memory/degradation evidence, not a universal percentage threshold.
 
 ### `decode_usability`, `response_usability`, and `usability`
 
 `decode_usability` is the absolute decode-speed band derived from `eval_tps`.
 `response_usability` is derived from the best available first-response /
 prefill-latency proxy (`e2e_ttft_ms`, `client_ttft_ms`, `ttfr_ms`,
-`server_prefill_ms`, or `prompt_ms`). Top-level `usability` is the worse of
-the two.
+`server_prefill_ms`, or `prompt_ms`). Top-level `usability` follows
+`decode_usability`; response latency remains a separate interactivity signal so
+long-context rows are not globally demoted merely because prefill is large.
+
+Decode thresholds:
+
+```text
+ultra-fast    >= 100 eval tokens/s
+coding-agent  >= 40 and < 100 eval tokens/s
+fast-chat     >= 15 and < 40 eval tokens/s
+chat          >= 7  and < 15 eval tokens/s
+slow          >= 3  and < 7 eval tokens/s
+crawl         >  0  and < 3 eval tokens/s
+unusable      no practical measured response
+```
 
 Initial response thresholds:
 
 ```text
-usable <= 3 s
-slow   <= 10 s
-crawl  <= 30 s
-unusable > 30 s
+instant     <= 1 s
+responsive  <= 3 s
+waiting     <= 10 s
+background  <= 30 s
+blocked     > 30 s
 ```
 
-Rows without latency data keep their decode usability; calibr does not invent a
-response-latency estimate.
+Rows without latency data get `response_usability = unknown`; calibr does not
+invent a response-latency estimate. Normal winner eligibility rejects
+`crawl`/`unusable` decode bands unless a future explicit experimental mode asks
+for frontier curiosities.
 
 ### `context_growth_mib_per_1k`
 

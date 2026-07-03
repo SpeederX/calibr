@@ -216,10 +216,10 @@ Attention state parsed from llama-server logs when available.
 
 "Safe" currently means no confirmed shared-memory spill. On Windows, that is a
 delta above `wddm_detection.shared_delta_confirm_mib` (default `500 MiB`) in
-the WDDM shared-memory counter. A high VRAM saturation warning also appears
-above `wddm_detection.vram_saturation_threshold` (default `0.92`, or 92% of
-VRAM), but the hard disqualifier for the default safety picker is confirmed
-shared spill. On AMD/Linux, GTT via `radeontop` feeds the same
+the WDDM shared-memory counter. Legacy high-VRAM saturation is still recorded
+as a display warning when configured, but resource-fit and spill decisions use
+driver VRAM budget headroom plus observed shared-memory/degradation evidence,
+not a universal percentage threshold. On AMD/Linux, GTT via `radeontop` feeds the same
 `shared_peak_mib` signal when available. NVIDIA/Linux usually fails cleanly
 instead of silently spilling.
 

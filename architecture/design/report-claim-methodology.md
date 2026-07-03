@@ -363,19 +363,44 @@ the preferred source is the driver-reported usable framebuffer budget from
 budget source and `vram_run_headroom_mib` so report code can distinguish "how
 full was the run budget" from a total-VRAM headroom display.
 
-`vram_pressure_ratio` is a descriptive fill signal. It is useful for display
-and for saying that a run is heavily loaded, but it is not proof of spill and
-must not be the only reason a run becomes `stretch`. `stretch` needs observed
-pressure evidence such as significant shared memory, spill-risk /
-spill-confirmed residency, mixed-pressure, or measured degradation.
+`vram_pressure_ratio` is a descriptive fill signal. It is useful for display,
+but it is not a decision boundary for resource fit and must not be the only
+reason a run becomes `stretch`. Resource fit uses signed absolute MiB headroom
+against `vram_budget_mib`, plus observed pressure evidence such as significant
+shared memory, spill-risk / spill-confirmed residency, mixed-pressure, or
+measured degradation.
 
-Resource fit is **session-scoped**. The denominator subtracts the session VRAM
-baseline, so the same config can legitimately carry different fit labels in
-different sessions (a browser or IDE open during one session changes the
-budget). Cross-session views must display the session baseline next to fit
-labels and must not blindly rank rows by resource fit computed against
-different baselines. Ranking across sessions is done on measured metrics; fit
-is shown as session context.
+Run headroom:
+
+```text
+vram_run_headroom_mib = vram_budget_mib - observed_total_vram_peak_mib
+```
+
+Initial resource-fit headroom tiers are fixed MiB bands by hardware budget, not
+universal percentages:
+
+| `vram_budget_mib` | `light-fit` if headroom >= | `comfortable` if headroom >= | `loaded` if headroom >= | `max-usage` if headroom >= |
+|---:|---:|---:|---:|---:|
+| <= 4096 | 2048 MiB | 1024 MiB | 512 MiB | 0 MiB |
+| <= 8192 | 4096 MiB | 2048 MiB | 1024 MiB | 0 MiB |
+| <= 16384 | 6144 MiB | 4096 MiB | 2048 MiB | 0 MiB |
+| <= 24576 | 12288 MiB | 8192 MiB | 4096 MiB | 0 MiB |
+| > 24576 | 24576 MiB | 16384 MiB | 8192 MiB | 0 MiB |
+
+Negative headroom starts from `stretch`. Shared-memory pressure, confirmed or
+suspected spill, or mixed-pressure can also raise the bucket to `stretch`.
+Minor shared allocation can raise a very light run to at least `loaded`, because
+it means the config is interacting with host/shared memory even if the amount is
+below the spill significance threshold.
+
+Resource fit is **session-scoped**. It uses the session's observed total VRAM
+peak against the canonical driver/runtime budget, so the same config can
+legitimately carry different fit labels in different sessions (a browser or IDE
+open during one session changes the observed headroom). Cross-session views
+must display the session baseline/headroom next to fit labels and must not
+blindly rank rows by resource fit computed under different background load.
+Ranking across sessions is done on measured metrics; fit is shown as session
+context.
 
 For dense/context-only runs, RAM is not part of the normal residency decision
 unless shared memory rises. For MoE and explicit partial-offload runs, mixed
@@ -504,13 +529,19 @@ Usability has two sub-signals:
   response-start signal (`e2e_ttft_ms`, `client_ttft_ms`, `ttfr_ms`,
   `server_prefill_ms`, or `prompt_ms`).
 
-The top-level `usability` is the worse of the two. This prevents a long-context
-config from being labeled fully usable when it decodes quickly but takes a long
-time before the user sees the first useful response.
+The top-level `usability` follows `decode_usability`. `response_usability` is
+reported separately as interactivity/prefill behavior. This avoids demoting a
+valid long-context benchmark row globally just because it intentionally performs
+a large prefill.
 
 Initial bands can be simple and adjustable:
 
-- `usable`: eval throughput is comfortably above the interactive floor;
+- `ultra-fast`: faster than normal reading/typing needs; useful for very small
+  models or batch/local-agent loops;
+- `coding-agent`: enough decode throughput for agentic coding loops where token
+  volume is high;
+- `fast-chat`: comfortably interactive chat;
+- `chat`: practical interactive floor;
 - `slow`: usable only with patience or batch/offline expectations;
 - `crawl`: technically responds, but mostly useful as a frontier/curiosity
   result;
@@ -521,9 +552,12 @@ The numeric thresholds are policy values, not laws. A starting point for local
 chat could be:
 
 ```text
-usable >= 7 eval tokens/s
-slow    >= 3 and < 7 eval tokens/s
-crawl   >  0 and < 3 eval tokens/s
+ultra-fast    >= 100 eval tokens/s
+coding-agent  >= 40 and < 100 eval tokens/s
+fast-chat     >= 15 and < 40 eval tokens/s
+chat          >= 7  and < 15 eval tokens/s
+slow          >= 3  and < 7 eval tokens/s
+crawl         >  0  and < 3 eval tokens/s
 ```
 
 Other modes can use different thresholds. For example, offline batch use may
@@ -532,14 +566,19 @@ accept lower eval throughput than interactive chat.
 Initial response-usability thresholds:
 
 ```text
-usable <= 3 s to first useful response / prefill proxy
-slow   <= 10 s
-crawl  <= 30 s
-unusable > 30 s
+instant     <= 1 s to first useful response / prefill proxy
+responsive  <= 3 s
+waiting     <= 10 s
+background  <= 30 s
+blocked     > 30 s
 ```
 
 When no latency signal exists in a legacy row, calibr does not demote the row
 from decode usability; the missing signal is a data gap, not a hidden estimate.
+
+Normal winner eligibility requires decode usability to be at least `slow`.
+`crawl` and `unusable` rows can remain visible as diagnostics or experimental
+frontier evidence, but they do not win normal categories.
 
 ### Degradation
 

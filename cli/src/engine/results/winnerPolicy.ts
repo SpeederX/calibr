@@ -18,6 +18,7 @@ export interface WinnerPolicyResult {
   row_role?: string | null;
   fair_control_target_id?: string | null;
   measurement_confidence?: string | null;
+  decode_usability?: string | null;
   [key: string]: unknown;
 }
 
@@ -98,14 +99,31 @@ export function measurementConfidence(result: WinnerPolicyResult): string {
     : "";
 }
 
+export function decodeUsability(result: WinnerPolicyResult): string {
+  return typeof result.decode_usability === "string"
+    ? result.decode_usability.trim().toLowerCase()
+    : "";
+}
+
+export function isUsabilityWinnerEligible(result: WinnerPolicyResult): boolean {
+  const usability = decodeUsability(result);
+  return usability === ""
+    || usability === "slow"
+    || usability === "chat"
+    || usability === "fast-chat"
+    || usability === "coding-agent"
+    || usability === "ultra-fast";
+}
+
 export function isNormalWinnerEligible(result: WinnerPolicyResult): boolean {
   if (!isWinnerEligible(result)) return false;
+  if (!isUsabilityWinnerEligible(result)) return false;
   const confidence = measurementConfidence(result);
   return confidence === "" || confidence === "reliable" || confidence === "noisy";
 }
 
 export function isLimitedWinnerFallbackEligible(result: WinnerPolicyResult): boolean {
-  return isWinnerEligible(result) && measurementConfidence(result) === "limited";
+  return isWinnerEligible(result) && isUsabilityWinnerEligible(result) && measurementConfidence(result) === "limited";
 }
 
 export function computeAnchors(results: WinnerPolicyResult[]): WinnerPolicyAnchors {
@@ -248,6 +266,8 @@ export function createReportWinnerPolicySource(): string {
     rowRole,
     isWinnerEligible,
     measurementConfidence,
+    decodeUsability,
+    isUsabilityWinnerEligible,
     isNormalWinnerEligible,
     isLimitedWinnerFallbackEligible,
     computeAnchors,

@@ -102,3 +102,17 @@ test("limited confidence only wins as an explicit fallback", () => {
   assert.equal(onlyLimited.m.id, "limited-fast");
   assert.equal(onlyLimited.m._fallback, true);
 });
+
+test("crawl and unusable decode bands are not winner eligible", () => {
+  const withUsable = groupWinners([
+    { id: "crawl-fast", model: "m", ok: true, eval_tps: 100, decode_usability: "crawl" },
+    { id: "chat-slower", model: "m", ok: true, eval_tps: 20, decode_usability: "chat" },
+  ], "speed");
+  assert.equal(withUsable.m.id, "chat-slower");
+
+  const onlyCrawl = groupWinners([
+    { id: "crawl", model: "m", ok: true, eval_tps: 100, decode_usability: "crawl" },
+    { id: "unusable", model: "m", ok: true, eval_tps: 500, decode_usability: "unusable" },
+  ], "speed");
+  assert.equal(onlyCrawl.m, undefined);
+});
