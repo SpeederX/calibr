@@ -272,6 +272,26 @@ mmap mode is not a performance metric. It defines how RAM, process residency,
 and disk-I/O telemetry should be interpreted. A `--no-mmap` failure is not a
 frontier-model fit claim unless the claim is specifically about no-mmap loading.
 
+### System RAM pressure
+
+`ram_used_peak_mib` is the peak reduction in available system RAM relative to
+the pre-run baseline. It describes pressure on the whole machine and can include
+other applications, OS cache, and driver behavior.
+
+### Process RAM residency
+
+Per-process RAM telemetry is attributed to the `llama-server` PID:
+
+- `process_working_set_peak_mib`: physical RAM resident in the process;
+- `process_private_bytes_peak_mib`: private/committed process memory;
+- `process_virtual_bytes_peak_mib`: virtual address space;
+- `process_disk_read_bytes_delta`: process disk-read bytes during the run;
+- `process_disk_read_peak_mb_s`: peak process disk-read rate.
+
+These are observed counters, not fit labels. With `mmap`, a model can have a
+low working set because pages remain file-backed; with `no-mmap`, host memory
+is allocated eagerly and process RAM is closer to the loaded model footprint.
+
 ### Usability
 
 Whether the measured decode speed is practical for the intended use. Top-level

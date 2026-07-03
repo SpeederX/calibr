@@ -34,6 +34,27 @@ const testCapabilities = {
   error: null,
 };
 
+function metricSample(overrides = {}) {
+  return {
+    at: new Date().toISOString(),
+    gpu_mem_mib: 4000,
+    gpu_power_w: 100,
+    gpu_temp_c: 50,
+    gpu_util_pct: 75,
+    cpu_util_pct: 30,
+    process_vram_mib: 3000,
+    process_working_set_mib: 2048,
+    process_private_bytes_mib: 1536,
+    process_virtual_bytes_mib: 8192,
+    process_disk_read_bytes: 1048576,
+    process_disk_read_mb_s: 12,
+    shared_mib: -1,
+    ram_avail_mib: 10000,
+    disk_read_mb_s: 0,
+    ...overrides,
+  };
+}
+
 test("integrateGpuEnergyWh integrates sampled board power across elapsed time", () => {
   const wh = integrateGpuEnergyWh([
     { elapsed_ms: 0, gpu_power_w: 100 },
@@ -76,18 +97,7 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
       inspectLlama: () => testCapabilities,
       spawnServer: () => child(),
       waitReady: async () => ({ ready: true, loadMs: 100, reason: "ready" }),
-      collectSample: async () => ({
-        at: new Date().toISOString(),
-        gpu_mem_mib: 4000,
-        gpu_power_w: 100,
-        gpu_temp_c: 50,
-        gpu_util_pct: 75,
-        cpu_util_pct: 30,
-        process_vram_mib: 3000,
-        shared_mib: -1,
-        ram_avail_mib: 10000,
-        disk_read_mb_s: 0,
-      }),
+      collectSample: async () => metricSample(),
       runHttp: async (_payload, hooks) => {
         httpCalls++;
         hooks.onPhase?.("latency_prompt");
@@ -125,6 +135,11 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
     assert.equal(tokenPoints[1].event_index, 2);
     assert.equal(tokenPoints[1].server_tps, 50);
     assert.equal(tokenPoints[1].delivery_gap_ms, 20);
+    assert.equal(out.result.process_working_set_peak_mib, 2048);
+    assert.equal(out.result.process_private_bytes_peak_mib, 1536);
+    assert.equal(out.result.process_virtual_bytes_peak_mib, 8192);
+    assert.equal(out.result.process_disk_read_peak_mb_s, 12);
+    assert.equal(out.runs[0].telemetry[0].process_working_set_mib, 2048);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -150,18 +165,7 @@ test("runBenchCoordinator retries a failed measured run without aggregating fail
       inspectLlama: () => testCapabilities,
       spawnServer: () => child(),
       waitReady: async () => ({ ready: true, loadMs: 100, reason: "ready" }),
-      collectSample: async () => ({
-        at: new Date().toISOString(),
-        gpu_mem_mib: 4000,
-        gpu_power_w: 100,
-        gpu_temp_c: 50,
-        gpu_util_pct: 75,
-        cpu_util_pct: 30,
-        process_vram_mib: 3000,
-        shared_mib: -1,
-        ram_avail_mib: 10000,
-        disk_read_mb_s: 0,
-      }),
+      collectSample: async () => metricSample(),
       runHttp: async () => {
         httpCalls++;
         return {
@@ -268,18 +272,7 @@ test("runBenchCoordinator rescues no-mmap host allocation OOM by retrying with m
           ? { ready: false, loadMs: 25, reason: "exited" }
           : { ready: true, loadMs: 100, reason: "ready" }
       ),
-      collectSample: async () => ({
-        at: new Date().toISOString(),
-        gpu_mem_mib: 4000,
-        gpu_power_w: 100,
-        gpu_temp_c: 50,
-        gpu_util_pct: 75,
-        cpu_util_pct: 30,
-        process_vram_mib: 3000,
-        shared_mib: -1,
-        ram_avail_mib: 10000,
-        disk_read_mb_s: 0,
-      }),
+      collectSample: async () => metricSample(),
       runHttp: async () => {
         httpCalls++;
         return {

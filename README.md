@@ -229,10 +229,11 @@ observed safety comes from the run that actually happened; next-step/cliff
 predictions require measured context-growth data for the same model/KV/offload
 profile and remain unknown when that sweep data is missing.
 
-The report also records RAM, VRAM/shared memory, GPU power, temperature,
-utilization, headroom, and load/throughput fields. New full-metrics runs retain
-a per-run timeline covering warm-up, streaming prefill, reasoning/answer
-phases, server-side generation rate, client delivery gaps, and memory pressure.
+The report also records RAM, per-process llama-server RAM, VRAM/shared memory,
+GPU power, temperature, utilization, headroom, disk reads, and load/throughput
+fields. New full-metrics runs retain a per-run timeline covering warm-up,
+streaming prefill, reasoning/answer phases, server-side generation rate, client
+delivery gaps, and memory pressure.
 Official throughput and timeline diagnostics now come from the same measured
 streaming request. Those are shown for
 inspection and secondary scoring, but calibr does not yet optimize for
@@ -247,6 +248,12 @@ values under WDDM, so calibr does not pretend the number belongs only to
 `llama-server`. The report shows the baseline captured before each config so
 background apps, browsers, overlays, or 3D workloads are visible as possible
 benchmark pollution.
+
+System RAM pressure and process RAM residency are separate. `ram_used_peak_mib`
+is whole-machine available-RAM delta; `process_working_set_peak_mib`,
+`process_private_bytes_peak_mib`, and process disk-read fields describe the
+`llama-server` process when the platform exposes those counters. These process
+fields are interpreted together with `mmap_mode`.
 
 The warning percentage is calculated as:
 `VRAM used before the run / total VRAM * 100`. Baseline is measured before the

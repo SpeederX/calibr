@@ -62,7 +62,13 @@ function fallbackSample(): MetricSample {
   return {
     at: new Date().toISOString(), gpu_mem_mib: 0, gpu_power_w: 0,
     gpu_temp_c: 0, gpu_util_pct: -1, cpu_util_pct: -1,
-    process_vram_mib: -1, shared_mib: -1,
+    process_vram_mib: -1,
+    process_working_set_mib: -1,
+    process_private_bytes_mib: -1,
+    process_virtual_bytes_mib: -1,
+    process_disk_read_bytes: -1,
+    process_disk_read_mb_s: -1,
+    shared_mib: -1,
     ram_avail_mib: Math.trunc(os.freemem() / 1024 / 1024), disk_read_mb_s: 0,
   };
 }

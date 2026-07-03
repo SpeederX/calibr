@@ -137,6 +137,11 @@ export interface BenchRun {
   cpu_util_avg_pct?: number | null;
   ram_baseline_mib?: number | null;
   ram_used_peak_mib?: number | null;
+  process_working_set_peak_mib?: number | null;
+  process_private_bytes_peak_mib?: number | null;
+  process_virtual_bytes_peak_mib?: number | null;
+  process_disk_read_bytes_delta?: number | null;
+  process_disk_read_peak_mb_s?: number | null;
   disk_read_peak_mb_s?: number | null;
   mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
   mmap_policy_reason?: string | null;
@@ -167,6 +172,9 @@ export interface BenchTelemetryPoint {
   vram_total_mib: number;
   vram_run_mib: number;
   ram_used_mib: number;
+  process_working_set_mib?: number | null;
+  process_private_bytes_mib?: number | null;
+  process_disk_read_mb_s?: number | null;
   shared_mib: number;
   gpu_util_pct: number | null;
   cpu_util_pct: number | null;
@@ -179,7 +187,7 @@ export interface ResultCoreSession {
   llama_server_version?: string;
 }
 
-export const METRIC_SCHEMA_VERSION = 6;
+export const METRIC_SCHEMA_VERSION = 7;
 
 export const METRIC_GLOSSARY = {
   load_ms: "Process start to /v1/models readiness; model load plus backend initialization.",
@@ -203,6 +211,11 @@ export const METRIC_GLOSSARY = {
   vram_peak_mib: "Peak system dedicated VRAM observed during the run.",
   shared_peak_mib: "Peak shared/spill GPU memory above the pre-run baseline.",
   ram_used_peak_mib: "Peak reduction in available system RAM relative to the pre-run baseline.",
+  process_working_set_peak_mib: "Peak physical RAM resident in the llama-server process.",
+  process_private_bytes_peak_mib: "Peak private/committed memory attributed to the llama-server process.",
+  process_virtual_bytes_peak_mib: "Peak virtual address space used by the llama-server process.",
+  process_disk_read_bytes_delta: "Approximate bytes read from disk by the llama-server process during the run.",
+  process_disk_read_peak_mb_s: "Peak process-level disk read rate observed for llama-server.",
   gpu_util_avg_pct: "Average GPU utilization across collected samples.",
   cpu_util_avg_pct: "Average total CPU utilization across collected samples.",
   gpu_energy_wh: "Estimated GPU-board energy used during the measured run, integrated from sampled power over elapsed time.",
@@ -513,6 +526,11 @@ export function buildReportRows(
       cpu_util_avg_pct: num(result.cpu_util_avg_pct),
       ram_used_peak_mib: num(result.ram_used_peak_mib),
       ram_baseline_mib: num(result.ram_baseline_mib),
+      process_working_set_peak_mib: num(result.process_working_set_peak_mib),
+      process_private_bytes_peak_mib: num(result.process_private_bytes_peak_mib),
+      process_virtual_bytes_peak_mib: num(result.process_virtual_bytes_peak_mib),
+      process_disk_read_bytes_delta: num(result.process_disk_read_bytes_delta),
+      process_disk_read_peak_mb_s: num(result.process_disk_read_peak_mb_s),
       disk_read_peak_mb_s: num(result.disk_read_peak_mb_s),
       vram_baseline_mib: num(result.vram_baseline_mib),
       vram_baseline_pct: num(result.vram_baseline_pct),
@@ -548,6 +566,9 @@ export function aggregateBenchResult(payload: {
   const vramTotalPeakMed = int(median(runs.map((r) => num(r.vram_total_peak_mib) ?? num(r.vram_peak_mib))));
   const vramProcessPeakMed = median(runs.map((r) => num(r.vram_process_peak_mib)));
   const vramExternalPeakMed = median(runs.map((r) => num(r.vram_external_peak_mib)));
+  const processWorkingSetPeakMed = median(runs.map((r) => num(r.process_working_set_peak_mib)));
+  const processPrivateBytesPeakMed = median(runs.map((r) => num(r.process_private_bytes_peak_mib)));
+  const processVirtualBytesPeakMed = median(runs.map((r) => num(r.process_virtual_bytes_peak_mib)));
   const vramBaselineMed = median(runs.map((r) => num(r.vram_baseline_mib) ?? num(r.vram_before_mib)));
   const vramBaselinePctMed = median(runs.map((r) => num(r.vram_baseline_pct)));
   const sharedPeakMed = int(median(runs.map((r) => num(r.shared_peak_mib))));
@@ -690,6 +711,11 @@ export function aggregateBenchResult(payload: {
     gpu_temp_peak_c: int(max(runs.map((r) => num(r.gpu_temp_peak_c)))),
     ram_baseline_mib: first.ram_baseline_mib,
     ram_used_peak_mib: int(max(runs.map((r) => num(r.ram_used_peak_mib)))),
+    process_working_set_peak_mib: roundOrNull(processWorkingSetPeakMed, 0),
+    process_private_bytes_peak_mib: roundOrNull(processPrivateBytesPeakMed, 0),
+    process_virtual_bytes_peak_mib: roundOrNull(processVirtualBytesPeakMed, 0),
+    process_disk_read_bytes_delta: int(max(runs.map((r) => num(r.process_disk_read_bytes_delta)))),
+    process_disk_read_peak_mb_s: round(max(runs.map((r) => num(r.process_disk_read_peak_mb_s))), 1),
     disk_read_peak_mb_s: round(max(runs.map((r) => num(r.disk_read_peak_mb_s))), 1),
     wddm_vram_saturation: satRatio,
     wddm_flag_high_vram: satRatio > satThreshold,

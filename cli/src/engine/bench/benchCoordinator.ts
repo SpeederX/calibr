@@ -237,6 +237,11 @@ function emptySample(now = new Date()): MetricSample {
     gpu_util_pct: -1,
     cpu_util_pct: -1,
     process_vram_mib: -1,
+    process_working_set_mib: -1,
+    process_private_bytes_mib: -1,
+    process_virtual_bytes_mib: -1,
+    process_disk_read_bytes: -1,
+    process_disk_read_mb_s: -1,
     shared_mib: -1,
     ram_avail_mib: Math.trunc(os.freemem() / 1024 / 1024),
     disk_read_mb_s: 0,
@@ -258,6 +263,18 @@ function mergeSample(run: BenchRun, sample: MetricSample, ramBaseline: number, s
   run.gpu_temp_peak_c = Math.max(Number(run.gpu_temp_peak_c ?? 0), sample.gpu_temp_c);
   if (ramBaseline >= 0 && sample.ram_avail_mib >= 0) {
     run.ram_used_peak_mib = Math.max(Number(run.ram_used_peak_mib ?? 0), ramBaseline - sample.ram_avail_mib);
+  }
+  if (sample.process_working_set_mib >= 0) {
+    run.process_working_set_peak_mib = Math.max(Number(run.process_working_set_peak_mib ?? 0), sample.process_working_set_mib);
+  }
+  if (sample.process_private_bytes_mib >= 0) {
+    run.process_private_bytes_peak_mib = Math.max(Number(run.process_private_bytes_peak_mib ?? 0), sample.process_private_bytes_mib);
+  }
+  if (sample.process_virtual_bytes_mib >= 0) {
+    run.process_virtual_bytes_peak_mib = Math.max(Number(run.process_virtual_bytes_peak_mib ?? 0), sample.process_virtual_bytes_mib);
+  }
+  if (sample.process_disk_read_mb_s >= 0) {
+    run.process_disk_read_peak_mb_s = round(Math.max(Number(run.process_disk_read_peak_mb_s ?? 0), sample.process_disk_read_mb_s), 1);
   }
   if (sample.shared_mib >= 0 && sharedBaseline >= 0) {
     run.shared_peak_mib = Math.max(Number(run.shared_peak_mib ?? 0), sample.shared_mib - sharedBaseline);
@@ -382,6 +399,11 @@ async function runOne(
     cpu_util_avg_pct: 0,
     ram_baseline_mib: ramBaseline,
     ram_used_peak_mib: 0,
+    process_working_set_peak_mib: null,
+    process_private_bytes_peak_mib: null,
+    process_virtual_bytes_peak_mib: null,
+    process_disk_read_bytes_delta: null,
+    process_disk_read_peak_mb_s: null,
     disk_read_peak_mb_s: 0,
     mmap_mode: payload.item.mmap_mode ?? (hasArg(payload.item.extra_args, "--no-mmap") ? "no-mmap" : "unknown"),
     mmap_policy_reason: payload.item.mmap_policy_reason ?? null,
@@ -399,11 +421,31 @@ async function runOne(
   let utilCount = 0;
   let cpuUtilTotal = 0;
   let cpuUtilCount = 0;
+  let processReadStartBytes: number | null = null;
+  let processReadLastBytes: number | null = null;
+  let processReadApproxBytes = 0;
+  let processReadApproxAtMs: number | null = null;
+  const mergeObservedSample = (sample: MetricSample) => {
+    const sampleMs = Date.parse(sample.at);
+    const atMs = Number.isFinite(sampleMs) ? sampleMs : clockMs();
+    if (sample.process_disk_read_bytes >= 0) {
+      if (processReadStartBytes === null) processReadStartBytes = sample.process_disk_read_bytes;
+      processReadLastBytes = Math.max(processReadStartBytes, sample.process_disk_read_bytes);
+      run.process_disk_read_bytes_delta = Math.max(0, processReadLastBytes - processReadStartBytes);
+    } else if (sample.process_disk_read_mb_s >= 0) {
+      if (processReadApproxAtMs !== null && atMs > processReadApproxAtMs) {
+        processReadApproxBytes += sample.process_disk_read_mb_s * 1024 * 1024 * ((atMs - processReadApproxAtMs) / 1000);
+        run.process_disk_read_bytes_delta = Math.max(0, Math.round(processReadApproxBytes));
+      }
+      processReadApproxAtMs = atMs;
+    }
+    mergeSample(run, sample, ramBaseline, sharedBaseline);
+  };
   const loadPoll = async () => {
     while (!loadPollStopped && child.exitCode === null) {
       const sample = await collect(child.pid ?? 0).catch(() => emptySample(now()));
       recordPower(sample);
-      mergeSample(run, sample, ramBaseline, sharedBaseline);
+      mergeObservedSample(sample);
       if (sample.gpu_util_pct >= 0) {
         utilTotal += sample.gpu_util_pct;
         utilCount++;
@@ -439,7 +481,7 @@ async function runOne(
       previousServerMs: null,
     };
     let lastInferenceSample = baseline;
-    const appendTelemetry = (sample: MetricSample, extra: Record<string, unknown> = {}) => {
+  const appendTelemetry = (sample: MetricSample, extra: Record<string, unknown> = {}) => {
       const elapsedMs = Math.max(0, clockMs() - inferenceStartedMs);
       const points = run.telemetry ?? (run.telemetry = []);
       points.push({
@@ -449,6 +491,9 @@ async function runOne(
         vram_total_mib: Math.max(0, sample.gpu_mem_mib),
         vram_run_mib: Math.max(0, sample.gpu_mem_mib - baseline.gpu_mem_mib),
         ram_used_mib: Math.max(0, ramBaseline - sample.ram_avail_mib),
+        process_working_set_mib: sample.process_working_set_mib >= 0 ? sample.process_working_set_mib : null,
+        process_private_bytes_mib: sample.process_private_bytes_mib >= 0 ? sample.process_private_bytes_mib : null,
+        process_disk_read_mb_s: sample.process_disk_read_mb_s >= 0 ? round(sample.process_disk_read_mb_s, 2) : null,
         shared_mib: Math.max(0, sample.shared_mib - sharedBaseline),
         gpu_util_pct: sample.gpu_util_pct >= 0 ? sample.gpu_util_pct : null,
         cpu_util_pct: sample.cpu_util_pct >= 0 ? sample.cpu_util_pct : null,
@@ -460,7 +505,7 @@ async function runOne(
         const sample = await collect(child.pid ?? 0).catch(() => emptySample(now()));
         recordPower(sample);
         lastInferenceSample = sample;
-        mergeSample(run, sample, ramBaseline, sharedBaseline);
+        mergeObservedSample(sample);
         appendTelemetry(sample);
         if (sample.gpu_util_pct >= 0) {
           utilTotal += sample.gpu_util_pct;
@@ -546,7 +591,7 @@ async function runOne(
 
   const finalSample = await collect(child.pid ?? 0).catch(() => emptySample(now()));
   recordPower(finalSample);
-  mergeSample(run, finalSample, ramBaseline, sharedBaseline);
+  mergeObservedSample(finalSample);
   if (finalSample.gpu_util_pct >= 0) {
     utilTotal += finalSample.gpu_util_pct;
     utilCount++;

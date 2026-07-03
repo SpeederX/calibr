@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import os from "node:os";
 import { promisify } from "node:util";
 
@@ -13,6 +13,11 @@ export interface MetricSample {
   gpu_util_pct: number;
   cpu_util_pct: number;
   process_vram_mib: number;
+  process_working_set_mib: number;
+  process_private_bytes_mib: number;
+  process_virtual_bytes_mib: number;
+  process_disk_read_bytes: number;
+  process_disk_read_mb_s: number;
   shared_mib: number;
   ram_avail_mib: number;
   disk_read_mb_s: number;
@@ -31,6 +36,14 @@ function num(value: string | undefined, fallback = 0): number {
   if (!value) return fallback;
   const match = value.trim().match(/^-?[\d.]+/);
   return match ? Number(match[0]) : fallback;
+}
+
+function bytesToMib(value: number): number {
+  return Math.trunc(value / 1024 / 1024);
+}
+
+function kbToMib(value: number): number {
+  return Math.trunc(value / 1024);
 }
 
 async function runNvidiaSmi(args: string[], command = "nvidia-smi"): Promise<string> {
@@ -95,6 +108,159 @@ async function sampleProcessVram(pid: number, command = "nvidia-smi"): Promise<n
   const fromQuery = parseComputeAppsQuery(query, pid);
   if (fromQuery >= 0) return fromQuery;
   return parseStandardNvidiaSmi(await runNvidiaSmi([], command), pid);
+}
+
+interface ProcessHostMetrics {
+  process_working_set_mib: number;
+  process_private_bytes_mib: number;
+  process_virtual_bytes_mib: number;
+  process_disk_read_bytes: number;
+  process_disk_read_mb_s: number;
+}
+
+function emptyProcessHostMetrics(): ProcessHostMetrics {
+  return {
+    process_working_set_mib: -1,
+    process_private_bytes_mib: -1,
+    process_virtual_bytes_mib: -1,
+    process_disk_read_bytes: -1,
+    process_disk_read_mb_s: -1,
+  };
+}
+
+function parseKbField(text: string, field: string): number {
+  const match = text.match(new RegExp(`^${field}:\\s+(\\d+)\\s+kB`, "m"));
+  return match ? Number(match[1]) : -1;
+}
+
+async function sampleLinuxProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s">> {
+  try {
+    const [status, io] = await Promise.all([
+      readFile(`/proc/${pid}/status`, "utf8"),
+      readFile(`/proc/${pid}/io`, "utf8").catch(() => ""),
+    ]);
+    const rss = parseKbField(status, "VmRSS");
+    const virtual = parseKbField(status, "VmSize");
+    const privateKb = parseKbField(status, "RssAnon");
+    const fallbackPrivateKb = parseKbField(status, "VmData");
+    const readMatch = io.match(/^read_bytes:\s+(\d+)/m);
+    return {
+      process_working_set_mib: rss >= 0 ? kbToMib(rss) : -1,
+      process_private_bytes_mib: privateKb >= 0 ? kbToMib(privateKb) : fallbackPrivateKb >= 0 ? kbToMib(fallbackPrivateKb) : -1,
+      process_virtual_bytes_mib: virtual >= 0 ? kbToMib(virtual) : -1,
+      process_disk_read_bytes: readMatch ? Number(readMatch[1]) : -1,
+    };
+  } catch {
+    return {
+      process_working_set_mib: -1,
+      process_private_bytes_mib: -1,
+      process_virtual_bytes_mib: -1,
+      process_disk_read_bytes: -1,
+    };
+  }
+}
+
+async function sampleMacProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s">> {
+  try {
+    const { stdout } = await execFileAsync("ps", ["-o", "rss=,vsz=", "-p", String(pid)], {
+      windowsHide: true,
+      timeout: 3000,
+      maxBuffer: 1024 * 1024,
+    });
+    const parts = stdout.trim().split(/\s+/).map((part) => Number(part));
+    return {
+      process_working_set_mib: Number.isFinite(parts[0]) ? kbToMib(parts[0]) : -1,
+      process_private_bytes_mib: -1,
+      process_virtual_bytes_mib: Number.isFinite(parts[1]) ? kbToMib(parts[1]) : -1,
+      process_disk_read_bytes: -1,
+    };
+  } catch {
+    return {
+      process_working_set_mib: -1,
+      process_private_bytes_mib: -1,
+      process_virtual_bytes_mib: -1,
+      process_disk_read_bytes: -1,
+    };
+  }
+}
+
+async function sampleWindowsProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s">> {
+  const script = [
+    `$p=Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=${pid}" -ErrorAction Stop | Select-Object -First 1`,
+    "if ($null -eq $p) { throw 'missing process' }",
+    "$ws=[math]::Floor([double]$p.WorkingSet/1MB)",
+    "$priv=[math]::Floor([double]$p.WorkingSetPrivate/1MB)",
+    "$virt=[math]::Floor([double]$p.VirtualBytes/1MB)",
+    "$read=[int64]$p.IOReadBytesPersec",
+    "Write-Output (('{0},{1},{2},{3}' -f $ws,$priv,$virt,$read))",
+  ].join("; ");
+  try {
+    const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script], {
+      windowsHide: true,
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+    });
+    const [ws, privateBytes, virtualBytes, readBytes] = stdout.trim().split(",");
+    return {
+      process_working_set_mib: Math.trunc(num(ws, -1)),
+      process_private_bytes_mib: Math.trunc(num(privateBytes, -1)),
+      process_virtual_bytes_mib: Math.trunc(num(virtualBytes, -1)),
+      process_disk_read_bytes: Math.trunc(num(readBytes, -1)),
+    };
+  } catch {
+    return {
+      process_working_set_mib: -1,
+      process_private_bytes_mib: -1,
+      process_virtual_bytes_mib: -1,
+      process_disk_read_bytes: -1,
+    };
+  }
+}
+
+const processReadState = new Map<number, { atMs: number; bytes: number }>();
+const processHostMetricsCache = new Map<number, { atMs: number; value: ProcessHostMetrics }>();
+const processHostMetricsPending = new Map<number, Promise<ProcessHostMetrics>>();
+
+function processReadRate(pid: number, bytes: number, nowMs: number): number {
+  if (bytes < 0) return -1;
+  const previous = processReadState.get(pid);
+  processReadState.set(pid, { atMs: nowMs, bytes });
+  if (!previous || nowMs <= previous.atMs || bytes < previous.bytes) return 0;
+  return ((bytes - previous.bytes) / 1024 / 1024) / ((nowMs - previous.atMs) / 1000);
+}
+
+async function sampleProcessHostMetrics(pid: number, nowMs: number): Promise<ProcessHostMetrics> {
+  if (!Number.isInteger(pid) || pid <= 0) return emptyProcessHostMetrics();
+  const cached = processHostMetricsCache.get(pid);
+  if (cached && nowMs - cached.atMs < 500) return cached.value;
+  const pending = processHostMetricsPending.get(pid);
+  if (pending) return pending;
+  const promise = (async () => {
+    const raw = process.platform === "win32"
+      ? await sampleWindowsProcessHostMetrics(pid)
+      : process.platform === "linux"
+        ? await sampleLinuxProcessHostMetrics(pid)
+        : process.platform === "darwin"
+          ? await sampleMacProcessHostMetrics(pid)
+          : {
+              process_working_set_mib: -1,
+              process_private_bytes_mib: -1,
+              process_virtual_bytes_mib: -1,
+              process_disk_read_bytes: -1,
+            };
+    const value = {
+      ...raw,
+      process_disk_read_mb_s: processReadRate(pid, raw.process_disk_read_bytes, nowMs),
+    };
+    processHostMetricsCache.set(pid, { atMs: nowMs, value });
+    processHostMetricsPending.delete(pid);
+    return value;
+  })().catch((error) => {
+    processHostMetricsPending.delete(pid);
+    throw error;
+  });
+  processHostMetricsPending.set(pid, promise);
+  return promise;
 }
 
 async function sampleWindowsSystemMetrics(): Promise<{ shared_mib: number; disk_read_mb_s: number }> {
@@ -168,11 +334,13 @@ export async function collectMetricSample(
   const system = includeSystemMetrics
     ? await sampleWindowsSystemMetricsCached(at.getTime())
     : { shared_mib: -1, disk_read_mb_s: 0 };
+  const processHost = await sampleProcessHostMetrics(pid, at.getTime()).catch(() => emptyProcessHostMetrics());
   return {
     at: at.toISOString(),
     ...gpu,
     cpu_util_pct: sampleCpuUtilization(),
     process_vram_mib: await sampleProcessVram(pid, command),
+    ...processHost,
     shared_mib: system.shared_mib,
     ram_avail_mib: Math.trunc(os.freemem() / 1024 / 1024),
     disk_read_mb_s: system.disk_read_mb_s,

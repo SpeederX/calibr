@@ -104,6 +104,11 @@ function run(i, vramPeak, sharedPeak, promptTps, evalTps) {
     gpu_util_avg_pct: [60, 75, 90][i] ?? 70,
     ram_baseline_mib: 12000,
     ram_used_peak_mib: [500, 900, 700][i] ?? 500,
+    process_working_set_peak_mib: [2048, 3072, 2560][i] ?? 2048,
+    process_private_bytes_peak_mib: [1536, 2048, 1792][i] ?? 1536,
+    process_virtual_bytes_peak_mib: [8192, 12288, 10240][i] ?? 8192,
+    process_disk_read_bytes_delta: [10_000_000, 20_000_000, 15_000_000][i] ?? 10_000_000,
+    process_disk_read_peak_mb_s: [12, 48, 24][i] ?? 12,
     disk_read_peak_mb_s: [200, 500, 300][i] ?? 200,
   };
 }
@@ -165,6 +170,11 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.gpu_power_peak_w, 180);
   assert.equal(result.gpu_temp_peak_c, 72);
   assert.equal(result.ram_used_peak_mib, 900);
+  assert.equal(result.process_working_set_peak_mib, 2560);
+  assert.equal(result.process_private_bytes_peak_mib, 1792);
+  assert.equal(result.process_virtual_bytes_peak_mib, 10240);
+  assert.equal(result.process_disk_read_bytes_delta, 20000000);
+  assert.equal(result.process_disk_read_peak_mb_s, 48);
   assert.equal(result.disk_read_peak_mb_s, 500);
   assert.equal(result.bench_session_id, "s1");
   assert.equal(result.llama_server_version, "b9999");
@@ -322,7 +332,7 @@ test("buildReportRows assigns cold load and disk once per model", () => {
   assert.equal(rows[0].model_cold_load_ms, 1500);
   assert.equal(rows[0].model_cold_disk_read_peak_mb_s, 400);
   assert.equal(rows[1].model_cold_load_ms, 1500);
-  assert.equal(rows[1].metric_schema_version, 6);
+  assert.equal(rows[1].metric_schema_version, 7);
 });
 
 test("buildReportRows derives capability class from model size labels", () => {

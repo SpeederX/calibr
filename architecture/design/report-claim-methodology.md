@@ -73,6 +73,28 @@ low process residency plus runtime disk I/O can indicate storage-bound paging;
 with `--no-mmap`, high private/working-set memory and host allocation OOM are
 expected failure modes.
 
+Process RAM telemetry is kept separate from system RAM pressure:
+
+```text
+system pressure:
+  ram_used_peak_mib = available RAM baseline - minimum available RAM
+
+process residency:
+  process_working_set_peak_mib
+  process_private_bytes_peak_mib
+  process_virtual_bytes_peak_mib
+
+process storage:
+  process_disk_read_bytes_delta
+  process_disk_read_peak_mb_s
+```
+
+These fields must not be collapsed into a single "model RAM" claim. A MoE can
+intentionally use process RAM, a large mmap-loaded model can keep file-backed
+pages outside the working set until touched, and global system RAM can move for
+reasons unrelated to llama-server. Claims about RAM-assisted or storage-bound
+behavior should state which counter they use.
+
 ### Fair comparison baseline
 
 Fair baseline answers:

@@ -659,6 +659,11 @@ export interface Result {
   cpu_util_avg_pct?: number;
   ram_baseline_mib?: number;
   ram_used_peak_mib?: number;
+  process_working_set_peak_mib?: number | null;
+  process_private_bytes_peak_mib?: number | null;
+  process_virtual_bytes_peak_mib?: number | null;
+  process_disk_read_bytes_delta?: number | null;
+  process_disk_read_peak_mb_s?: number | null;
   disk_read_peak_mb_s?: number;
   [k: string]: any;
 }

@@ -90,8 +90,8 @@ sets can spend substantial time here before token generation begins.
    - optionally warm up, then reset the KV slot;
    - issue one full-length streaming request;
    - use llama-server timings for official prefill/decode throughput;
-   - collect TTFT, TPOT, ITL, delivery, VRAM/RAM, power, temperature, and
-     utilization from the same measured run;
+   - collect TTFT, TPOT, ITL, delivery, VRAM/RAM, process RAM, disk I/O, power,
+     temperature, and utilization from the same measured run;
    - integrate sampled GPU-board power over the complete run and retain full
      UTC start/end timestamps plus elapsed duration;
    - repeat and aggregate according to metric policy.
@@ -268,6 +268,11 @@ Windows/NVIDIA uses system-level dedicated VRAM plus WDDM shared-memory
 deltas. Linux/AMD can use GTT via `radeontop`. NVIDIA/Linux generally fails
 cleanly on OOM. Per-process VRAM is not claimed when the platform cannot
 attribute it reliably.
+
+System RAM pressure and process residency are separate. `ram_used_peak_mib`
+describes whole-machine available-RAM movement; process working set/private
+bytes and process disk-read counters describe the `llama-server` PID and must
+be interpreted with `mmap_mode`.
 
 The balanced winner policy prefers configurations without confirmed spill.
 Speed mode ignores that preference. High saturation remains a warning rather

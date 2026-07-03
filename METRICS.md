@@ -520,6 +520,39 @@ Peak reduction in available system RAM:
 RAM delta = available RAM baseline - minimum available RAM
 ```
 
+This is system pressure, not per-process attribution. It can include the OS,
+browser, file cache, and other applications active during the benchmark.
+
+### Process RAM and process disk I/O
+
+Schema v7 adds per-`llama-server` process telemetry:
+
+```text
+process_working_set_peak_mib     = peak physical RAM resident in llama-server
+process_private_bytes_peak_mib   = peak private/committed process memory
+process_virtual_bytes_peak_mib   = peak virtual address space
+process_disk_read_bytes_delta    = bytes read by llama-server during the run
+process_disk_read_peak_mb_s      = peak process-level disk read rate
+```
+
+Timeline points can also include:
+
+```text
+process_working_set_mib
+process_private_bytes_mib
+process_disk_read_mb_s
+```
+
+These fields are numeric telemetry, not recommendation labels. Interpretation
+depends on `mmap_mode`:
+
+- with `no-mmap`, working set/private bytes are closer to eager host-memory
+  load;
+- with `mmap`, low working set does not mean the model is small; pages can
+  remain file-backed and be faulted in on demand;
+- high process disk reads during load are expected for large models, while high
+  process disk reads during eval indicate possible storage-bound behavior.
+
 ### CPU/GPU utilization
 
 Arithmetic mean of the hardware samples collected during the run. Power,
@@ -561,9 +594,11 @@ temperature, RAM growth, and disk throughput use the maximum.
 
 ## Compatibility
 
-Metric schema version 5 adds full run timestamps, duration, and integrated GPU
-energy. Version 4 makes one full streaming request the common source for
-throughput and latency. Version 3 introduced the server/client clock split.
+Metric schema version 7 adds process RAM and process disk-I/O telemetry.
+Version 6 adds driver-derived VRAM budget and memory-policy fields. Version 5
+adds full run timestamps, duration, and integrated GPU energy. Version 4 makes
+one full streaming request the common source for throughput and latency.
+Version 3 introduced the server/client clock split.
 Legacy aliases remain:
 
 | Legacy field | Current meaning |
