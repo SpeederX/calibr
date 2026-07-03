@@ -22,7 +22,7 @@ interface ResultCorePayload {
   result?: Record<string, unknown>;
   results?: Array<Record<string, unknown>>;
   vramTotalMib?: number;
-  vramSafetyBudgetMib?: number;
+  vramBudgetMib?: number;
   vramDriverUsableMib?: number;
   vramBudgetSource?: string;
   sharedConfirmMib?: number;
@@ -112,7 +112,7 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
     return {
       ok: true,
       result: buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
-        vramSafetyBudgetMib: positiveNumber(payload.vramSafetyBudgetMib),
+        vramBudgetMib: positiveNumber(payload.vramBudgetMib),
         vramDriverUsableMib: positiveNumber(payload.vramDriverUsableMib),
         vramBudgetSource: typeof payload.vramBudgetSource === "string" ? payload.vramBudgetSource : null,
         sharedThresholdMib: positiveNumber(payload.sharedConfirmMib),
@@ -135,7 +135,7 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
       ok: true,
       result: {
         rows: buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
-          vramSafetyBudgetMib: positiveNumber(payload.vramSafetyBudgetMib) ?? positiveNumber(hardware.vram_safety_budget_mib),
+          vramBudgetMib: positiveNumber(payload.vramBudgetMib) ?? positiveNumber(hardware.vram_budget_mib),
           vramDriverUsableMib: positiveNumber(payload.vramDriverUsableMib) ?? positiveNumber(hardware.vram_driver_usable_mib),
           vramBudgetSource: typeof payload.vramBudgetSource === "string"
             ? payload.vramBudgetSource

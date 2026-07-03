@@ -353,16 +353,15 @@ copy-only and does not affect stored result semantics.
 
 ### NVIDIA driver usable VRAM budget
 
-Status: implemented as the primary NVIDIA budget source; keep this item open
+Status: implemented as the canonical NVIDIA budget source; keep this item open
 for validation on additional NVIDIA cards and for UI/report wording polish.
-`hardware.vram_safety_budget_mib` remains populated for compatibility, but when
-available it is derived from the driver-reported framebuffer limit from
-`nvidia-smi -q`:
+`hardware.vram_budget_mib` is derived from the driver-reported framebuffer
+limit from `nvidia-smi -q` when available:
 
 ```text
 fb_total_mib
 fb_reserved_mib
-vram_driver_usable_mib = fb_total_mib - fb_reserved_mib
+vram_budget_mib = fb_total_mib - fb_reserved_mib
 ```
 
 For each run, derive:
@@ -371,8 +370,8 @@ For each run, derive:
 vram_baseline_mib
 vram_peak_mib
 vram_run_mib              = vram_peak_mib - vram_baseline_mib
-vram_available_for_run_mib = vram_driver_usable_mib - vram_baseline_mib
-vram_driver_headroom_mib  = vram_driver_usable_mib - vram_peak_mib
+vram_available_for_run_mib = vram_budget_mib - vram_baseline_mib
+vram_run_headroom_mib      = vram_budget_mib - vram_peak_mib
 ```
 
 Do not introduce another empirical "clean ceiling" as the primary budget. Spill
@@ -382,19 +381,16 @@ throughput degradation), not budget predictors.
 Implemented notes:
 
 - parse `FB Memory Usage / Reserved` from `nvidia-smi -q` on NVIDIA paths;
-- persist `vram_driver_usable_mib`, `fb_reserved_mib`, and `vram_budget_source =
-  nvidia_fb_reserved`;
+- persist `vram_budget_mib`, `vram_driver_usable_mib`, `fb_reserved_mib`, and
+  `vram_budget_source = nvidia_fb_reserved`;
 - use the driver usable budget in planning and memory policy when available;
-- keep the existing percentage only as a fallback when the driver field is not
-  available;
+- fall back to detected physical VRAM when the driver field is not available;
 
 Remaining:
 
 - validate on 4 GB, 12/16 GB, 24 GB, and large-VRAM NVIDIA cards;
-- update remaining report/tooltips where old "safety budget percent" wording
-  appears;
-- decide whether legacy `vram_safety_budget_pct` should be hidden from guided
-  settings once driver usable FB memory is available.
+- update remaining historical docs/specs that still mention the removed
+  percentage-era budget vocabulary.
 
 ### NVIDIA physical telemetry enrichment
 

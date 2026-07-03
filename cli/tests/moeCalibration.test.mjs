@@ -28,11 +28,11 @@ const metric = (gpu_mem_mib) => ({
 function probeResult(requested, vram, fit) {
   return {
     requested_layers: requested, offloaded_layers: null, total_layers: null,
-    ready: true, load_ms: 10, vram_total_mib: 8192, vram_safe_cap_mib: 7782,
+    ready: true, load_ms: 10, vram_total_mib: 8192, vram_budget_cap_mib: 7782,
     vram_baseline_mib: 500, vram_ready_mib: vram, vram_run_mib: vram - 500,
     process_vram_ready_mib: null, shared_growth_mib: 0,
     cpu_model_mib: null, cuda_model_mib: null, kv_cache_mib: null,
-    compute_cuda_mib: null, compute_host_mib: null, fit_under_safe_cap: fit,
+    compute_cuda_mib: null, compute_host_mib: null, fit_under_vram_budget: fit,
     stable: true, sample_count: 3, stderr: "", error: null,
   };
 }
@@ -48,7 +48,7 @@ test("buildMoeProbeArgs forces exact n-cpu-moe allocation without inference help
     executable: "llama-server", modelPath: "model.gguf",
     baseArgs: ["--gpu-layers", "auto", "--n-cpu-moe", "2", "--parallel", "1"],
     contextSize: 16384, kvType: "q8_0", timeoutMs: 1000,
-    vramTotalMib: 8192, safetyFraction: 0.95, metadata,
+    vramTotalMib: 8192, vramBudgetMib: 7782, metadata,
   }, 4, 18080);
   assert.equal(args.filter((arg) => arg === "--n-cpu-moe").length, 1);
   assert.equal(args[args.indexOf("--n-cpu-moe") + 1], "4");
@@ -73,7 +73,7 @@ test("calibrateMoe returns the load-fit anchor and a broad performance sweep", a
   const result = await calibrateMoe({
     executable: "llama-server", modelPath: "model.gguf", baseArgs: [],
     contextSize: 16384, kvType: "q8_0", timeoutMs: 1000,
-    vramTotalMib: 8192, safetyFraction: 0.95, metadata,
+    vramTotalMib: 8192, vramBudgetMib: 7782, metadata,
     planning: { maxProbeCount: 4 },
   }, {
     collectBaseline: async () => metric(500),
@@ -99,7 +99,7 @@ test("calibrateMoe keeps structural MoE candidates when safe load verification f
   const result = await calibrateMoe({
     executable: "llama-server", modelPath: "model.gguf", baseArgs: [],
     contextSize: 16384, kvType: "q8_0", timeoutMs: 1000,
-    vramTotalMib: 4096, safetyFraction: 0.95, metadata,
+    vramTotalMib: 4096, vramBudgetMib: 3891, metadata,
     planning: { maxProbeCount: 1 },
   }, {
     collectBaseline: async () => metric(500),

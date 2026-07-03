@@ -42,8 +42,8 @@ Describe "config list" {
     It "shows keys with type and source markers" {
         $r = Invoke-Lab -LabArgs @("config", "list")
         Assert-Equal 0 $r.exit
-        Assert-True ($r.stdout -match "hardware\.vram_safety_budget_pct")
-        Assert-True ($r.stdout -match "\(float\)")
+        Assert-True ($r.stdout -match "hardware\.vram_budget_mib")
+        Assert-True ($r.stdout -match "\(null\)")
         Assert-True ($r.stdout -match "\[default\]")
     }
 }
@@ -89,11 +89,11 @@ Describe "config set type coercion" {
         Assert-Equal $false $cfg.bench.warmup
         Invoke-Lab -LabArgs @("config", "unset", "bench.warmup") | Out-Null
     }
-    It "writes a float" {
-        Invoke-Lab -LabArgs @("config", "set", "hardware.vram_safety_budget_pct", "0.93") | Out-Null
+    It "writes an int budget" {
+        Invoke-Lab -LabArgs @("config", "set", "hardware.vram_budget_mib", "8006") | Out-Null
         $cfg = Read-TmpCfg
-        Assert-Equal 0.93 $cfg.hardware.vram_safety_budget_pct
-        Invoke-Lab -LabArgs @("config", "unset", "hardware.vram_safety_budget_pct") | Out-Null
+        Assert-Equal 8006 $cfg.hardware.vram_budget_mib
+        Invoke-Lab -LabArgs @("config", "unset", "hardware.vram_budget_mib") | Out-Null
     }
     It "writes an array from CSV" {
         Invoke-Lab -LabArgs @("config", "set", "exclude_patterns", "*.bak,*.tmp") | Out-Null

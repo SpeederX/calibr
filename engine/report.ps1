@@ -81,7 +81,7 @@ function Invoke-TsReportPayload {
         $results,
         $cfg,
         [int]$vramTotal,
-        [int]$vramSafetyBudget = 0,
+        [int]$vramBudget = 0,
         [int]$vramDriverUsable = 0,
         [string]$vramBudgetSource = "",
         [int]$sharedConfirmMib = 500,
@@ -96,7 +96,7 @@ function Invoke-TsReportPayload {
         results      = @($results)
         cfg          = $cfg
         vramTotalMib = $vramTotal
-        vramSafetyBudgetMib = $vramSafetyBudget
+        vramBudgetMib = $vramBudget
         vramDriverUsableMib = $vramDriverUsable
         vramBudgetSource = $vramBudgetSource
         sharedConfirmMib = $sharedConfirmMib
@@ -276,12 +276,12 @@ function Invoke-Report {
 
     # Build HTML (compact, self-contained)
     $vramTotal = if ($cfg.hardware -and $cfg.hardware.vram_total_mib) { [int]$cfg.hardware.vram_total_mib } else { 0 }
-    $vramSafetyBudget = if ($cfg.hardware -and $cfg.hardware.vram_safety_budget_mib) { [int]$cfg.hardware.vram_safety_budget_mib } else { 0 }
+    $vramBudget = if ($cfg.hardware -and $cfg.hardware.vram_budget_mib) { [int]$cfg.hardware.vram_budget_mib } else { 0 }
     $vramDriverUsable = if ($cfg.hardware -and $cfg.hardware.vram_driver_usable_mib) { [int]$cfg.hardware.vram_driver_usable_mib } else { 0 }
     $vramBudgetSource = if ($cfg.hardware -and $cfg.hardware.vram_budget_source) { [string]$cfg.hardware.vram_budget_source } else { "" }
     $sharedMinorUpperMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_minor_upper_mib) { [int]$cfg.wddm_detection.shared_minor_upper_mib } else { 1024 }
     $sharedPressureUpperMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_pressure_upper_mib) { [int]$cfg.wddm_detection.shared_pressure_upper_mib } else { 2048 }
-    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal -vramSafetyBudget $vramSafetyBudget -vramDriverUsable $vramDriverUsable -vramBudgetSource $vramBudgetSource -sharedConfirmMib $confirmMib -sharedMinorUpperMib $sharedMinorUpperMib -sharedPressureUpperMib $sharedPressureUpperMib
+    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal -vramBudget $vramBudget -vramDriverUsable $vramDriverUsable -vramBudgetSource $vramBudgetSource -sharedConfirmMib $confirmMib -sharedMinorUpperMib $sharedMinorUpperMib -sharedPressureUpperMib $sharedPressureUpperMib
     if (-not $reportPayload) { throw "TypeScript report payload builder unavailable. Run 'npm run build' or reinstall calibr." }
     $resJson = @($reportPayload.rows) | ConvertTo-Json -Depth 10 -Compress
     $cfgJson = $reportPayload.cfg | ConvertTo-Json -Depth 10 -Compress

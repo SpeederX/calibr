@@ -62,7 +62,7 @@ export interface MemoryPolicyOptions {
   sharedMinorUpperMib?: number;
   sharedPressureUpperMib?: number;
   degradationThreshold?: number;
-  vramSafetyBudgetMib?: number | null;
+  vramBudgetMib?: number | null;
   vramDriverUsableMib?: number | null;
   vramBudgetSource?: string | null;
   vramPressureThreshold?: number;
@@ -359,9 +359,9 @@ export function deriveMemoryPolicies(
   const sharedMinorUpperMib = options.sharedMinorUpperMib ?? 1024;
   const sharedPressureUpperMib = options.sharedPressureUpperMib ?? 2048;
   const degradationThreshold = options.degradationThreshold ?? 0.20;
-  const vramSafetyBudgetMib = options.vramSafetyBudgetMib ?? null;
+  const vramBudgetMib = options.vramBudgetMib ?? null;
   const vramDriverUsableMib = options.vramDriverUsableMib ?? null;
-  const vramBudgetSource = options.vramBudgetSource ?? (vramDriverUsableMib !== null ? "nvidia_fb_reserved" : vramSafetyBudgetMib !== null ? "legacy_or_configured" : null);
+  const vramBudgetSource = options.vramBudgetSource ?? (vramDriverUsableMib !== null ? "nvidia_fb_reserved" : vramBudgetMib !== null ? "configured" : null);
   const vramPressureThreshold = options.vramPressureThreshold ?? 0.90;
   const out = new Map<string, MemoryPolicyFields>();
   const groups = new Map<string, Array<Record<string, unknown>>>();
@@ -417,7 +417,7 @@ export function deriveMemoryPolicies(
     for (const row of group) {
       const shared = n(row.shared_peak_mib) ?? 0;
       const baseline = n(row.vram_baseline_mib) ?? 0;
-      const budgetMib = vramDriverUsableMib ?? vramSafetyBudgetMib ?? (vramTotalMib > 0 ? vramTotalMib : null);
+      const budgetMib = vramBudgetMib ?? vramDriverUsableMib ?? (vramTotalMib > 0 ? vramTotalMib : null);
       const availableBudget = budgetMib !== null && budgetMib > 0
         ? Math.max(0, budgetMib - baseline)
         : null;

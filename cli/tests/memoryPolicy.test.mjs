@@ -93,12 +93,12 @@ test("keeps MoE shared allocation ambiguous", () => {
   assert.equal(policy.residency, "mixed-pressure");
 });
 
-test("uses safety budget minus baseline for VRAM pressure", () => {
+test("uses canonical budget minus baseline for VRAM pressure", () => {
   const [safe, pressure] = [
     { id: "s", model: "D", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6000, vram_baseline_mib: 1000, shared_peak_mib: 0 },
     { id: "p", model: "E", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6200, vram_baseline_mib: 1000, shared_peak_mib: 0 },
   ];
-  const policies = deriveMemoryPolicies([safe, pressure], 8192, { vramSafetyBudgetMib: 7782 });
+  const policies = deriveMemoryPolicies([safe, pressure], 8192, { vramBudgetMib: 7782 });
   assert.equal(policies.get("s").residency, "vram-only");
   assert.equal(policies.get("p").residency, "vram-pressure");
   assert.equal(policies.get("p").resource_fit, "max-usage");
@@ -107,7 +107,7 @@ test("uses safety budget minus baseline for VRAM pressure", () => {
   assert.ok(policies.get("p").vram_pressure_ratio >= 0.9);
 });
 
-test("prefers driver usable VRAM budget over legacy safety budget", () => {
+test("uses canonical VRAM budget and records NVIDIA provenance", () => {
   const row = {
     id: "driver",
     model: "D",
@@ -122,7 +122,7 @@ test("prefers driver usable VRAM budget over legacy safety budget", () => {
     eval_tps: 40,
   };
   const policy = deriveMemoryPolicies([row], 8192, {
-    vramSafetyBudgetMib: 7782,
+    vramBudgetMib: 8006,
     vramDriverUsableMib: 8006,
     vramBudgetSource: "nvidia_fb_reserved",
   }).get("driver");
@@ -156,7 +156,7 @@ test("derives recommendation axes from resource fit and usability", () => {
     { id: "loaded", model: "S", variant: "4B", ok: true, vram_peak_mib: 4500, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 40 },
     { id: "crawl", model: "T", variant: "120B", ok: true, vram_peak_mib: 7600, vram_baseline_mib: 0, shared_peak_mib: 2200, eval_tps: 1.5 },
   ];
-  const policies = deriveMemoryPolicies(rows, 8192, { vramSafetyBudgetMib: 7782 });
+  const policies = deriveMemoryPolicies(rows, 8192, { vramBudgetMib: 7782 });
   assert.equal(policies.get("light").resource_fit, "light-fit");
   assert.equal(policies.get("light").recommendation, "efficient-candidate");
   assert.equal(policies.get("loaded").resource_fit, "loaded");

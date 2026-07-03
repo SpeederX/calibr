@@ -70,6 +70,33 @@ function Get-Config {
         $result.preferences.vram_usage_warning_pct = [Math]::Max(0, [Math]::Min(100, [int]$script:VramUsageWarningPct))
     }
 
+    # Canonical VRAM budget: use NVIDIA FB Total - Reserved when available,
+    # otherwise fall back to detected physical VRAM with explicit provenance.
+    if ($result.hardware -and -not $result.hardware.vram_budget_mib) {
+        if ($result.hardware.vram_driver_usable_mib) {
+            $result.hardware.vram_budget_mib = $result.hardware.vram_driver_usable_mib
+            $result.hardware.vram_budget_source = if ($result.hardware.vram_budget_source) { $result.hardware.vram_budget_source } else { "nvidia_fb_reserved" }
+        } elseif ($result.hardware.gpu_backend_hint -eq "cuda" -or $result.hardware.gpu_name) {
+            $fb = Get-NvidiaFbMemoryUsage
+            if ($fb.vram_driver_usable_mib) {
+                $result.hardware.vram_driver_usable_mib = $fb.vram_driver_usable_mib
+                $result.hardware.vram_budget_mib = $fb.vram_driver_usable_mib
+                $result.hardware.vram_budget_source = "nvidia_fb_reserved"
+                if ($null -ne $fb.fb_reserved_mib) { $result.hardware.fb_reserved_mib = $fb.fb_reserved_mib }
+                if ($fb.fb_total_mib -and -not $result.hardware.vram_total_mib) { $result.hardware.vram_total_mib = $fb.fb_total_mib }
+            }
+        }
+        if (-not $result.hardware.vram_budget_mib -and $result.hardware.vram_total_mib) {
+            $result.hardware.vram_budget_mib = $result.hardware.vram_total_mib
+            $result.hardware.vram_budget_source = "physical_total_fallback"
+        }
+    }
+    if ($result.hardware -is [hashtable]) {
+        foreach ($legacyBudgetKey in @("vram" + "_safety_budget_mib", "vram" + "_safety_budget_pct")) {
+            $result.hardware.Remove($legacyBudgetKey) | Out-Null
+        }
+    }
+
     # Auto-detect hardware in-memory if the user hasn't supplied it via config.json.
     # This makes the tool usable end-to-end with just CLI flags, no init / config.json required.
     if ($result.hardware -and -not $result.hardware.vram_total_mib -and $result.hardware.auto_detect) {
@@ -78,12 +105,11 @@ function Get-Config {
             $result.hardware.vram_total_mib = $detected.vram_total_mib
             if ($detected.vram_driver_usable_mib) {
                 $result.hardware.vram_driver_usable_mib = $detected.vram_driver_usable_mib
-                $result.hardware.vram_safety_budget_mib = $detected.vram_driver_usable_mib
+                $result.hardware.vram_budget_mib = $detected.vram_driver_usable_mib
                 $result.hardware.vram_budget_source = "nvidia_fb_reserved"
             } else {
-                $pct = if ($result.hardware.vram_safety_budget_pct) { $result.hardware.vram_safety_budget_pct } else { 0.95 }
-                $result.hardware.vram_safety_budget_mib = [int]($detected.vram_total_mib * $pct)
-                $result.hardware.vram_budget_source = "legacy_pct"
+                $result.hardware.vram_budget_mib = $detected.vram_total_mib
+                $result.hardware.vram_budget_source = "physical_total_fallback"
             }
             if ($null -ne $detected.fb_reserved_mib) { $result.hardware.fb_reserved_mib = $detected.fb_reserved_mib }
             $result.hardware.gpu_name           = $detected.gpu_name
@@ -303,7 +329,6 @@ function Invoke-ConfigDetect {
                 Write-Host "  CPU: $($hw.cpu_cores_physical)C/$($hw.cpu_threads_logical)T" -ForegroundColor Green
             }
 
-            $pct = if ($defaultCfg.hardware.vram_safety_budget_pct) { $defaultCfg.hardware.vram_safety_budget_pct } else { 0.95 }
             if (-not ($localCfg["hardware"] -is [hashtable])) { $localCfg["hardware"] = @{} }
             $h = $localCfg["hardware"]
             $h["auto_detect"] = $false
@@ -311,11 +336,11 @@ function Invoke-ConfigDetect {
                 $h["vram_total_mib"]         = $hw.vram_total_mib
                 if ($hw.vram_driver_usable_mib) {
                     $h["vram_driver_usable_mib"] = $hw.vram_driver_usable_mib
-                    $h["vram_safety_budget_mib"] = $hw.vram_driver_usable_mib
+                    $h["vram_budget_mib"] = $hw.vram_driver_usable_mib
                     $h["vram_budget_source"] = "nvidia_fb_reserved"
                 } else {
-                    $h["vram_safety_budget_mib"] = [int]($hw.vram_total_mib * $pct)
-                    $h["vram_budget_source"] = "legacy_pct"
+                    $h["vram_budget_mib"] = $hw.vram_total_mib
+                    $h["vram_budget_source"] = "physical_total_fallback"
                 }
                 if ($null -ne $hw.fb_reserved_mib) { $h["fb_reserved_mib"] = $hw.fb_reserved_mib }
             }

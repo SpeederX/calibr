@@ -26,12 +26,12 @@ calibr config get hardware.vram_total_mib
 calibr config get hardware                # whole subtree
 
 # Change something
-calibr config set hardware.vram_safety_budget_pct 0.92    # float
+calibr config set hardware.vram_budget_mib 8006           # int MiB
 calibr config set bench.warmup false                       # bool
 calibr config set scan_paths "D:\models,E:\cache"          # array via CSV
 
 # Revert to defaults
-calibr config unset hardware.vram_safety_budget_pct
+calibr config unset hardware.vram_budget_mib
 
 # Re-run auto-detect (after switching llama.cpp build, GPU upgrade, etc.)
 calibr config detect llama_server_exe   # interactive picker if multiple

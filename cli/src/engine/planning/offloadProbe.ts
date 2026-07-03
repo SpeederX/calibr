@@ -11,7 +11,7 @@ export interface LoadProbePayload {
   timeoutMs: number;
   requestedLayers: number;
   vramTotalMib: number;
-  safetyFraction: number;
+  vramBudgetMib: number;
   sharedConfirmMib?: number;
   stableSampleCount?: number;
   stableToleranceMib?: number;
@@ -26,7 +26,7 @@ export interface LoadProbeResult {
   ready: boolean;
   load_ms: number | null;
   vram_total_mib: number;
-  vram_safe_cap_mib: number;
+  vram_budget_cap_mib: number;
   vram_baseline_mib: number | null;
   vram_ready_mib: number | null;
   vram_run_mib: number | null;
@@ -37,7 +37,7 @@ export interface LoadProbeResult {
   kv_cache_mib: number | null;
   compute_cuda_mib: number | null;
   compute_host_mib: number | null;
-  fit_under_safe_cap: boolean;
+  fit_under_vram_budget: boolean;
   stable: boolean;
   sample_count: number;
   stderr: string;
@@ -91,7 +91,7 @@ export async function runLoadProbe(payload: LoadProbePayload, deps: LoadProbeDep
   const waitReady = deps.waitReady ?? waitForServerReady;
   const stopServer = deps.stopServer ?? stopProcessTree;
   const sleep = deps.sleep ?? delay;
-  const safeCap = Math.max(0, Math.floor(payload.vramTotalMib * payload.safetyFraction));
+  const budgetCap = Math.max(0, Math.floor(payload.vramBudgetMib));
   const baseline = await collect(0).catch(() => fallbackSample());
   let child: ChildProcess | null = null;
   let stderr = "";
@@ -145,21 +145,21 @@ export async function runLoadProbe(payload: LoadProbePayload, deps: LoadProbeDep
   // Shared memory is diagnostic here, not a fit veto. With intentional CPU
   // offload, WDDM can expose CPU-backed model buffers as shared GPU memory;
   // fewer GPU layers may therefore report more shared usage without paging.
-  // Dedicated VRAM against the safe cap, readiness, and llama.cpp's explicit
+  // Dedicated VRAM against the VRAM budget, readiness, and llama.cpp's explicit
   // fit result are the reliable load-only boundary signals.
-  const fit = ready && vramReady !== null && vramReady <= safeCap
+  const fit = ready && vramReady !== null && vramReady <= budgetCap
     && parsed.fit_status !== "failed_but_running";
 
   return {
     requested_layers: Math.max(0, Math.trunc(payload.requestedLayers)),
     offloaded_layers: layers.offloaded, total_layers: layers.total,
     ready, load_ms: loadMs,
-    vram_total_mib: Math.max(0, Math.trunc(payload.vramTotalMib)), vram_safe_cap_mib: safeCap,
+    vram_total_mib: Math.max(0, Math.trunc(payload.vramTotalMib)), vram_budget_cap_mib: budgetCap,
     vram_baseline_mib: vramBaseline, vram_ready_mib: vramReady, vram_run_mib: vramRun,
     process_vram_ready_mib: processReady, shared_growth_mib: sharedGrowth,
     cpu_model_mib: finite(parsed.cpu_model_mib), cuda_model_mib: finite(parsed.cuda_model_mib),
     kv_cache_mib: finite(parsed.kv_cache_mib), compute_cuda_mib: finite(parsed.compute_cuda_mib),
-    compute_host_mib: finite(parsed.compute_host_mib), fit_under_safe_cap: fit,
+    compute_host_mib: finite(parsed.compute_host_mib), fit_under_vram_budget: fit,
     stable, sample_count: readySamples.length, stderr, error,
   };
 }

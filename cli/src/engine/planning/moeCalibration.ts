@@ -13,7 +13,7 @@ export interface MoeCalibrationPayload {
   kvType: string;
   timeoutMs: number;
   vramTotalMib: number;
-  safetyFraction: number;
+  vramBudgetMib: number;
   metadata: GgufWeightMetadata;
   planning?: {
     runtimeReserveMib?: number;
@@ -39,7 +39,7 @@ export interface MoeCalibrationResult {
   calibrated: boolean;
   expert_block_count: number;
   baseline_vram_mib: number | null;
-  safe_cap_mib: number;
+  vram_budget_cap_mib: number;
   structural_n_cpu_moe: number;
   predicted_n_cpu_moe: number;
   verified_n_cpu_moe: number | null;
@@ -172,7 +172,7 @@ function fallback(payload: MoeCalibrationPayload, reason: string, expertBlockCou
   return {
     mode: "fallback", planning_mode: "adaptive-moe", calibrated: false,
     expert_block_count: expertBlockCount, baseline_vram_mib: baseline,
-    safe_cap_mib: Math.max(0, Math.floor(payload.vramTotalMib * payload.safetyFraction)),
+    vram_budget_cap_mib: Math.max(0, Math.floor(payload.vramBudgetMib)),
     structural_n_cpu_moe: 0, predicted_n_cpu_moe: 0,
     verified_n_cpu_moe: null, first_spill_n_cpu_moe: null,
     benchmark_n_cpu_moe: [], probe_count: 0, probes: [], reason,
@@ -185,10 +185,10 @@ export async function calibrateMoe(
 ): Promise<MoeCalibrationResult> {
   const baselineSample = await (deps.collectBaseline ?? (() => collectMetricSample(0, "nvidia-smi", () => new Date(), true)))();
   const baseline = Number.isFinite(baselineSample.gpu_mem_mib) ? Math.max(0, baselineSample.gpu_mem_mib) : null;
-  const safeCap = Math.max(0, Math.floor(payload.vramTotalMib * payload.safetyFraction));
+  const budgetCap = Math.max(0, Math.floor(payload.vramBudgetMib));
   const structural = estimateInitialCpuMoe(
     payload.metadata,
-    Math.max(0, safeCap - (baseline ?? 0)),
+    Math.max(0, budgetCap - (baseline ?? 0)),
     payload.planning?.runtimeReserveMib,
   );
   if (!structural) return fallback(payload, "GGUF expert tensor metadata unavailable", 0, baseline);
@@ -201,7 +201,7 @@ export async function calibrateMoe(
   const runProbe = deps.runProbe ?? runLoadProbe;
   const findPort = deps.findPort ?? freePort;
   let cliff = estimateOffloadCliff({
-    blockCount: expertCount, safeCapMib: safeCap, initialEstimate: initialGpuExperts,
+    blockCount: expertCount, vramBudgetCapMib: budgetCap, initialEstimate: initialGpuExperts,
     probes: observations, maxProbeCount,
   });
 
@@ -222,7 +222,7 @@ export async function calibrateMoe(
       timeoutMs: payload.timeoutMs,
       requestedLayers: expertGpuLayers,
       vramTotalMib: payload.vramTotalMib,
-      safetyFraction: payload.safetyFraction,
+      vramBudgetMib: payload.vramBudgetMib,
       stableSampleCount: payload.planning?.stableSampleCount,
       stableToleranceMib: payload.planning?.stableToleranceMib,
       maxReadySamples: payload.planning?.maxReadySamples,
@@ -239,7 +239,7 @@ export async function calibrateMoe(
     probes.push(probe);
     observations.push({ ...raw, requested_layers: expertGpuLayers, offloaded_layers: null });
     cliff = estimateOffloadCliff({
-      blockCount: expertCount, safeCapMib: safeCap, initialEstimate: initialGpuExperts,
+      blockCount: expertCount, vramBudgetCapMib: budgetCap, initialEstimate: initialGpuExperts,
       probes: observations, maxProbeCount,
     });
   }
@@ -280,7 +280,7 @@ export async function calibrateMoe(
   );
   return {
     mode: "moe-cpu", planning_mode: "adaptive-moe", calibrated: true,
-    expert_block_count: expertCount, baseline_vram_mib: baseline, safe_cap_mib: safeCap,
+    expert_block_count: expertCount, baseline_vram_mib: baseline, vram_budget_cap_mib: budgetCap,
     structural_n_cpu_moe: structural.nCpuMoe,
     predicted_n_cpu_moe: expertCount - cliff.predicted_fit_layers,
     verified_n_cpu_moe: verifiedNcpu,

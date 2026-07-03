@@ -353,17 +353,15 @@ vram_pressure_ratio    = vram_run_peak_mib / vram_available_for_run
 Budget source priority:
 
 ```text
-NVIDIA driver usable budget = FB Memory Total - FB Memory Reserved
-legacy/configured fallback  = vram_safety_budget_mib
-last resort                 = vram_total_mib
+vram_budget_mib = NVIDIA FB Memory Total - FB Memory Reserved
+                  or detected physical VRAM when the driver field is unavailable
 ```
 
-`vram_safety_budget_mib` is kept for compatibility with older planner/report
-paths, but on NVIDIA systems the preferred source is the driver-reported usable
-framebuffer budget from `nvidia-smi -q`, not a fixed percentage of total VRAM.
-The result records the budget source and `vram_run_headroom_mib` so report code
-can distinguish "how full was the run budget" from a legacy total-VRAM
-headroom display.
+`vram_budget_mib` is the single canonical planning/report budget. On NVIDIA,
+the preferred source is the driver-reported usable framebuffer budget from
+`nvidia-smi -q`, not a fixed percentage of total VRAM. The result records the
+budget source and `vram_run_headroom_mib` so report code can distinguish "how
+full was the run budget" from a total-VRAM headroom display.
 
 `vram_pressure_ratio` is a descriptive fill signal. It is useful for display
 and for saying that a run is heavily loaded, but it is not proof of spill and

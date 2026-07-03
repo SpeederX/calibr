@@ -265,11 +265,10 @@ export interface Config {
   scan_paths?: string[];
   hardware?: {
     vram_total_mib?: number;
+    vram_budget_mib?: number;
     vram_driver_usable_mib?: number;
     vram_budget_source?: string;
     fb_reserved_mib?: number;
-    vram_safety_budget_mib?: number;
-    vram_safety_budget_pct?: number;
     gpu_name?: string;
     gpu_backend_hint?: string;
     memory_unified?: boolean;
@@ -688,7 +687,7 @@ export function readResults(): Result[] {
   }
   const cfg = loadConfig();
   return buildReportRows(out as unknown as Array<Record<string, unknown>>, cfg.hardware?.vram_total_mib ?? 0, {
-    vramSafetyBudgetMib: cfg.hardware?.vram_safety_budget_mib ?? null,
+    vramBudgetMib: cfg.hardware?.vram_budget_mib ?? null,
     vramDriverUsableMib: cfg.hardware?.vram_driver_usable_mib ?? null,
     vramBudgetSource: cfg.hardware?.vram_budget_source ?? null,
     sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? null,

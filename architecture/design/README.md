@@ -14,7 +14,7 @@ operating rules live in [`../../AGENTS.md`](../../AGENTS.md).
   pruning boundaries.
 - `same-context-kv-rescue.md` — conditional low-quality KV fallback without
   changing the requested context target.
-- `vram-safety-budget.md` — planning headroom heuristic.
+- `vram-budget.md` — driver-derived VRAM budget policy.
 - `wddm-paging-detection.md` — Windows shared-memory spill detection.
 
 - `huge-moe-multishard-planning.md` — mmap policy and failure interpretation

@@ -99,7 +99,7 @@ Describe "Adaptive offload adapter" {
             Save-OffloadCalibration -CalibrationId "abc123" `
                 -Result @{ calibrated = $true; probes = @(@{ requested_layers = 20 }) } `
                 -Meta @{ path = "model.gguf"; size_mib = 5000 } `
-                -Config @{ llama_server_exe = "llama-server"; hardware = @{ gpu_name = "GPU"; vram_total_mib = 8192; vram_safety_budget_mib = 7782 } } `
+                -Config @{ llama_server_exe = "llama-server"; hardware = @{ gpu_name = "GPU"; vram_total_mib = 8192; vram_budget_mib = 8006; vram_budget_source = "nvidia_fb_reserved" } } `
                 -BaseArgs "--parallel 1" -ContextSize 16384 -KvType "q8_0"
             $record = Get-Content (Join-Path $tmp "abc123.json") -Raw | ConvertFrom-Json
             Assert-Equal "abc123" $record.calibration_id
@@ -123,7 +123,7 @@ Describe "Adaptive offload adapter" {
             Save-OffloadCalibration -CalibrationId "cached" `
                 -Result @{ calibrated = $true; baseline_vram_mib = 500; verified_fit_layers = 28 } `
                 -Meta @{ path = "model.gguf"; size_mib = 5000 } `
-                -Config @{ llama_server_exe = "llama-server"; hardware = @{ gpu_name = "GPU"; vram_total_mib = 8192; vram_safety_budget_mib = 7782 } } `
+                -Config @{ llama_server_exe = "llama-server"; hardware = @{ gpu_name = "GPU"; vram_total_mib = 8192; vram_budget_mib = 8006; vram_budget_source = "nvidia_fb_reserved" } } `
                 -BaseArgs "--parallel 1" -ContextSize 16384 -KvType "q8_0"
 
             $hit = Get-CachedOffloadCalibration -CalibrationId "cached" -Config $cfg -CurrentBaselineMib 520

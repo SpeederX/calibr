@@ -5,9 +5,9 @@ import type { Status } from "../engine.js";
 export function MainMenu({ status }: { status: Status }) {
   const c = status.config;
   const hw = c.hardware ?? {};
-  const vramBudget = hw.vram_driver_usable_mib ?? hw.vram_safety_budget_mib ?? "?";
+  const vramBudget = hw.vram_budget_mib ?? "?";
   const vramTotal = hw.vram_total_mib ?? "?";
-  const budgetLabel = hw.vram_driver_usable_mib ? "driver budget" : "safety budget";
+  const budgetLabel = hw.vram_budget_source === "nvidia_fb_reserved" ? "driver budget" : "budget";
   const memoryLabel = hw.memory_unified
     ? `${vramBudget} / ${hw.unified_memory_total_mib ?? vramTotal} MiB (${budgetLabel} / unified)`
     : `${vramBudget} / ${vramTotal} MiB (${budgetLabel} / total)`;

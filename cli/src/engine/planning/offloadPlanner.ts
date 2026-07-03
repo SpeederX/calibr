@@ -2,7 +2,7 @@ export interface OffloadProbeObservation {
   requested_layers: number;
   offloaded_layers: number | null;
   vram_ready_mib: number | null;
-  fit_under_safe_cap: boolean;
+  fit_under_vram_budget: boolean;
   ready: boolean;
 }
 
@@ -56,7 +56,7 @@ function firstUntested(candidates: number[], tested: Set<number>): number | null
 
 export function estimateOffloadCliff(options: {
   blockCount: number;
-  safeCapMib: number;
+  vramBudgetCapMib: number;
   initialEstimate: number;
   probes: OffloadProbeObservation[];
   maxProbeCount?: number;
@@ -68,13 +68,13 @@ export function estimateOffloadCliff(options: {
   const boundary = options.probes.map((probe) => ({ probe, layer: actualLayer(probe, blockCount) }))
     .filter((entry): entry is { probe: OffloadProbeObservation; layer: number } => entry.layer !== null);
   const tested = new Set(boundary.map((entry) => entry.layer));
-  const fitLayers = boundary.filter(({ probe }) => probe.ready && probe.fit_under_safe_cap).map(({ layer }) => layer);
-  const spillLayers = boundary.filter(({ probe }) => !probe.ready || !probe.fit_under_safe_cap).map(({ layer }) => layer);
+  const fitLayers = boundary.filter(({ probe }) => probe.ready && probe.fit_under_vram_budget).map(({ layer }) => layer);
+  const spillLayers = boundary.filter(({ probe }) => !probe.ready || !probe.fit_under_vram_budget).map(({ layer }) => layer);
   const verifiedFit = fitLayers.length > 0 ? Math.max(...fitLayers) : null;
   const firstSpill = spillLayers.length > 0 ? Math.min(...spillLayers) : null;
   const regression = linearFit(valid);
   const predicted = regression
-    ? clampLayer(Math.floor((options.safeCapMib - regression.intercept) / regression.slope), blockCount)
+    ? clampLayer(Math.floor((options.vramBudgetCapMib - regression.intercept) / regression.slope), blockCount)
     : verifiedFit ?? initial;
   const adjacentBracket = verifiedFit !== null && firstSpill !== null && firstSpill - verifiedFit <= 1;
   const verifiedFull = verifiedFit === blockCount;
@@ -101,7 +101,7 @@ export function estimateOffloadCliff(options: {
       reason = "probe failed before stable allocation; search downward";
     } else if (valid.length === 1) {
       const point = valid[0];
-      if (point.fit_under_safe_cap) {
+      if (point.fit_under_vram_budget) {
         next = firstUntested([
           clampLayer(Math.ceil((point.layer + blockCount) / 2), blockCount),
           clampLayer(point.layer + 1, blockCount),

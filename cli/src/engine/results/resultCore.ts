@@ -50,10 +50,10 @@ export interface BenchConfig {
   llama_server_exe?: string;
   hardware?: {
     vram_total_mib?: number | null;
+    vram_budget_mib?: number | null;
     vram_driver_usable_mib?: number | null;
     vram_budget_source?: string | null;
     fb_reserved_mib?: number | null;
-    vram_safety_budget_mib?: number | null;
   };
   wddm_detection?: {
     shared_delta_confirm_mib?: number | null;
@@ -444,7 +444,7 @@ export function buildReportRows(
   results: Array<Record<string, unknown>>,
   vramTotalMib: number,
   options: {
-    vramSafetyBudgetMib?: number | null;
+    vramBudgetMib?: number | null;
     vramDriverUsableMib?: number | null;
     vramBudgetSource?: string | null;
     sharedThresholdMib?: number | null;
@@ -463,7 +463,7 @@ export function buildReportRows(
   }
 
   const memoryPolicies = deriveMemoryPolicies(results, vramTotalMib, {
-    vramSafetyBudgetMib: options.vramSafetyBudgetMib ?? null,
+    vramBudgetMib: options.vramBudgetMib ?? null,
     vramDriverUsableMib: options.vramDriverUsableMib ?? null,
     vramBudgetSource: options.vramBudgetSource ?? null,
     sharedThresholdMib: options.sharedThresholdMib ?? undefined,

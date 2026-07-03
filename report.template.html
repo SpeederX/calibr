@@ -491,7 +491,7 @@ function renderHardwareHeader() {
     ' (<code>' + (hw.vram_total_mib || '?') + ' MiB</code>, compute ' + (hw.gpu_compute_cap || '?') + ')</span>' +
     '<span>CPU ' + (hw.cpu_cores_physical || '?') + 'C/' + (hw.cpu_threads_logical || '?') + 'T</span>' +
     '<span>System RAM: <code>' + (hw.system_ram_total_mib || '?') + ' MiB</code></span>' +
-    '<span>VRAM budget: <code>' + (hw.vram_driver_usable_mib || hw.vram_safety_budget_mib || '?') + ' MiB</code>' + (hw.vram_budget_source ? ' <small>(' + hw.vram_budget_source + ')</small>' : '') + '</span></div>' +
+    '<span>VRAM budget: <code>' + (hw.vram_budget_mib || '?') + ' MiB</code>' + (hw.vram_budget_source ? ' <small>(' + hw.vram_budget_source + ')</small>' : '') + '</span></div>' +
     '<div class="server-versions">llama-server: ' + versionsHtml + '</div>';
 }
 

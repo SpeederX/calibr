@@ -9,8 +9,11 @@ export function validateMoeCalibrationPayload(payload: Partial<MoeCalibrationPay
   if (!Number.isFinite(payload.contextSize) || Number(payload.contextSize) <= 0) return "contextSize must be positive";
   if (!payload.kvType) return "missing kvType";
   if (!Number.isFinite(payload.vramTotalMib) || Number(payload.vramTotalMib) <= 0) return "vramTotalMib must be positive";
-  if (!Number.isFinite(payload.safetyFraction) || Number(payload.safetyFraction) <= 0 || Number(payload.safetyFraction) > 1) {
-    return "safetyFraction must be within (0, 1]";
+  if (!Number.isFinite(payload.vramBudgetMib) || Number(payload.vramBudgetMib) <= 0) {
+    return "vramBudgetMib must be positive";
+  }
+  if (Number.isFinite(payload.vramTotalMib) && Number(payload.vramBudgetMib) > Number(payload.vramTotalMib)) {
+    return "vramBudgetMib must not exceed vramTotalMib";
   }
   return null;
 }
@@ -33,7 +36,7 @@ async function main(): Promise<void> {
   const result = await calibrateMoe(payload, {
     onProbe: (event) => {
       const outcome = event.result
-        ? ` ${event.result.fit_under_safe_cap ? "fit" : "spill/fail"} vram=${event.result.vram_ready_mib ?? "?"}MiB`
+        ? ` ${event.result.fit_under_vram_budget ? "fit" : "spill/fail"} vram=${event.result.vram_ready_mib ?? "?"}MiB`
         : "";
       process.stderr.write(
         `[planning-probe] MoE ${event.current}/${event.total} n-cpu-moe=${event.nCpuMoe}${outcome}\n`,

@@ -26,12 +26,13 @@ or sliding-window architecture.
 
 ### 2. Derive the budget from the complete local run configuration
 
-Planning starts from detected dedicated VRAM, its configured safety limit, and
-the current memory used by the OS and other applications:
+Planning starts from the canonical VRAM budget and the current memory used by
+the OS and other applications. On NVIDIA this budget is derived from the driver
+FB accounting (`Total - Reserved`), not from a fixed percentage:
 
 ```text
-safe_cap_mib = installed_vram_mib * safety_fraction
-available_mib = safe_cap_mib - current_baseline_vram_mib
+vram_budget_mib = fb_total_mib - fb_reserved_mib
+available_mib = vram_budget_mib - current_baseline_vram_mib
 ```
 
 Context size, KV type, batch/ubatch, flash-attention mode, multimodal
@@ -96,7 +97,7 @@ the local planner.
 Both current planners make this binary decision:
 
 ```text
-model file size + mmproj size + planning.overhead_mib < safety budget
+model file size + mmproj size + planning.overhead_mib < VRAM budget
     -> full-GPU context sweep
 otherwise
     -> fixed GPU-layer sweep
@@ -205,7 +206,7 @@ LoadProbeResult {
   cuda_model_mib
   kv_cache_mib
   compute_cuda_mib
-  fit_under_safe_cap
+  fit_under_vram_budget
   error
 }
 ```

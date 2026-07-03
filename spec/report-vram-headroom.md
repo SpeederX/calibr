@@ -18,7 +18,7 @@ context does that buy?*
 ## Behavior
 
 A new compact column appended to the existing per-config rows in
-*"VRAM peak vs safety budget"* (or rendered as a side-aligned annotation
+*"VRAM peak vs VRAM budget"* (or rendered as a side-aligned annotation
 to keep DOM simple). For each `ok` config:
 
 ```

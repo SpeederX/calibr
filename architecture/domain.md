@@ -152,21 +152,23 @@ proof of spill.
 
 `installed VRAM - VRAM peak`.
 
-### VRAM safety budget
+### VRAM budget
 
-Planning heuristic based on installed VRAM, configured safety percentage, and
-estimated non-weight overhead. It narrows candidate configs; measured fit and
-spill determine actual safety.
+Canonical dedicated-VRAM budget used for planning and run-pressure reporting.
+On NVIDIA, this is the driver-reported usable framebuffer memory:
 
-The safety budget is not proof that a measured run is safe, nor is a fixed
-percentage portable across hardware sizes. A fixed OS/driver baseline has a
-large effect on small GPUs and a tiny effect on large GPUs. Future planning
-should prefer measured absolute headroom and measured context-growth cost when
-those values are available.
+```text
+vram_budget_mib = FB Memory Total - FB Memory Reserved
+```
+
+When that driver field is unavailable, calibr falls back to detected physical
+VRAM and records the fallback in `vram_budget_source`. The budget is not proof
+that a measured run is safe; measured fit, shared memory, degradation, and
+failure state determine actual safety.
 
 ### VRAM available for run
 
-`VRAM safety budget - VRAM baseline`. This is the budget calibr uses when
+`VRAM budget - VRAM baseline`. This is the budget calibr uses when
 reporting how much of the configured run budget was consumed. This ratio is a
 descriptive pressure signal, not proof of spill and not a universal hardware
 boundary.

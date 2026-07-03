@@ -292,7 +292,8 @@ Describe "Invoke-Report end-to-end on canned data" {
         hardware = @{
             auto_detect = $false
             vram_total_mib = 8192
-            vram_safety_budget_mib = 7782
+            vram_budget_mib = 8006
+            vram_budget_source = "nvidia_fb_reserved"
         }
     } | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8 $tmpCfg
 

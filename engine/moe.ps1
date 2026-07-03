@@ -34,7 +34,7 @@ function Get-MoeCalibrationId {
         $(if ($llama) { $llama.LastWriteTimeUtc.ToString('o') } else { '' }),
         [string]$Config.hardware.gpu_name,
         [string]$Config.hardware.vram_total_mib,
-        [string]$Config.hardware.vram_safety_budget_mib,
+        [string]$Config.hardware.vram_budget_mib,
         $BaseArgs,
         [string]$ContextSize,
         $KvType,
@@ -62,11 +62,9 @@ function Invoke-TsMoeCalibration {
     if ($vramTotal -le 0) {
         return @{ calibrated = $false; mode = 'fallback'; reason = 'detected VRAM unavailable' }
     }
-    $safety = if ($Config.hardware.vram_safety_budget_mib) {
-        [double]$Config.hardware.vram_safety_budget_mib / $vramTotal
-    } else { [double]$Config.hardware.vram_safety_budget_pct }
-    if ($safety -gt 1) { $safety /= 100 }
-    if ($safety -le 0 -or $safety -gt 1) { $safety = 0.95 }
+    $vramBudget = if ($Config.hardware.vram_budget_mib) { [double]$Config.hardware.vram_budget_mib } else { $vramTotal }
+    if ($vramBudget -gt $vramTotal) { $vramBudget = $vramTotal }
+    if ($vramBudget -le 0) { $vramBudget = $vramTotal }
     $settings = $Config.planning.moe_planning
     $ctx = if ($settings.context_size) { [int]$settings.context_size } else { 16384 }
     $kv = if ($settings.kv_type) { [string]$settings.kv_type } else { 'q8_0' }
@@ -78,7 +76,7 @@ function Invoke-TsMoeCalibration {
         kvType = $kv
         timeoutMs = $(if ($Config.bench.wait_sec_ready) { [int]$Config.bench.wait_sec_ready * 1000 } else { 120000 })
         vramTotalMib = $vramTotal
-        safetyFraction = $safety
+        vramBudgetMib = $vramBudget
         metadata = @{
             size_mib = $Meta.size_mib
             gguf_block_count = $Meta.gguf_block_count

@@ -370,9 +370,8 @@ vram_pressure_ratio = VRAM run / vram_available_for_run_mib
 Budget source priority is:
 
 ```text
-vram_driver_usable_mib = NVIDIA FB Memory Total - FB Memory Reserved
-vram_safety_budget_mib = legacy/configured fallback
-vram_total_mib         = last resort
+vram_budget_mib = NVIDIA FB Memory Total - FB Memory Reserved
+                  or detected physical VRAM when the driver field is unavailable
 ```
 
 The ratio is descriptive. It tells how much of the configured run budget was
