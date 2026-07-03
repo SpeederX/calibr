@@ -340,9 +340,86 @@ There is a reported Linux bug around opening the HTML report from the CLI.
 Validate on a Linux machine because the Windows workspace cannot reproduce the
 `xdg-open` / desktop-session edge cases.
 
+### Result detail copy cleanup
+
+The result-detail TUI now exposes decode/response usability, but the surrounding
+copy still contains a legacy "decode usability" fragment in one line. Clean this
+up together with the broader normal-vs-diagnostic report/CLI polish pass; it is
+copy-only and does not affect stored result semantics.
+
 ---
 
 ## Engine and benchmark correctness
+
+### NVIDIA driver usable VRAM budget
+
+Status: implemented as the primary NVIDIA budget source; keep this item open
+for validation on additional NVIDIA cards and for UI/report wording polish.
+`hardware.vram_safety_budget_mib` remains populated for compatibility, but when
+available it is derived from the driver-reported framebuffer limit from
+`nvidia-smi -q`:
+
+```text
+fb_total_mib
+fb_reserved_mib
+vram_driver_usable_mib = fb_total_mib - fb_reserved_mib
+```
+
+For each run, derive:
+
+```text
+vram_baseline_mib
+vram_peak_mib
+vram_run_mib              = vram_peak_mib - vram_baseline_mib
+vram_available_for_run_mib = vram_driver_usable_mib - vram_baseline_mib
+vram_driver_headroom_mib  = vram_driver_usable_mib - vram_peak_mib
+```
+
+Do not introduce another empirical "clean ceiling" as the primary budget. Spill
+and degradation remain observed signals (`shared_peak_mib`, fit failure,
+throughput degradation), not budget predictors.
+
+Implemented notes:
+
+- parse `FB Memory Usage / Reserved` from `nvidia-smi -q` on NVIDIA paths;
+- persist `vram_driver_usable_mib`, `fb_reserved_mib`, and `vram_budget_source =
+  nvidia_fb_reserved`;
+- use the driver usable budget in planning and memory policy when available;
+- keep the existing percentage only as a fallback when the driver field is not
+  available;
+
+Remaining:
+
+- validate on 4 GB, 12/16 GB, 24 GB, and large-VRAM NVIDIA cards;
+- update remaining report/tooltips where old "safety budget percent" wording
+  appears;
+- decide whether legacy `vram_safety_budget_pct` should be hidden from guided
+  settings once driver usable FB memory is available.
+
+### NVIDIA physical telemetry enrichment
+
+`nvidia-smi -q` exposes stable hardware limits that can improve confidence and
+diagnostics without changing the core benchmark metric:
+
+- clocks: current/max graphics, SM, memory, video clocks;
+- performance state and clock-event throttling reasons;
+- power: instantaneous draw, current/default/max power limits;
+- thermals: current temperature, target temperature, max operating temperature,
+  slowdown and shutdown temperatures;
+- PCIe: generation, link width, Tx/Rx throughput.
+
+Use these as diagnostic/confidence fields, not as winner metrics at first.
+Potential derived fields:
+
+```text
+thermal_headroom_c = slowdown_temp_c - gpu_temp_peak_c
+power_limit_ratio  = gpu_power_peak_w / current_power_limit_w
+clock_ratio        = observed_sm_clock_mhz / max_sm_clock_mhz
+pcie_rx_tx_mb_s    = sampled PCIe host/device traffic during run
+```
+
+These can explain noisy runs, throttling, storage/shared-memory behavior, and
+PCIe pressure during spill scenarios.
 
 ### Disk read as a per-model cold-load datum
 

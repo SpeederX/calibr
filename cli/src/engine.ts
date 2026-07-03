@@ -265,6 +265,9 @@ export interface Config {
   scan_paths?: string[];
   hardware?: {
     vram_total_mib?: number;
+    vram_driver_usable_mib?: number;
+    vram_budget_source?: string;
+    fb_reserved_mib?: number;
     vram_safety_budget_mib?: number;
     vram_safety_budget_pct?: number;
     gpu_name?: string;
@@ -557,9 +560,14 @@ export interface Result {
   vram_peak_mib?: number;
   shared_peak_mib?: number;
   wddm_vram_saturation?: number;
+  capability_params_b?: number | null;
+  capability_class?: string | null;
   residency?: string | null;
   residency_reason?: string | null;
   vram_available_for_run_mib?: number | null;
+  vram_driver_usable_mib?: number | null;
+  vram_budget_source?: string | null;
+  vram_run_headroom_mib?: number | null;
   vram_pressure_ratio?: number | null;
   context_growth_mib_per_1k?: number | null;
   context_growth_confidence?: "measured" | "unavailable" | string | null;
@@ -569,6 +577,9 @@ export interface Result {
   next_context_step_risk?: "ok" | "imminent" | "unknown" | "not-applicable" | string | null;
   next_context_step_reason?: string | null;
   resource_fit?: string | null;
+  decode_usability?: string | null;
+  response_usability?: string | null;
+  response_usability_ms?: number | null;
   usability?: string | null;
   degradation?: string | null;
   measurement_confidence?: string | null;
@@ -678,7 +689,11 @@ export function readResults(): Result[] {
   const cfg = loadConfig();
   return buildReportRows(out as unknown as Array<Record<string, unknown>>, cfg.hardware?.vram_total_mib ?? 0, {
     vramSafetyBudgetMib: cfg.hardware?.vram_safety_budget_mib ?? null,
+    vramDriverUsableMib: cfg.hardware?.vram_driver_usable_mib ?? null,
+    vramBudgetSource: cfg.hardware?.vram_budget_source ?? null,
     sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? null,
+    sharedMinorUpperMib: cfg.wddm_detection?.shared_minor_upper_mib ?? null,
+    sharedPressureUpperMib: cfg.wddm_detection?.shared_pressure_upper_mib ?? null,
   }) as unknown as Result[];
 }
 

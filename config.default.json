@@ -26,9 +26,12 @@
   "hardware": {
     "auto_detect": true,
     "vram_total_mib": null,
+    "vram_driver_usable_mib": null,
+    "vram_budget_source": null,
+    "fb_reserved_mib": null,
     "vram_safety_budget_mib": null,
     "vram_safety_budget_pct": 0.95,
-    "_comment_budget": "Fraction of VRAM considered safe from WDDM paging (Windows-specific). Empirical: 0.95 on a desktop with browser open.",
+    "_comment_budget": "Preferred NVIDIA budget source is driver usable framebuffer memory: FB Total - FB Reserved from nvidia-smi -q. vram_safety_budget_pct is a legacy fallback when that driver field is unavailable.",
     "gpu_name": null,
     "gpu_compute_cap": null,
     "gpu_backend_hint": null,
@@ -129,6 +132,8 @@
     "_comment_drop": "Within a model, if eval_tps < drop_threshold * max_eval_tps_for_model, flag as 'WDDM paging suspected'.",
     "enable_shared_mem_counter": true,
     "shared_delta_confirm_mib": 500,
-    "_comment_counter": "Poll Windows Perf Counter '\\GPU Adapter Memory(*)\\Shared Usage' during bench. Only a delta (above baseline) greater than shared_delta_confirm_mib is considered a confirmed WDDM paging event -- smaller drifts are background noise from other GPU consumers (browser, Discord)."
+    "shared_minor_upper_mib": 1024,
+    "shared_pressure_upper_mib": 2048,
+    "_comment_counter": "Poll Windows Perf Counter '\\GPU Adapter Memory(*)\\Shared Usage' during bench. Only a delta (above baseline) greater than shared_delta_confirm_mib is considered a confirmed WDDM paging event -- smaller drifts are background noise from other GPU consumers (browser, Discord). shared_minor_upper_mib and shared_pressure_upper_mib split confirmed shared allocation into minor/pressure/high bands for reporting; high is anything above shared_pressure_upper_mib."
   }
 }

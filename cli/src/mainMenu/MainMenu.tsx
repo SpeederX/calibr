@@ -5,11 +5,12 @@ import type { Status } from "../engine.js";
 export function MainMenu({ status }: { status: Status }) {
   const c = status.config;
   const hw = c.hardware ?? {};
-  const vramBudget = hw.vram_safety_budget_mib ?? "?";
+  const vramBudget = hw.vram_driver_usable_mib ?? hw.vram_safety_budget_mib ?? "?";
   const vramTotal = hw.vram_total_mib ?? "?";
+  const budgetLabel = hw.vram_driver_usable_mib ? "driver budget" : "safety budget";
   const memoryLabel = hw.memory_unified
-    ? `${vramBudget} / ${hw.unified_memory_total_mib ?? vramTotal} MiB (safety budget / unified)`
-    : `${vramBudget} / ${vramTotal} MiB (safety budget / total)`;
+    ? `${vramBudget} / ${hw.unified_memory_total_mib ?? vramTotal} MiB (${budgetLabel} / unified)`
+    : `${vramBudget} / ${vramTotal} MiB (${budgetLabel} / total)`;
   const gpu = hw.gpu_name ?? "?";
   const backend = hw.gpu_backend_hint ? ` (${hw.gpu_backend_hint})` : "";
   const llama = c.llama_server_exe || "(unset)";

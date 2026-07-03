@@ -363,14 +363,50 @@ a fit failure. Throughput degradation remains the empirical cost signal.
 the pre-run baseline:
 
 ```text
-vram_available_for_run_mib = vram_safety_budget_mib - vram_baseline_mib
+vram_available_for_run_mib = vram_budget_mib - vram_baseline_mib
 vram_pressure_ratio = VRAM run / vram_available_for_run_mib
+```
+
+Budget source priority is:
+
+```text
+vram_driver_usable_mib = NVIDIA FB Memory Total - FB Memory Reserved
+vram_safety_budget_mib = legacy/configured fallback
+vram_total_mib         = last resort
 ```
 
 The ratio is descriptive. It tells how much of the configured run budget was
 used, but it is not proof of spill and does not by itself make a run `stretch`.
 Observed shared-memory growth and throughput behavior carry the stronger spill
 claim.
+
+`vram_run_headroom_mib` is the signed remaining run budget:
+
+```text
+vram_run_headroom_mib = vram_available_for_run_mib - VRAM run
+```
+
+A negative value means the run exceeded the configured/driver usable budget.
+
+### `decode_usability`, `response_usability`, and `usability`
+
+`decode_usability` is the absolute decode-speed band derived from `eval_tps`.
+`response_usability` is derived from the best available first-response /
+prefill-latency proxy (`e2e_ttft_ms`, `client_ttft_ms`, `ttfr_ms`,
+`server_prefill_ms`, or `prompt_ms`). Top-level `usability` is the worse of
+the two.
+
+Initial response thresholds:
+
+```text
+usable <= 3 s
+slow   <= 10 s
+crawl  <= 30 s
+unusable > 30 s
+```
+
+Rows without latency data keep their decode usability; calibr does not invent a
+response-latency estimate.
 
 ### `context_growth_mib_per_1k`
 

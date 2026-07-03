@@ -317,6 +317,7 @@ function DetailView({
           {sel.residency && (
             <Text>
               <Text dimColor>residency: </Text>{sel.residency}
+              {sel.vram_run_headroom_mib != null ? ` · run headroom ${sel.vram_run_headroom_mib} MiB` : ""}
               {sel.vram_pressure_ratio != null ? ` · VRAM budget use ${(sel.vram_pressure_ratio * 100).toFixed(0)}%` : ""}
             </Text>
           )}
@@ -333,6 +334,7 @@ function DetailView({
           {sel.recommendation && (
             <Text>
               <Text dimColor>recommendation: </Text>{sel.recommendation}
+              {sel.decode_usability && sel.response_usability ? ` · decode ${sel.decode_usability} / response ${sel.response_usability}` : ""}
               {sel.resource_fit ? ` · fit ${sel.resource_fit}` : ""}
               {sel.usability ? ` · decode ${sel.usability}` : ""}
               {sel.measurement_confidence ? ` · ${sel.measurement_confidence}` : ""}

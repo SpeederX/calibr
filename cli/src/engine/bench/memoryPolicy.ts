@@ -42,8 +42,14 @@ export interface MemoryPolicyFields {
   residency: ResidencyState;
   residency_reason: string;
   vram_available_for_run_mib: number | null;
+  vram_driver_usable_mib: number | null;
+  vram_budget_source: string | null;
+  vram_run_headroom_mib: number | null;
   vram_pressure_ratio: number | null;
   resource_fit: ResourceFit;
+  decode_usability: UsabilityBand;
+  response_usability: UsabilityBand;
+  response_usability_ms: number | null;
   usability: UsabilityBand;
   degradation: DegradationBand;
   measurement_confidence: MeasurementConfidence;
@@ -53,8 +59,12 @@ export interface MemoryPolicyFields {
 
 export interface MemoryPolicyOptions {
   sharedThresholdMib?: number;
+  sharedMinorUpperMib?: number;
+  sharedPressureUpperMib?: number;
   degradationThreshold?: number;
   vramSafetyBudgetMib?: number | null;
+  vramDriverUsableMib?: number | null;
+  vramBudgetSource?: string | null;
   vramPressureThreshold?: number;
 }
 
@@ -121,10 +131,15 @@ function roundOne(value: number | null): number | null {
   return value === null ? null : Math.round(value * 10) / 10;
 }
 
-function sharedClass(shared: number, threshold: number): "none" | "minor" | "pressure" | "high" {
+function sharedClass(
+  shared: number,
+  threshold: number,
+  minorUpperMib: number,
+  pressureUpperMib: number,
+): "none" | "minor" | "pressure" | "high" {
   if (shared < threshold) return "none";
-  if (shared < 1024) return "minor";
-  if (shared < 2048) return "pressure";
+  if (shared < minorUpperMib) return "minor";
+  if (shared < pressureUpperMib) return "pressure";
   return "high";
 }
 
@@ -146,6 +161,8 @@ function resourceFitFromPressure(
   residency: ResidencyState,
   shared: number,
   threshold: number,
+  minorUpperMib: number,
+  pressureUpperMib: number,
 ): ResourceFit {
   if (residency === "memory-failed") return "unknown";
   let fit: ResourceFit = "unknown";
@@ -155,7 +172,7 @@ function resourceFitFromPressure(
     else if (ratio < 0.80) fit = "loaded";
     else fit = "max-usage";
   }
-  const s = sharedClass(shared, threshold);
+  const s = sharedClass(shared, threshold, minorUpperMib, pressureUpperMib);
   if (s === "minor") fit = maxFit(fit, "loaded");
   else if (s === "pressure") fit = maxFit(fit, "stretch");
   else if (s === "high") fit = maxFit(fit, "stretch");
@@ -171,6 +188,35 @@ function usabilityFromEval(row: Record<string, unknown>): UsabilityBand {
   if (evalTps >= 3) return "slow";
   if (evalTps > 0) return "crawl";
   return "unusable";
+}
+
+const usabilityRank: Record<UsabilityBand, number> = {
+  "usable": 0,
+  "slow": 1,
+  "crawl": 2,
+  "unusable": 3,
+};
+
+function worstUsability(a: UsabilityBand, b: UsabilityBand): UsabilityBand {
+  return usabilityRank[b] > usabilityRank[a] ? b : a;
+}
+
+function responseLatencyMs(row: Record<string, unknown>): number | null {
+  return n(row.e2e_ttft_ms)
+    ?? n(row.client_ttft_ms)
+    ?? n(row.ttfr_ms)
+    ?? n(row.server_prefill_ms)
+    ?? n(row.prompt_ms);
+}
+
+function usabilityFromResponseLatency(row: Record<string, unknown>): { band: UsabilityBand; ms: number | null } {
+  if (row.ok !== true) return { band: "unusable", ms: null };
+  const latency = responseLatencyMs(row);
+  if (latency === null) return { band: "usable", ms: null };
+  if (latency <= 3000) return { band: "usable", ms: latency };
+  if (latency <= 10000) return { band: "slow", ms: latency };
+  if (latency <= 30000) return { band: "crawl", ms: latency };
+  return { band: "unusable", ms: latency };
 }
 
 function degradationBand(degradationPct: number | null): DegradationBand {
@@ -310,8 +356,12 @@ export function deriveMemoryPolicies(
   options: MemoryPolicyOptions = {},
 ): Map<string, MemoryPolicyFields> {
   const sharedThresholdMib = options.sharedThresholdMib ?? 500;
+  const sharedMinorUpperMib = options.sharedMinorUpperMib ?? 1024;
+  const sharedPressureUpperMib = options.sharedPressureUpperMib ?? 2048;
   const degradationThreshold = options.degradationThreshold ?? 0.20;
   const vramSafetyBudgetMib = options.vramSafetyBudgetMib ?? null;
+  const vramDriverUsableMib = options.vramDriverUsableMib ?? null;
+  const vramBudgetSource = options.vramBudgetSource ?? (vramDriverUsableMib !== null ? "nvidia_fb_reserved" : vramSafetyBudgetMib !== null ? "legacy_or_configured" : null);
   const vramPressureThreshold = options.vramPressureThreshold ?? 0.90;
   const out = new Map<string, MemoryPolicyFields>();
   const groups = new Map<string, Array<Record<string, unknown>>>();
@@ -367,15 +417,16 @@ export function deriveMemoryPolicies(
     for (const row of group) {
       const shared = n(row.shared_peak_mib) ?? 0;
       const baseline = n(row.vram_baseline_mib) ?? 0;
-      const availableBudget = (vramSafetyBudgetMib ?? vramTotalMib) > 0
-        ? Math.max(0, (vramSafetyBudgetMib ?? vramTotalMib) - baseline)
+      const budgetMib = vramDriverUsableMib ?? vramSafetyBudgetMib ?? (vramTotalMib > 0 ? vramTotalMib : null);
+      const availableBudget = budgetMib !== null && budgetMib > 0
+        ? Math.max(0, budgetMib - baseline)
         : null;
       const runPeak = runVramMib(row);
       const pressureRatio = availableBudget && availableBudget > 0 && runPeak !== null
         ? runPeak / availableBudget
         : null;
       const headroomToRunBudget = availableBudget !== null && runPeak !== null
-        ? Math.max(0, availableBudget - runPeak)
+        ? availableBudget - runPeak
         : null;
       const rowContext = contextTokens(row);
       const modelMaxContext = n(row.gguf_context_length);
@@ -453,8 +504,10 @@ export function deriveMemoryPolicies(
         residencyReason = "Shared allocation exceeded the significance threshold, but correlated degradation was not confirmed.";
       }
       const cliffDegradationPct = rowDegradation === null ? null : Math.round(rowDegradation.pct * 1000) / 10;
-      const resourceFit = resourceFitFromPressure(pressureRatio, residency, shared, sharedThresholdMib);
-      const usability = usabilityFromEval(row);
+      const resourceFit = resourceFitFromPressure(pressureRatio, residency, shared, sharedThresholdMib, sharedMinorUpperMib, sharedPressureUpperMib);
+      const decodeUsability = usabilityFromEval(row);
+      const responseUsability = usabilityFromResponseLatency(row);
+      const usability = worstUsability(decodeUsability, responseUsability.band);
       const degradationLabel = degradationBand(cliffDegradationPct);
       const confidence = capConfidenceForAnomalousDegradation(
         confidenceForRow(row, residency),
@@ -477,8 +530,14 @@ export function deriveMemoryPolicies(
         residency,
         residency_reason: residencyReason,
         vram_available_for_run_mib: availableBudget,
+        vram_driver_usable_mib: vramDriverUsableMib,
+        vram_budget_source: vramBudgetSource,
+        vram_run_headroom_mib: roundOne(headroomToRunBudget),
         vram_pressure_ratio: roundRatio(pressureRatio),
         resource_fit: resourceFit,
+        decode_usability: decodeUsability,
+        response_usability: responseUsability.band,
+        response_usability_ms: roundOne(responseUsability.ms),
         usability,
         degradation: degradationLabel,
         measurement_confidence: confidence,

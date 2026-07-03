@@ -50,10 +50,15 @@ export interface BenchConfig {
   llama_server_exe?: string;
   hardware?: {
     vram_total_mib?: number | null;
+    vram_driver_usable_mib?: number | null;
+    vram_budget_source?: string | null;
+    fb_reserved_mib?: number | null;
     vram_safety_budget_mib?: number | null;
   };
   wddm_detection?: {
     shared_delta_confirm_mib?: number | null;
+    shared_minor_upper_mib?: number | null;
+    shared_pressure_upper_mib?: number | null;
     vram_saturation_threshold?: number | null;
   };
   preferences?: {
@@ -253,6 +258,30 @@ function roundOrNull(value: number | null, digits: number): number | null {
   return value === null ? null : round(value, digits);
 }
 
+function inferCapabilityParamsB(result: Record<string, unknown>): number | null {
+  const haystack = [
+    result.model,
+    result.series,
+    result.variant,
+    result.label,
+    result.model_path,
+  ].map((value) => String(value ?? "")).join(" ");
+  const matches = [...haystack.matchAll(/(\d+(?:\.\d+)?)\s*B\b/gi)]
+    .map((match) => Number.parseFloat(match[1]))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  return matches.length > 0 ? Math.max(...matches) : null;
+}
+
+function capabilityClass(paramsB: number | null): "micro" | "small" | "medium" | "large" | "xlarge" | "frontier" | "unknown" {
+  if (paramsB === null) return "unknown";
+  if (paramsB < 3) return "micro";
+  if (paramsB < 7) return "small";
+  if (paramsB < 14) return "medium";
+  if (paramsB < 35) return "large";
+  if (paramsB < 70) return "xlarge";
+  return "frontier";
+}
+
 export function inferFitStatus(status: string | null | undefined, ok: boolean, sharedPeakMib: number, sharedConfirmMib = 500): string | null | undefined {
   if (status === "success" || status === "failed_but_running") return status;
   if (!ok) return status;
@@ -414,7 +443,14 @@ export function runStats(result: Record<string, unknown>): {
 export function buildReportRows(
   results: Array<Record<string, unknown>>,
   vramTotalMib: number,
-  options: { vramSafetyBudgetMib?: number | null; sharedThresholdMib?: number | null } = {},
+  options: {
+    vramSafetyBudgetMib?: number | null;
+    vramDriverUsableMib?: number | null;
+    vramBudgetSource?: string | null;
+    sharedThresholdMib?: number | null;
+    sharedMinorUpperMib?: number | null;
+    sharedPressureUpperMib?: number | null;
+  } = {},
 ): Array<Record<string, unknown>> {
   const coldByModel = new Map<string, { disk: number; loadMs: number | null }>();
   const ordered = [...results].sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")));
@@ -428,13 +464,20 @@ export function buildReportRows(
 
   const memoryPolicies = deriveMemoryPolicies(results, vramTotalMib, {
     vramSafetyBudgetMib: options.vramSafetyBudgetMib ?? null,
+    vramDriverUsableMib: options.vramDriverUsableMib ?? null,
+    vramBudgetSource: options.vramBudgetSource ?? null,
     sharedThresholdMib: options.sharedThresholdMib ?? undefined,
+    sharedMinorUpperMib: options.sharedMinorUpperMib ?? undefined,
+    sharedPressureUpperMib: options.sharedPressureUpperMib ?? undefined,
   });
   return results.map((result) => {
     const cold = coldByModel.get(String(result.model ?? ""));
+    const paramsB = inferCapabilityParamsB(result);
     return {
       ...result,
       metric_schema_version: num(result.metric_schema_version) ?? METRIC_SCHEMA_VERSION,
+      capability_params_b: roundOrNull(paramsB, 3),
+      capability_class: capabilityClass(paramsB),
       row_role: inferRowRole(result),
       failure_reason: result.failure_reason ?? null,
       unsupported_architecture: result.unsupported_architecture ?? null,

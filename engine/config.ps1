@@ -76,8 +76,16 @@ function Get-Config {
         $detected = Get-DetectedHardware
         if ($detected.vram_total_mib) {
             $result.hardware.vram_total_mib = $detected.vram_total_mib
-            $pct = if ($result.hardware.vram_safety_budget_pct) { $result.hardware.vram_safety_budget_pct } else { 0.95 }
-            $result.hardware.vram_safety_budget_mib = [int]($detected.vram_total_mib * $pct)
+            if ($detected.vram_driver_usable_mib) {
+                $result.hardware.vram_driver_usable_mib = $detected.vram_driver_usable_mib
+                $result.hardware.vram_safety_budget_mib = $detected.vram_driver_usable_mib
+                $result.hardware.vram_budget_source = "nvidia_fb_reserved"
+            } else {
+                $pct = if ($result.hardware.vram_safety_budget_pct) { $result.hardware.vram_safety_budget_pct } else { 0.95 }
+                $result.hardware.vram_safety_budget_mib = [int]($detected.vram_total_mib * $pct)
+                $result.hardware.vram_budget_source = "legacy_pct"
+            }
+            if ($null -ne $detected.fb_reserved_mib) { $result.hardware.fb_reserved_mib = $detected.fb_reserved_mib }
             $result.hardware.gpu_name           = $detected.gpu_name
             $result.hardware.gpu_compute_cap    = $detected.gpu_compute_cap
             $result.hardware.gpu_backend_hint   = $detected.gpu_backend_hint
@@ -301,7 +309,15 @@ function Invoke-ConfigDetect {
             $h["auto_detect"] = $false
             if ($hw.vram_total_mib) {
                 $h["vram_total_mib"]         = $hw.vram_total_mib
-                $h["vram_safety_budget_mib"] = [int]($hw.vram_total_mib * $pct)
+                if ($hw.vram_driver_usable_mib) {
+                    $h["vram_driver_usable_mib"] = $hw.vram_driver_usable_mib
+                    $h["vram_safety_budget_mib"] = $hw.vram_driver_usable_mib
+                    $h["vram_budget_source"] = "nvidia_fb_reserved"
+                } else {
+                    $h["vram_safety_budget_mib"] = [int]($hw.vram_total_mib * $pct)
+                    $h["vram_budget_source"] = "legacy_pct"
+                }
+                if ($null -ne $hw.fb_reserved_mib) { $h["fb_reserved_mib"] = $hw.fb_reserved_mib }
             }
             if ($hw.gpu_name)            { $h["gpu_name"]            = $hw.gpu_name }
             if ($hw.gpu_compute_cap)     { $h["gpu_compute_cap"]     = $hw.gpu_compute_cap }

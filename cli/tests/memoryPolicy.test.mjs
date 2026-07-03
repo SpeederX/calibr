@@ -107,6 +107,49 @@ test("uses safety budget minus baseline for VRAM pressure", () => {
   assert.ok(policies.get("p").vram_pressure_ratio >= 0.9);
 });
 
+test("prefers driver usable VRAM budget over legacy safety budget", () => {
+  const row = {
+    id: "driver",
+    model: "D",
+    variant: "4B",
+    sweep: "context",
+    workload_kind: "baseline",
+    ok: true,
+    vram_peak_mib: 7200,
+    vram_total_peak_mib: 7200,
+    vram_baseline_mib: 1000,
+    shared_peak_mib: 0,
+    eval_tps: 40,
+  };
+  const policy = deriveMemoryPolicies([row], 8192, {
+    vramSafetyBudgetMib: 7782,
+    vramDriverUsableMib: 8006,
+    vramBudgetSource: "nvidia_fb_reserved",
+  }).get("driver");
+  assert.equal(policy.vram_available_for_run_mib, 7006);
+  assert.equal(policy.vram_driver_usable_mib, 8006);
+  assert.equal(policy.vram_budget_source, "nvidia_fb_reserved");
+  assert.equal(policy.vram_run_headroom_mib, 806);
+});
+
+test("top-level usability combines decode speed and response latency", () => {
+  const row = {
+    id: "slow-response",
+    model: "L",
+    variant: "8B",
+    ok: true,
+    vram_peak_mib: 3000,
+    shared_peak_mib: 0,
+    eval_tps: 35,
+    e2e_ttft_ms: 12_000,
+  };
+  const policy = deriveMemoryPolicies([row], 8192).get("slow-response");
+  assert.equal(policy.decode_usability, "usable");
+  assert.equal(policy.response_usability, "crawl");
+  assert.equal(policy.usability, "crawl");
+  assert.equal(policy.response_usability_ms, 12_000);
+});
+
 test("derives recommendation axes from resource fit and usability", () => {
   const rows = [
     { id: "light", model: "R", variant: "1B", ok: true, vram_peak_mib: 1000, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 80 },

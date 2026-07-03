@@ -325,6 +325,17 @@ test("buildReportRows assigns cold load and disk once per model", () => {
   assert.equal(rows[1].metric_schema_version, 6);
 });
 
+test("buildReportRows derives capability class from model size labels", () => {
+  const rows = buildReportRows([
+    { id: "e4b", model: "gemma-4-E4B-it", variant: "Q4_K_M", label: "gemma-4-E4B-it Q4_K_M", timestamp: "2026-01-01", ok: true, eval_tps: 60, vram_peak_mib: 4000, shared_peak_mib: 0 },
+    { id: "moe", model: "gemma-4-26B-A4B-it", variant: "UD-Q4_K_M", label: "gemma-4-26B-A4B-it UD-Q4_K_M", timestamp: "2026-01-01", ok: true, eval_tps: 10, vram_peak_mib: 7000, shared_peak_mib: 0 },
+  ], 8192);
+  assert.equal(rows[0].capability_params_b, 4);
+  assert.equal(rows[0].capability_class, "small");
+  assert.equal(rows[1].capability_params_b, 26);
+  assert.equal(rows[1].capability_class, "large");
+});
+
 test("resultCoreCli reads a JSON-file aggregate payload", () => {
   const dir = mkdtempSync(join(tmpdir(), "calibr-result-core-"));
   const payloadPath = join(dir, "payload.json");

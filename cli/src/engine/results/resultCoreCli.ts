@@ -23,7 +23,11 @@ interface ResultCorePayload {
   results?: Array<Record<string, unknown>>;
   vramTotalMib?: number;
   vramSafetyBudgetMib?: number;
+  vramDriverUsableMib?: number;
+  vramBudgetSource?: string;
   sharedConfirmMib?: number;
+  sharedMinorUpperMib?: number;
+  sharedPressureUpperMib?: number;
   session?: unknown;
 }
 
@@ -109,7 +113,11 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
       ok: true,
       result: buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
         vramSafetyBudgetMib: positiveNumber(payload.vramSafetyBudgetMib),
+        vramDriverUsableMib: positiveNumber(payload.vramDriverUsableMib),
+        vramBudgetSource: typeof payload.vramBudgetSource === "string" ? payload.vramBudgetSource : null,
         sharedThresholdMib: positiveNumber(payload.sharedConfirmMib),
+        sharedMinorUpperMib: positiveNumber(payload.sharedMinorUpperMib),
+        sharedPressureUpperMib: positiveNumber(payload.sharedPressureUpperMib),
       }),
     };
   }
@@ -128,7 +136,13 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
       result: {
         rows: buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
           vramSafetyBudgetMib: positiveNumber(payload.vramSafetyBudgetMib) ?? positiveNumber(hardware.vram_safety_budget_mib),
+          vramDriverUsableMib: positiveNumber(payload.vramDriverUsableMib) ?? positiveNumber(hardware.vram_driver_usable_mib),
+          vramBudgetSource: typeof payload.vramBudgetSource === "string"
+            ? payload.vramBudgetSource
+            : typeof hardware.vram_budget_source === "string" ? hardware.vram_budget_source : null,
           sharedThresholdMib: positiveNumber(payload.sharedConfirmMib) ?? positiveNumber((cfg.wddm_detection as Record<string, unknown> | undefined)?.shared_delta_confirm_mib),
+          sharedMinorUpperMib: positiveNumber(payload.sharedMinorUpperMib) ?? positiveNumber((cfg.wddm_detection as Record<string, unknown> | undefined)?.shared_minor_upper_mib),
+          sharedPressureUpperMib: positiveNumber(payload.sharedPressureUpperMib) ?? positiveNumber((cfg.wddm_detection as Record<string, unknown> | undefined)?.shared_pressure_upper_mib),
         }),
         cfg,
       },

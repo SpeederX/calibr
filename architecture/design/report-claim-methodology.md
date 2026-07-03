@@ -299,9 +299,9 @@ resource-fit bucket:
 
 ```text
 none       < shared_noise_floor_mib   (default 500)
-minor      floor - 1024 MiB
-pressure   1024 - 2048 MiB
-high       > 2048 MiB
+minor      floor - shared_minor_upper_mib      (default 1024 MiB)
+pressure   shared_minor_upper_mib - shared_pressure_upper_mib (default 2048 MiB)
+high       >= shared_pressure_upper_mib
 ```
 
 These MiB values are empirical per-machine policy defaults, calibrated on the
@@ -311,8 +311,9 @@ OS/driver components that do not scale with VRAM size. The confirmation floor
 must have one source of truth: the winner safety policy and the
 residency/memory policy read `wddm_detection.shared_delta_confirm_mib`, not
 independent hard-coded copies. The higher `minor` / `pressure` / `high` bands
-are still empirical defaults and should become explicit per-machine policy
-keys before being treated as cross-hardware methodology.
+are explicit policy keys (`wddm_detection.shared_minor_upper_mib` and
+`wddm_detection.shared_pressure_upper_mib`) and should still be interpreted as
+machine-policy defaults, not universal hardware laws.
 
 ### Residency and spill state
 
@@ -345,9 +346,24 @@ Initial residency states:
 Available VRAM run budget:
 
 ```text
-vram_available_for_run = vram_safety_budget_mib - vram_baseline_mib
+vram_available_for_run = vram_budget_mib - vram_baseline_mib
 vram_pressure_ratio    = vram_run_peak_mib / vram_available_for_run
 ```
+
+Budget source priority:
+
+```text
+NVIDIA driver usable budget = FB Memory Total - FB Memory Reserved
+legacy/configured fallback  = vram_safety_budget_mib
+last resort                 = vram_total_mib
+```
+
+`vram_safety_budget_mib` is kept for compatibility with older planner/report
+paths, but on NVIDIA systems the preferred source is the driver-reported usable
+framebuffer budget from `nvidia-smi -q`, not a fixed percentage of total VRAM.
+The result records the budget source and `vram_run_headroom_mib` so report code
+can distinguish "how full was the run budget" from a legacy total-VRAM
+headroom display.
 
 `vram_pressure_ratio` is a descriptive fill signal. It is useful for display
 and for saying that a run is heavily loaded, but it is not proof of spill and
@@ -483,11 +499,16 @@ when the other axes also support that verdict
 Usability is not resource fit. It describes whether the measured speed is
 practical for the intended use.
 
-The current measure is **decode usability**: it looks at `eval_tps` only.
-Interactive usability is a stronger claim that also needs prefill / TTFT /
-request latency, and is future work. Until that exists, report wording must
-not say "usable chat" from decode throughput alone; a config can decode fast
-and still take a minute of prefill at high context.
+Usability has two sub-signals:
+
+- `decode_usability`: the existing absolute decode-speed band from `eval_tps`;
+- `response_usability`: a latency/prefill band from the best available
+  response-start signal (`e2e_ttft_ms`, `client_ttft_ms`, `ttfr_ms`,
+  `server_prefill_ms`, or `prompt_ms`).
+
+The top-level `usability` is the worse of the two. This prevents a long-context
+config from being labeled fully usable when it decodes quickly but takes a long
+time before the user sees the first useful response.
 
 Initial bands can be simple and adjustable:
 
@@ -509,6 +530,18 @@ crawl   >  0 and < 3 eval tokens/s
 
 Other modes can use different thresholds. For example, offline batch use may
 accept lower eval throughput than interactive chat.
+
+Initial response-usability thresholds:
+
+```text
+usable <= 3 s to first useful response / prefill proxy
+slow   <= 10 s
+crawl  <= 30 s
+unusable > 30 s
+```
+
+When no latency signal exists in a legacy row, calibr does not demote the row
+from decode usability; the missing signal is a data gap, not a hidden estimate.
 
 ### Degradation
 

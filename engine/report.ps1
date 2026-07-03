@@ -77,7 +77,17 @@ function Get-ResultKvQuality {
 }
 
 function Invoke-TsReportPayload {
-    param($results, $cfg, [int]$vramTotal, [int]$vramSafetyBudget = 0, [int]$sharedConfirmMib = 500)
+    param(
+        $results,
+        $cfg,
+        [int]$vramTotal,
+        [int]$vramSafetyBudget = 0,
+        [int]$vramDriverUsable = 0,
+        [string]$vramBudgetSource = "",
+        [int]$sharedConfirmMib = 500,
+        [int]$sharedMinorUpperMib = 1024,
+        [int]$sharedPressureUpperMib = 2048
+    )
     $script = Resolve-TsResultCoreScript
     if (-not $script) { return $null }
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
@@ -87,7 +97,11 @@ function Invoke-TsReportPayload {
         cfg          = $cfg
         vramTotalMib = $vramTotal
         vramSafetyBudgetMib = $vramSafetyBudget
+        vramDriverUsableMib = $vramDriverUsable
+        vramBudgetSource = $vramBudgetSource
         sharedConfirmMib = $sharedConfirmMib
+        sharedMinorUpperMib = $sharedMinorUpperMib
+        sharedPressureUpperMib = $sharedPressureUpperMib
     } | ConvertTo-Json -Compress -Depth 20
     $payloadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-report-payload-{0}.json" -f ([Guid]::NewGuid().ToString("N")))
     try {
@@ -263,7 +277,11 @@ function Invoke-Report {
     # Build HTML (compact, self-contained)
     $vramTotal = if ($cfg.hardware -and $cfg.hardware.vram_total_mib) { [int]$cfg.hardware.vram_total_mib } else { 0 }
     $vramSafetyBudget = if ($cfg.hardware -and $cfg.hardware.vram_safety_budget_mib) { [int]$cfg.hardware.vram_safety_budget_mib } else { 0 }
-    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal -vramSafetyBudget $vramSafetyBudget -sharedConfirmMib $confirmMib
+    $vramDriverUsable = if ($cfg.hardware -and $cfg.hardware.vram_driver_usable_mib) { [int]$cfg.hardware.vram_driver_usable_mib } else { 0 }
+    $vramBudgetSource = if ($cfg.hardware -and $cfg.hardware.vram_budget_source) { [string]$cfg.hardware.vram_budget_source } else { "" }
+    $sharedMinorUpperMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_minor_upper_mib) { [int]$cfg.wddm_detection.shared_minor_upper_mib } else { 1024 }
+    $sharedPressureUpperMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_pressure_upper_mib) { [int]$cfg.wddm_detection.shared_pressure_upper_mib } else { 2048 }
+    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal -vramSafetyBudget $vramSafetyBudget -vramDriverUsable $vramDriverUsable -vramBudgetSource $vramBudgetSource -sharedConfirmMib $confirmMib -sharedMinorUpperMib $sharedMinorUpperMib -sharedPressureUpperMib $sharedPressureUpperMib
     if (-not $reportPayload) { throw "TypeScript report payload builder unavailable. Run 'npm run build' or reinstall calibr." }
     $resJson = @($reportPayload.rows) | ConvertTo-Json -Depth 10 -Compress
     $cfgJson = $reportPayload.cfg | ConvertTo-Json -Depth 10 -Compress

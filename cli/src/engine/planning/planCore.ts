@@ -26,6 +26,7 @@ export interface PlanMeta {
 
 export interface PlanConfig {
   hardware?: {
+    vram_driver_usable_mib?: number | null;
     vram_safety_budget_mib?: number | null;
     cpu_cores_physical?: number | null;
     cpu_threads_logical?: number | null;
@@ -187,7 +188,7 @@ export function contextCandidateKv(candidate: {
 
 export function getSweepKind(meta: Pick<PlanMeta, "is_moe" | "size_mib" | "mmproj_mib">, cfg: PlanConfig): PlanItem["sweep"] {
   if (meta.is_moe) return "moe-cpu";
-  const budget = asInt(cfg.hardware?.vram_safety_budget_mib);
+  const budget = asInt(cfg.hardware?.vram_driver_usable_mib) || asInt(cfg.hardware?.vram_safety_budget_mib);
   const overhead = asInt(cfg.planning?.overhead_mib);
   const needed = asInt(meta.size_mib) + asInt(meta.mmproj_mib) + overhead;
   return needed < budget ? "context" : "offload";

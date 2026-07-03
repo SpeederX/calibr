@@ -78,13 +78,21 @@ function Invoke-Init {
     }
 
     if ($hw.vram_total_mib) {
-        $budget = [int]($hw.vram_total_mib * $cfg.hardware.vram_safety_budget_pct)
-        Write-Host "  VRAM safety budget: $budget MiB ($(($cfg.hardware.vram_safety_budget_pct * 100).ToString('F0'))% of total)"
+        if ($hw.vram_driver_usable_mib) {
+            $reservedLabel = if ($null -ne $hw.fb_reserved_mib) { ", reserved $($hw.fb_reserved_mib) MiB" } else { "" }
+            Write-Host "  VRAM driver usable budget: $($hw.vram_driver_usable_mib) MiB (FB total $($hw.vram_total_mib) MiB$reservedLabel)" -ForegroundColor Green
+        } else {
+            $budget = [int]($hw.vram_total_mib * $cfg.hardware.vram_safety_budget_pct)
+            Write-Host "  VRAM safety budget: $budget MiB ($(($cfg.hardware.vram_safety_budget_pct * 100).ToString('F0'))% of total)"
+        }
     }
 
     $override.hardware = @{
         vram_total_mib         = $hw.vram_total_mib
-        vram_safety_budget_mib = if ($hw.vram_total_mib) { [int]($hw.vram_total_mib * $cfg.hardware.vram_safety_budget_pct) } else { $null }
+        vram_driver_usable_mib = $hw.vram_driver_usable_mib
+        vram_budget_source     = if ($hw.vram_driver_usable_mib) { "nvidia_fb_reserved" } elseif ($hw.vram_total_mib) { "legacy_pct" } else { $null }
+        fb_reserved_mib        = $hw.fb_reserved_mib
+        vram_safety_budget_mib = if ($hw.vram_driver_usable_mib) { $hw.vram_driver_usable_mib } elseif ($hw.vram_total_mib) { [int]($hw.vram_total_mib * $cfg.hardware.vram_safety_budget_pct) } else { $null }
         gpu_name               = $hw.gpu_name
         gpu_compute_cap        = $hw.gpu_compute_cap
         gpu_backend_hint       = $hw.gpu_backend_hint
@@ -188,6 +196,9 @@ function Invoke-Init {
     $out.hardware = @{
         auto_detect            = $false
         vram_total_mib         = $override.hardware.vram_total_mib
+        vram_driver_usable_mib = $override.hardware.vram_driver_usable_mib
+        vram_budget_source     = $override.hardware.vram_budget_source
+        fb_reserved_mib        = $override.hardware.fb_reserved_mib
         vram_safety_budget_mib = $override.hardware.vram_safety_budget_mib
         gpu_name               = $override.hardware.gpu_name
         gpu_compute_cap        = $override.hardware.gpu_compute_cap
