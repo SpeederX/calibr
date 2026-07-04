@@ -2,6 +2,7 @@ import { spawn, spawnSync, ChildProcess } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve, parse as parsePath } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildReportRows } from "./engine/results/resultCore.js";
 import { groupWinners, isSafe as winnerIsSafe, type WinnerWithMeta } from "./engine/results/winnerPolicy.js";
 import { planCatalogIntake } from "./engine/catalog/modelIntake.js";
 
@@ -264,8 +265,10 @@ export interface Config {
   scan_paths?: string[];
   hardware?: {
     vram_total_mib?: number;
-    vram_safety_budget_mib?: number;
-    vram_safety_budget_pct?: number;
+    vram_budget_mib?: number;
+    vram_driver_usable_mib?: number;
+    vram_budget_source?: string;
+    fb_reserved_mib?: number;
     gpu_name?: string;
     gpu_backend_hint?: string;
     memory_unified?: boolean;
@@ -539,6 +542,10 @@ export interface Result {
   level?: "low" | "middle" | "high" | "ultra" | string | null;
   sweep?: "context" | "moe-cpu" | "offload" | string | null;
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
+  row_role?: "candidate" | "raw_control" | "fair_control" | "diagnostic" | string | null;
+  fair_control_target_id?: string | null;
+  fair_control_matched_dims?: string[] | null;
+  fair_control_reason?: string | null;
   conditional_kind?: "kv_rescue" | null;
   conditional_source_id?: string | null;
   model: string;
@@ -552,6 +559,31 @@ export interface Result {
   vram_peak_mib?: number;
   shared_peak_mib?: number;
   wddm_vram_saturation?: number;
+  capability_params_b?: number | null;
+  capability_class?: string | null;
+  residency?: string | null;
+  residency_reason?: string | null;
+  vram_available_for_run_mib?: number | null;
+  vram_driver_usable_mib?: number | null;
+  vram_budget_source?: string | null;
+  vram_run_headroom_mib?: number | null;
+  vram_pressure_ratio?: number | null;
+  context_growth_mib_per_1k?: number | null;
+  context_growth_confidence?: "measured" | "unavailable" | string | null;
+  context_growth_source?: string | null;
+  next_context_step_headroom_mib?: number | null;
+  next_context_step_cost_mib?: number | null;
+  next_context_step_risk?: "ok" | "imminent" | "unknown" | "not-applicable" | string | null;
+  next_context_step_reason?: string | null;
+  resource_fit?: string | null;
+  decode_usability?: string | null;
+  response_usability?: string | null;
+  response_usability_ms?: number | null;
+  usability?: string | null;
+  degradation?: string | null;
+  measurement_confidence?: string | null;
+  recommendation?: string | null;
+  recommendation_reason?: string | null;
   fit_status?: string;
   failure_reason?: string | null;
   failure?: {
@@ -565,6 +597,13 @@ export interface Result {
   } | null;
   unsupported_architecture?: string | null;
   extra_args?: string;
+  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_policy_reason?: string | null;
+  nommap_required_mib?: number | null;
+  ram_available_before_load_mib?: number | null;
+  mmap_rescue_reason?: string | null;
+  mmap_rescue_alloc_bytes?: number | null;
+  mmap_original_extra_args?: string | null;
   timestamp?: string;
   run_started_at?: string | null;
   run_ended_at?: string | null;
@@ -613,12 +652,18 @@ export interface Result {
   predicted_n_cpu_moe?: number | null;
   verified_n_cpu_moe?: number | null;
   first_spill_n_cpu_moe?: number | null;
+  dynamic_plan_reason?: string | null;
   gpu_power_peak_w?: number;
   gpu_temp_peak_c?: number;
   gpu_util_avg_pct?: number;
   cpu_util_avg_pct?: number;
   ram_baseline_mib?: number;
   ram_used_peak_mib?: number;
+  process_working_set_peak_mib?: number | null;
+  process_private_bytes_peak_mib?: number | null;
+  process_virtual_bytes_peak_mib?: number | null;
+  process_disk_read_bytes_delta?: number | null;
+  process_disk_read_peak_mb_s?: number | null;
   disk_read_peak_mb_s?: number;
   [k: string]: any;
 }
@@ -645,7 +690,15 @@ export function readResults(): Result[] {
     const r = readJsonSafe<Result | null>(join(CALIBR_RESULTS_DIR, f), null);
     if (r && typeof r === "object") out.push(r);
   }
-  return out;
+  const cfg = loadConfig();
+  return buildReportRows(out as unknown as Array<Record<string, unknown>>, cfg.hardware?.vram_total_mib ?? 0, {
+    vramBudgetMib: cfg.hardware?.vram_budget_mib ?? null,
+    vramDriverUsableMib: cfg.hardware?.vram_driver_usable_mib ?? null,
+    vramBudgetSource: cfg.hardware?.vram_budget_source ?? null,
+    sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? null,
+    sharedMinorUpperMib: cfg.wddm_detection?.shared_minor_upper_mib ?? null,
+    sharedPressureUpperMib: cfg.wddm_detection?.shared_pressure_upper_mib ?? null,
+  }) as unknown as Result[];
 }
 
 // Same rule the engine uses: safety beats speed; among equally-safe, higher eval_tps wins.

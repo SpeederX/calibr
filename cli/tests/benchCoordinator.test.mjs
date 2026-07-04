@@ -25,7 +25,7 @@ const testCapabilities = {
   version: "test",
   options: [
     "-m", "--ctx-size", "--port", "--host", "--no-warmup",
-    "--cache-ram", "--slot-save-path",
+    "--cache-ram", "--slot-save-path", "--no-mmap",
   ],
   cacheTypesK: [],
   cacheTypesV: [],
@@ -33,6 +33,27 @@ const testCapabilities = {
   ok: true,
   error: null,
 };
+
+function metricSample(overrides = {}) {
+  return {
+    at: new Date().toISOString(),
+    gpu_mem_mib: 4000,
+    gpu_power_w: 100,
+    gpu_temp_c: 50,
+    gpu_util_pct: 75,
+    cpu_util_pct: 30,
+    process_vram_mib: 3000,
+    process_working_set_mib: 2048,
+    process_private_bytes_mib: 1536,
+    process_virtual_bytes_mib: 8192,
+    process_disk_read_bytes: 1048576,
+    process_disk_read_mb_s: 12,
+    shared_mib: -1,
+    ram_avail_mib: 10000,
+    disk_read_mb_s: 0,
+    ...overrides,
+  };
+}
 
 test("integrateGpuEnergyWh integrates sampled board power across elapsed time", () => {
   const wh = integrateGpuEnergyWh([
@@ -76,18 +97,7 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
       inspectLlama: () => testCapabilities,
       spawnServer: () => child(),
       waitReady: async () => ({ ready: true, loadMs: 100, reason: "ready" }),
-      collectSample: async () => ({
-        at: new Date().toISOString(),
-        gpu_mem_mib: 4000,
-        gpu_power_w: 100,
-        gpu_temp_c: 50,
-        gpu_util_pct: 75,
-        cpu_util_pct: 30,
-        process_vram_mib: 3000,
-        shared_mib: -1,
-        ram_avail_mib: 10000,
-        disk_read_mb_s: 0,
-      }),
+      collectSample: async () => metricSample(),
       runHttp: async (_payload, hooks) => {
         httpCalls++;
         hooks.onPhase?.("latency_prompt");
@@ -125,6 +135,11 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
     assert.equal(tokenPoints[1].event_index, 2);
     assert.equal(tokenPoints[1].server_tps, 50);
     assert.equal(tokenPoints[1].delivery_gap_ms, 20);
+    assert.equal(out.result.process_working_set_peak_mib, 2048);
+    assert.equal(out.result.process_private_bytes_peak_mib, 1536);
+    assert.equal(out.result.process_virtual_bytes_peak_mib, 8192);
+    assert.equal(out.result.process_disk_read_peak_mb_s, 12);
+    assert.equal(out.runs[0].telemetry[0].process_working_set_mib, 2048);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -150,18 +165,7 @@ test("runBenchCoordinator retries a failed measured run without aggregating fail
       inspectLlama: () => testCapabilities,
       spawnServer: () => child(),
       waitReady: async () => ({ ready: true, loadMs: 100, reason: "ready" }),
-      collectSample: async () => ({
-        at: new Date().toISOString(),
-        gpu_mem_mib: 4000,
-        gpu_power_w: 100,
-        gpu_temp_c: 50,
-        gpu_util_pct: 75,
-        cpu_util_pct: 30,
-        process_vram_mib: 3000,
-        shared_mib: -1,
-        ram_avail_mib: 10000,
-        disk_read_mb_s: 0,
-      }),
+      collectSample: async () => metricSample(),
       runHttp: async () => {
         httpCalls++;
         return {
@@ -220,6 +224,86 @@ test("runBenchCoordinator rejects unsupported sweep arguments before spawning ll
     assert.equal(spawned, false);
     assert.equal(out.result.failure_reason, "unsupported_argument");
     assert.match(out.error, /--n-cpu-moe/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runBenchCoordinator rescues no-mmap host allocation OOM by retrying with mmap", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-mmap-"));
+  let spawnCalls = 0;
+  let httpCalls = 0;
+  try {
+    const out = await runBenchCoordinator({
+      item: {
+        id: "x",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 16 --no-mmap",
+        mmap_mode: "no-mmap",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        hardware: { vram_total_mib: 8192 },
+        wddm_detection: { shared_delta_confirm_mib: 500 },
+        bench: { prompt: "hi", n_predict: 8, port: 18080, wait_sec_ready: 1 },
+      },
+      runs: 1,
+      minimalPolling: true,
+      eventFile: join(root, "events.log"),
+      logFile: join(root, "bench.log"),
+    }, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: (_exe, args) => {
+        spawnCalls++;
+        const proc = child();
+        if (args.includes("--no-mmap")) {
+          proc.exitCode = 1;
+          queueMicrotask(() => {
+            proc.stderr.write("E alloc_tensor_range: failed to allocate CUDA_Host buffer of size 61688655360\n");
+            proc.stderr.end();
+            proc.emit("exit", 1);
+          });
+        }
+        return proc;
+      },
+      waitReady: async (_base, _timeout, _interval, opts) => (
+        opts?.isExited?.()
+          ? { ready: false, loadMs: 25, reason: "exited" }
+          : { ready: true, loadMs: 100, reason: "ready" }
+      ),
+      collectSample: async () => metricSample(),
+      runHttp: async () => {
+        httpCalls++;
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 1000,
+          timings: {
+            prompt_n: 10,
+            prompt_per_second: 100,
+            prompt_ms: 100,
+            predicted_n: 8,
+            predicted_per_second: 42,
+            predicted_ms: 190,
+          },
+          ttfr_ms: 80,
+          e2e_ttft_ms: 90,
+          latency_total_request_ms: 300,
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(out.ok, true);
+    assert.equal(spawnCalls, 2);
+    assert.equal(httpCalls, 1);
+    assert.equal(out.result.mmap_mode, "mmap-forced-after-oom");
+    assert.equal(out.result.mmap_rescue_reason, "host_allocation_failed");
+    assert.equal(out.result.mmap_rescue_alloc_bytes, 61688655360);
+    assert.equal(out.result.extra_args, "--ctx-size 16");
+    assert.equal(out.attempts.length, 2);
+    assert.equal(out.attempts[0].failure?.cause, "load_oom");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

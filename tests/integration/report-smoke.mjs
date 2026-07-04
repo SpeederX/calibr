@@ -103,7 +103,7 @@ const WINNERS = [{ model:"M1", winner_id:"a", bat:"M1.bat" }, { model:"M2", winn
 const CFG = {
   llama_server_exe:"C:\\fake\\llama-server.exe",
   hardware:{ gpu_name:"Fake GPU", vram_total_mib:8192, gpu_compute_cap:"7.5",
-             cpu_cores_physical:6, cpu_threads_logical:12, vram_safety_budget_mib:7782,
+             cpu_cores_physical:6, cpu_threads_logical:12, vram_budget_mib:8006, vram_budget_source:"nvidia_fb_reserved",
              system_ram_total_mib:32768 },
   wddm_detection:{ shared_delta_confirm_mib:500 },
 };

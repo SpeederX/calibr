@@ -157,6 +157,46 @@ function splitArgs(value: string | undefined): string[] {
   return String(value ?? "").split(/\s+/).filter(Boolean);
 }
 
+function hasArg(value: string | undefined, flag: string): boolean {
+  return splitArgs(value).includes(flag);
+}
+
+function removeArg(value: string | undefined, flag: string): string {
+  return splitArgs(value).filter((arg) => arg !== flag).join(" ");
+}
+
+function hostAllocationBytes(stderr: string): number | null {
+  const matches = [...stderr.matchAll(/(?:failed to allocate|alloc(?:ate|ation).*?failed).*?size\s+(\d+)/gi)];
+  const values = matches
+    .map((match) => Number(match[1]))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  return values.length ? Math.max(...values) : null;
+}
+
+function shouldMmapRescue(item: BenchItem, run: BenchRun): boolean {
+  return hasArg(item.extra_args, "--no-mmap")
+    && run.failure?.cause === "load_oom"
+    && run.failure.phase === "load";
+}
+
+function mmapRescuePayload(
+  payload: BenchCoordinatorPayload,
+  failedRun: BenchRun,
+): BenchCoordinatorPayload {
+  const rescuedItem: BenchItem = {
+    ...payload.item,
+    extra_args: removeArg(payload.item.extra_args, "--no-mmap"),
+    mmap_mode: "mmap-forced-after-oom",
+    mmap_policy_reason: "no_mmap_load_oom_rescue",
+    mmap_rescue_reason: "host_allocation_failed",
+    mmap_rescue_alloc_bytes: typeof failedRun.mmap_rescue_alloc_bytes === "number"
+      ? failedRun.mmap_rescue_alloc_bytes
+      : null,
+    mmap_original_extra_args: payload.item.extra_args ?? "",
+  };
+  return { ...payload, item: rescuedItem };
+}
+
 function serverArgs(payload: BenchCoordinatorPayload, capabilities: LlamaCapabilities): string[] {
   const port = payload.cfg.bench?.port ?? 18080;
   const slotSavePath = join(dirname(payload.logFile), "slots");
@@ -197,6 +237,11 @@ function emptySample(now = new Date()): MetricSample {
     gpu_util_pct: -1,
     cpu_util_pct: -1,
     process_vram_mib: -1,
+    process_working_set_mib: -1,
+    process_private_bytes_mib: -1,
+    process_virtual_bytes_mib: -1,
+    process_disk_read_bytes: -1,
+    process_disk_read_mb_s: -1,
     shared_mib: -1,
     ram_avail_mib: Math.trunc(os.freemem() / 1024 / 1024),
     disk_read_mb_s: 0,
@@ -218,6 +263,18 @@ function mergeSample(run: BenchRun, sample: MetricSample, ramBaseline: number, s
   run.gpu_temp_peak_c = Math.max(Number(run.gpu_temp_peak_c ?? 0), sample.gpu_temp_c);
   if (ramBaseline >= 0 && sample.ram_avail_mib >= 0) {
     run.ram_used_peak_mib = Math.max(Number(run.ram_used_peak_mib ?? 0), ramBaseline - sample.ram_avail_mib);
+  }
+  if (sample.process_working_set_mib >= 0) {
+    run.process_working_set_peak_mib = Math.max(Number(run.process_working_set_peak_mib ?? 0), sample.process_working_set_mib);
+  }
+  if (sample.process_private_bytes_mib >= 0) {
+    run.process_private_bytes_peak_mib = Math.max(Number(run.process_private_bytes_peak_mib ?? 0), sample.process_private_bytes_mib);
+  }
+  if (sample.process_virtual_bytes_mib >= 0) {
+    run.process_virtual_bytes_peak_mib = Math.max(Number(run.process_virtual_bytes_peak_mib ?? 0), sample.process_virtual_bytes_mib);
+  }
+  if (sample.process_disk_read_mb_s >= 0) {
+    run.process_disk_read_peak_mb_s = round(Math.max(Number(run.process_disk_read_peak_mb_s ?? 0), sample.process_disk_read_mb_s), 1);
   }
   if (sample.shared_mib >= 0 && sharedBaseline >= 0) {
     run.shared_peak_mib = Math.max(Number(run.shared_peak_mib ?? 0), sample.shared_mib - sharedBaseline);
@@ -342,7 +399,19 @@ async function runOne(
     cpu_util_avg_pct: 0,
     ram_baseline_mib: ramBaseline,
     ram_used_peak_mib: 0,
+    process_working_set_peak_mib: null,
+    process_private_bytes_peak_mib: null,
+    process_virtual_bytes_peak_mib: null,
+    process_disk_read_bytes_delta: null,
+    process_disk_read_peak_mb_s: null,
     disk_read_peak_mb_s: 0,
+    mmap_mode: payload.item.mmap_mode ?? (hasArg(payload.item.extra_args, "--no-mmap") ? "no-mmap" : "unknown"),
+    mmap_policy_reason: payload.item.mmap_policy_reason ?? null,
+    nommap_required_mib: payload.item.nommap_required_mib ?? null,
+    ram_available_before_load_mib: payload.item.ram_available_before_load_mib ?? null,
+    mmap_rescue_reason: payload.item.mmap_rescue_reason ?? null,
+    mmap_rescue_alloc_bytes: payload.item.mmap_rescue_alloc_bytes ?? null,
+    mmap_original_extra_args: payload.item.mmap_original_extra_args ?? null,
     telemetry: [],
   };
 
@@ -352,11 +421,31 @@ async function runOne(
   let utilCount = 0;
   let cpuUtilTotal = 0;
   let cpuUtilCount = 0;
+  let processReadStartBytes: number | null = null;
+  let processReadLastBytes: number | null = null;
+  let processReadApproxBytes = 0;
+  let processReadApproxAtMs: number | null = null;
+  const mergeObservedSample = (sample: MetricSample) => {
+    const sampleMs = Date.parse(sample.at);
+    const atMs = Number.isFinite(sampleMs) ? sampleMs : clockMs();
+    if (sample.process_disk_read_bytes >= 0) {
+      if (processReadStartBytes === null) processReadStartBytes = sample.process_disk_read_bytes;
+      processReadLastBytes = Math.max(processReadStartBytes, sample.process_disk_read_bytes);
+      run.process_disk_read_bytes_delta = Math.max(0, processReadLastBytes - processReadStartBytes);
+    } else if (sample.process_disk_read_mb_s >= 0) {
+      if (processReadApproxAtMs !== null && atMs > processReadApproxAtMs) {
+        processReadApproxBytes += sample.process_disk_read_mb_s * 1024 * 1024 * ((atMs - processReadApproxAtMs) / 1000);
+        run.process_disk_read_bytes_delta = Math.max(0, Math.round(processReadApproxBytes));
+      }
+      processReadApproxAtMs = atMs;
+    }
+    mergeSample(run, sample, ramBaseline, sharedBaseline);
+  };
   const loadPoll = async () => {
     while (!loadPollStopped && child.exitCode === null) {
       const sample = await collect(child.pid ?? 0).catch(() => emptySample(now()));
       recordPower(sample);
-      mergeSample(run, sample, ramBaseline, sharedBaseline);
+      mergeObservedSample(sample);
       if (sample.gpu_util_pct >= 0) {
         utilTotal += sample.gpu_util_pct;
         utilCount++;
@@ -392,7 +481,7 @@ async function runOne(
       previousServerMs: null,
     };
     let lastInferenceSample = baseline;
-    const appendTelemetry = (sample: MetricSample, extra: Record<string, unknown> = {}) => {
+  const appendTelemetry = (sample: MetricSample, extra: Record<string, unknown> = {}) => {
       const elapsedMs = Math.max(0, clockMs() - inferenceStartedMs);
       const points = run.telemetry ?? (run.telemetry = []);
       points.push({
@@ -402,6 +491,9 @@ async function runOne(
         vram_total_mib: Math.max(0, sample.gpu_mem_mib),
         vram_run_mib: Math.max(0, sample.gpu_mem_mib - baseline.gpu_mem_mib),
         ram_used_mib: Math.max(0, ramBaseline - sample.ram_avail_mib),
+        process_working_set_mib: sample.process_working_set_mib >= 0 ? sample.process_working_set_mib : null,
+        process_private_bytes_mib: sample.process_private_bytes_mib >= 0 ? sample.process_private_bytes_mib : null,
+        process_disk_read_mb_s: sample.process_disk_read_mb_s >= 0 ? round(sample.process_disk_read_mb_s, 2) : null,
         shared_mib: Math.max(0, sample.shared_mib - sharedBaseline),
         gpu_util_pct: sample.gpu_util_pct >= 0 ? sample.gpu_util_pct : null,
         cpu_util_pct: sample.cpu_util_pct >= 0 ? sample.cpu_util_pct : null,
@@ -413,7 +505,7 @@ async function runOne(
         const sample = await collect(child.pid ?? 0).catch(() => emptySample(now()));
         recordPower(sample);
         lastInferenceSample = sample;
-        mergeSample(run, sample, ramBaseline, sharedBaseline);
+        mergeObservedSample(sample);
         appendTelemetry(sample);
         if (sample.gpu_util_pct >= 0) {
           utilTotal += sample.gpu_util_pct;
@@ -499,7 +591,7 @@ async function runOne(
 
   const finalSample = await collect(child.pid ?? 0).catch(() => emptySample(now()));
   recordPower(finalSample);
-  mergeSample(run, finalSample, ramBaseline, sharedBaseline);
+  mergeObservedSample(finalSample);
   if (finalSample.gpu_util_pct >= 0) {
     utilTotal += finalSample.gpu_util_pct;
     utilCount++;
@@ -525,6 +617,13 @@ async function runOne(
   appendFileSync(payload.logFile, `===== RUN ${runIndex} =====\n[CMD] ${executable} ${args.join(" ")}\n\n===== STDERR (run ${runIndex}) =====\n${stderr}\n`, "utf8");
   emit(payload.eventFile, "[phase] run_complete");
   const finalized = finalizeBenchRun({ run, stderr, cfg: payload.cfg });
+  if (hasArg(payload.item.extra_args, "--no-mmap")) {
+    const allocBytes = hostAllocationBytes(stderr);
+    if (allocBytes !== null) {
+      finalized.mmap_rescue_reason = "host_allocation_failed";
+      finalized.mmap_rescue_alloc_bytes = allocBytes;
+    }
+  }
   finalized.failure = classifyRuntimeFailure({
     ok: finalized.ok,
     ready: finalized.ready,
@@ -589,24 +688,44 @@ export async function runBenchCoordinator(
     }
     const count = Math.max(1, Math.trunc(payload.runs));
     const maxAttempts = 3;
+    let effectivePayload = payload;
     for (let i = 0; i < count; i++) {
       if (count > 1) emit(payload.eventFile, `  run ${i + 1}/${count}`);
       let completed = false;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         if (attempt > 1) emit(payload.eventFile, `  retry ${attempt}/${maxAttempts}`);
-        const run = await runOne(payload, i, capabilities, deps, attempt, maxAttempts);
+        const run = await runOne(effectivePayload, i, capabilities, deps, attempt, maxAttempts);
         attempts.push(run);
         if (run.ok === true) {
           runs.push(run);
           completed = true;
           break;
         }
+        if (shouldMmapRescue(effectivePayload.item, run)) {
+          emit(payload.eventFile, "  mmap rescue: no-mmap load OOM, retrying same config with mmap");
+          effectivePayload = mmapRescuePayload(effectivePayload, run);
+          const rescueRun = await runOne(effectivePayload, i, capabilities, deps, attempt, maxAttempts);
+          attempts.push(rescueRun);
+          if (rescueRun.ok === true) {
+            runs.push(rescueRun);
+            completed = true;
+            break;
+          }
+          return {
+            ok: false,
+            runs,
+            attempts,
+            result: failureResult(effectivePayload.item, effectivePayload.cfg, rescueRun, effectivePayload.session),
+            error: typeof rescueRun.error === "string" ? rescueRun.error : "benchmark run failed after mmap rescue",
+            failure: rescueRun.failure,
+          };
+        }
         if (!run.failure?.retryable || run.failure.retry_exhausted) {
           return {
             ok: false,
             runs,
             attempts,
-            result: failureResult(payload.item, payload.cfg, run, payload.session),
+            result: failureResult(effectivePayload.item, effectivePayload.cfg, run, effectivePayload.session),
             error: typeof run.error === "string" ? run.error : "benchmark run failed",
             failure: run.failure,
           };
@@ -625,10 +744,10 @@ export async function runBenchCoordinator(
       }
     }
     const result = aggregateBenchResult({
-      item: payload.item,
-      cfg: payload.cfg,
+      item: effectivePayload.item,
+      cfg: effectivePayload.cfg,
       runs,
-      session: payload.session,
+      session: effectivePayload.session,
     });
     result.failure_reason = null;
     return { ok: true, result, runs, attempts };

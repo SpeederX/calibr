@@ -1,19 +1,146 @@
 # calibr roadmap
 
-This file is **archived**. The previous priority-ordered backlog
-(v1.1.0 quick wins → v1.2.0 report-interface overhaul → v1.3.0 KV-cache
-degradation → v2.0.0 programming-interface landmark → v3.0.0 multi-GPU
-landmark) was superseded by the methodology pivot recorded in
-[`CLAUDE.md`](CLAUDE.md).
+This file is the current milestone roadmap. It intentionally stays short and
+priority-oriented.
 
-Current direction: ship a Node + Ink CLI wrapping the existing
-PowerShell engine (Phase 1), then a NestJS backend (Phase 2), then an
-Angular UI (Phase 3). Priorities and the working approach live in
-`CLAUDE.md`; concrete next steps live in conversations and open issues.
+Detailed operational notes live in [`open-points.md`](open-points.md). Stable
+methodology and domain decisions belong under `architecture/`.
 
-For the historical backlog (every item, in priority order), see the
-git history of this file before the methodology pivot:
+Historical note: the old v1/v2/v3 backlog was superseded by the Node + Ink CLI
+methodology pivot. It remains available from git history:
 
-```
+```text
 git show 0d73f11:ROADMAP.md
 ```
+
+---
+
+## Current product direction
+
+Phase 1 is the installable Node.js + Ink CLI with guided run, local/catalog
+model intake, benchmark execution, and report inspection.
+
+PowerShell remains the raw engine adapter and fallback while TypeScript absorbs
+the pieces that need better UX, portability, telemetry, and testability.
+
+Later phases are conditional:
+
+1. local backend/API boundary when multiple clients justify it;
+2. web UI after the API exists and has demonstrated need;
+3. opt-in leaderboard/telemetry once result semantics are stable enough.
+
+---
+
+## 0.1.8 — benchmark correctness and report trust
+
+Goal: make benchmark claims honest, reproducible, and explainable before adding
+more surface area.
+
+Focus:
+
+- process RAM telemetry: working set, private bytes, virtual bytes;
+- storage-bound / paging taxonomy for mmap frontier models;
+- MoE shared-memory interpretation as diagnostic until validated;
+- mmap/no-mmap policy and `mmap-chosen` / `mmap-forced-after-oom` provenance;
+- NVIDIA usable VRAM budget from driver `FB Reserved`;
+- confidence, noise, and claim-gating rules;
+- raw control vs fair/diagnostic rows, with clear row roles;
+- report memory footprint reduction, especially PowerShell report generation;
+- updated README / METRICS / HOW-IT-WORKS once the policy stabilizes.
+
+Exit criteria:
+
+- normal report claims are based on observed signals, not predictive fallbacks;
+- frontier/storage-bound rows are marked clearly and do not pollute normal
+  recommendations;
+- MoE RAM-assisted runs are not misclassified as dense spill just because WDDM
+  shared memory is high;
+- small benchmark/report runs do not require multi-GB tool memory.
+
+---
+
+## 0.1.9 — guided-run scope and advanced control polish
+
+Goal: make guided run flexible enough for real users without forcing raw
+PowerShell flags.
+
+Focus:
+
+- custom model selector and multi-tier scope selection;
+- searchable local/catalog model picker with robust stale-selection handling;
+- advanced sweep controls exposed as session-only guided-run options;
+- preflight model/download/space checks with clearer “total transfer” and
+  “already local” handling;
+- bad-signature / corrupted local file prompt before run start;
+- live run detail panel for model metadata, effective flags, and sweep mode;
+- clean UX around retry, rescue, skip, and failure summaries.
+
+Exit criteria:
+
+- users can express the common benchmark scopes from guided run;
+- raw flags are no longer required for normal local-folder or catalog runs;
+- preflight explains model count, config count, expected runtime, downloads, and
+  likely disk/memory pressure.
+
+---
+
+## 0.2.0 — frontier and large-model support
+
+Goal: make very large models measurable without pretending they are normal
+VRAM-fit workloads.
+
+Focus:
+
+- robust GGUF multi-shard model management;
+- frontier profiles for mmap-required models;
+- SSD vs NVMe / storage-bound diagnostics;
+- disk/read timeline chart for mmap and paging-sensitive runs;
+- GPT-OSS 120B-style measured frontier classification;
+- large MoE and dense near-frontier taxonomy;
+- conservative calibrated smoke tests before exhaustive sweeps.
+
+Exit criteria:
+
+- calibr can distinguish “does not load”, “loads but crawl/storage-bound”, and
+  “usable with compromise”;
+- storage path and mmap mode are visible in result interpretation;
+- large-model failures carry actionable reasons instead of generic “not ready”.
+
+---
+
+## 0.3.0 — local leaderboard and optional telemetry
+
+Goal: turn local benchmark data into useful recommendations and, later, a
+privacy-preserving corpus.
+
+Focus:
+
+- local leaderboard grouped by hardware fit and capability class;
+- recommendation views for speed, balanced use, max context, low footprint, and
+  frontier/experimental;
+- opt-in benchmark submission schema;
+- privacy/redaction rules: no prompts, usernames, local paths, or raw logs by
+  default;
+- server-side token/rate-limit layer before public leaderboard submission.
+
+Exit criteria:
+
+- local report can answer “what is right-sized for this machine?”;
+- uploaded payloads are small, comparable, and privacy-safe;
+- leaderboard claims use the same vocabulary as local reports.
+
+---
+
+## Later / conditional
+
+These are not scheduled until earlier milestones justify them:
+
+- MTP / speculative decoding benchmark mode;
+- multimodal throughput benchmark mode;
+- behavioral / abstention / quality bench;
+- configurable scoring profiles;
+- AMD dedicated GPU validation;
+- macOS / Metal validation;
+- Android / Termux experimental path;
+- backend/API phase;
+- web UI phase.

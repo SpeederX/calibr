@@ -34,6 +34,7 @@ for maintainers, diagnostics, CI, and resumable/headless work.
 - Update `README.md` for user-visible behavior, `METRICS.md` for metric
   semantics, and `HOW-IT-WORKS.md` for architecture/runtime changes.
 - Preserve user changes in a dirty worktree. Do not reset or overwrite them.
+- Use `apply_patch` for repository file edits so changes stay reviewable.
 - Add cheap tests for real regressions.
 - Breaking changes are acceptable during this phase; explain them in commits.
 - Do not create migration shims for hypothetical users.
@@ -65,9 +66,59 @@ Do not hide methodological choices to reduce interaction or cognitive load.
 Keep the explanation concise, but ensure the maintainer understands the
 mechanism before approving it.
 
+### Evidence standard
+
+Benchmark and product-methodology choices must be data-driven. A formula,
+threshold, classifier, or comparison rule must be grounded in precise numeric
+metrics with explicit units and provenance, then validated empirically before it
+is treated as product behavior.
+
+Do not introduce benchmark formulas or decision rules from intuition, simple
+pattern matching, or uncalibrated percentages. Percentages can be useful for
+display or local diagnostics, but they do not scale reliably across hardware,
+memory sizes, drivers, and platforms unless backed by absolute measurements and
+validated against those environments.
+
+Before adopting a new metric interpretation or rule, run a focused proof of
+concept on one representative prototype and compare the observed result against
+the initial thesis. A confirming result is not enough by itself: consider
+plausible alternative explanations, counterexamples, and failure modes, and
+record why they are weaker or what further data would distinguish them.
+
+For benchmark methodology, record:
+
+1. the numeric inputs used, with units and source;
+2. the proposed formula or rule;
+3. the hypothesis it is meant to test;
+4. the prototype or empirical iteration used to validate it;
+5. alternative explanations considered;
+6. known limits across hardware, platform, backend, model architecture, or
+   workload shape.
+
+Methodology records live under `architecture/methodology`. File placement is
+based on where the methodological decision originates:
+
+- `plan/` for decisions that choose what will be measured before execution,
+  such as sweep generation, context anchors, mmap/no-mmap policy, rescue and
+  pruning behavior, and candidate eligibility before a run starts.
+- `benchmark/` for decisions that define how measurement is performed, such as
+  workload construction, prompts, warmup, clocks, telemetry sampling,
+  aggregation, and failure classification during execution.
+- `report/` for decisions that interpret measured data after execution, such
+  as taxonomies, resource fit, residency, confidence, noise gates, winner
+  eligibility, report claims, and result presentation semantics.
+
+Do not classify methodology records primarily by UI screen or implementation
+module. If a rule affects multiple surfaces, place it where the methodological
+decision originates and list impacted UX, code, metrics, and docs in the
+record. If origin is ambiguous, choose the earliest product phase whose output
+changes because of the decision: `plan` before `benchmark`, `benchmark` before
+`report`.
+
 A decision is methodological when two technically valid implementations could
-produce numbers with different meanings. Refactors that preserve workload,
-formulas, provenance, and interpretation remain routine.
+produce numbers with different meanings, or when a formula/rule changes how
+metrics are interpreted. Refactors that preserve workload, formulas,
+provenance, and interpretation remain routine.
 
 ## Architecture direction
 
@@ -92,7 +143,11 @@ A/B/C tier terminology.
 ## Branch flow
 
 - Normal work starts from `dev`.
+- Feature branches use the `feat/<name>` prefix. Do not create `codex/*`
+  branches in this repository.
 - Feature branches merge into `dev`.
+- After a feature branch is merged, update `dev` before creating the next
+  feature branch. Avoid stacking unrelated feature branches in series.
 - `dev` is promoted to `master` for release.
 - Hotfixes on `master` must be merged back into `dev`.
 

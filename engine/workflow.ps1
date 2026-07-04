@@ -119,8 +119,10 @@ function Add-MoeWorkloadDiagnostics {
 
     $groups = @($plan | Where-Object {
         $_.sweep -eq 'moe-cpu' -and
-        -not $_.control_kind -and
-        ((-not $_.workload_kind) -or $_.workload_kind -eq 'baseline')
+        (
+            ($_.row_role -and [string]$_.row_role -eq 'candidate') -or
+            ((-not $_.row_role) -and -not $_.control_kind -and ((-not $_.workload_kind) -or $_.workload_kind -eq 'baseline'))
+        )
     } | Group-Object model_path)
 
     foreach ($group in $groups) {
@@ -163,6 +165,7 @@ function Add-MoeWorkloadDiagnostics {
             $clone.id = $id
             $clone.label = "$($source.label) [$($profile.kind)=$target]"
             $clone.workload_kind = $profile.kind
+            $clone.row_role = 'diagnostic'
             $clone.prefill_target_tokens = [int]$profile.prefill_tokens
             $clone.kv_fill_target_tokens = [int]$profile.kv_fill_tokens
             $clone.diagnostic_source_id = $source.id

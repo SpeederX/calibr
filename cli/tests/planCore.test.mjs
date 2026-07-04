@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { contextCandidateKv, invokePlan, newPlanItem, workloadProfilesForContext } from "../dist/engine/planning/planCore.js";
 
 const cfg = {
-  hardware: { vram_safety_budget_mib: 8000, cpu_cores_physical: 6, cpu_threads_logical: 12 },
+  hardware: { vram_budget_mib: 8000, cpu_cores_physical: 6, cpu_threads_logical: 12, system_ram_available_mib: 32000 },
   planning: {
     overhead_mib: 1200,
     moecpu_sweep: [28, 30],
@@ -77,6 +77,9 @@ test("invokePlan matches the PowerShell-equivalent mixed-sweep fixture", () => {
   const plan = invokePlan(catalog, cfg, modelsCatalog, presets);
   assert.equal(plan.filter((p) => p.control_kind === "vanilla").length, 3);
   assert.equal(plan.filter((p) => p.control_kind === "vanilla-matched").length, 3);
+  assert.ok(plan.filter((p) => p.control_kind === "vanilla").every((p) => p.row_role === "raw_control"));
+  assert.ok(plan.filter((p) => p.control_kind === "vanilla-matched").every((p) => p.row_role === "fair_control"));
+  assert.ok(plan.filter((p) => p.workload_kind && p.workload_kind !== "baseline").every((p) => p.row_role === "diagnostic"));
   assert.deepEqual(plan.filter((p) => !p.control_kind).map((p) => ({
     id: p.id,
     model: p.model,
@@ -150,6 +153,30 @@ test("invokePlan matches the PowerShell-equivalent mixed-sweep fixture", () => {
       extra_args: "--ctx-size 16384 --gpu-layers 24 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn auto --parallel 1 --batch-size 2048 --ubatch-size 512 --no-mmap --prio 2 --threads 6 --threads-batch 12",
     },
   ]);
+});
+
+test("plan chooses mmap only when model files exceed the plausible RAM+VRAM envelope", () => {
+  const hugeMoe = {
+    ...catalog[1],
+    path: "D:\\models\\frontier\\gpt-oss-120b\\gpt-oss-120b-mxfp4-00001-of-00003.gguf",
+    model: "gpt-oss-120b",
+    variant: "mxfp4",
+    size_mib: 60_000,
+  };
+  const lowRamCfg = {
+    ...cfg,
+    hardware: { ...cfg.hardware, system_ram_available_mib: 16_000 },
+  };
+  const plan = invokePlan([catalog[1], hugeMoe], lowRamCfg, modelsCatalog, presets);
+  const ordinary = plan.find((item) => item.model === "Qwen3.6-35B-A3B" && item.label.includes("ncpumoe_28"));
+  const sharded = plan.find((item) => item.model === "gpt-oss-120b" && item.label.includes("ncpumoe_28"));
+  assert.ok(ordinary?.extra_args.includes("--no-mmap"));
+  assert.equal(ordinary?.mmap_mode, "no-mmap");
+  assert.equal(ordinary?.mmap_policy_reason, "model_size_within_plausible_ram_vram_before_load");
+  assert.ok(!sharded?.extra_args.includes("--no-mmap"));
+  assert.equal(sharded?.mmap_mode, "mmap-chosen");
+  assert.equal(sharded?.mmap_policy_reason, "model_size_exceeds_plausible_ram_vram_before_load");
+  assert.ok(sharded?.extra_args.includes("--gpu-layers 99 --n-cpu-moe 28"));
 });
 
 test("invokePlan applies preset context caps and explicit context overrides", () => {

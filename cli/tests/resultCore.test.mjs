@@ -104,6 +104,11 @@ function run(i, vramPeak, sharedPeak, promptTps, evalTps) {
     gpu_util_avg_pct: [60, 75, 90][i] ?? 70,
     ram_baseline_mib: 12000,
     ram_used_peak_mib: [500, 900, 700][i] ?? 500,
+    process_working_set_peak_mib: [2048, 3072, 2560][i] ?? 2048,
+    process_private_bytes_peak_mib: [1536, 2048, 1792][i] ?? 1536,
+    process_virtual_bytes_peak_mib: [8192, 12288, 10240][i] ?? 8192,
+    process_disk_read_bytes_delta: [10_000_000, 20_000_000, 15_000_000][i] ?? 10_000_000,
+    process_disk_read_peak_mb_s: [12, 48, 24][i] ?? 12,
     disk_read_peak_mb_s: [200, 500, 300][i] ?? 200,
   };
 }
@@ -145,6 +150,7 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.repeat_eval_tps, 55);
   assert.equal(result.eval_spread_pct, 32.7);
   assert.equal(result.workload_kind, "kv-fill");
+  assert.equal(result.row_role, "diagnostic");
   assert.equal(result.prefill_target_tokens, 0);
   assert.equal(result.kv_fill_target_tokens, 49152);
   assert.equal(result.planning_mode, "adaptive-offload");
@@ -164,6 +170,17 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.gpu_power_peak_w, 180);
   assert.equal(result.gpu_temp_peak_c, 72);
   assert.equal(result.ram_used_peak_mib, 900);
+  assert.equal(result.process_working_set_peak_mib, 2560);
+  assert.equal(result.process_private_bytes_peak_mib, 1792);
+  assert.equal(result.process_virtual_bytes_peak_mib, 10240);
+  assert.equal(result.process_disk_read_bytes_delta, 20000000);
+  assert.equal(result.process_disk_read_peak_mb_s, 48);
+  assert.equal(typeof result.residency, "string");
+  assert.equal(typeof result.resource_fit, "string");
+  assert.equal(typeof result.decode_usability, "string");
+  assert.equal(typeof result.response_usability, "string");
+  assert.equal(typeof result.measurement_confidence, "string");
+  assert.equal(typeof result.recommendation, "string");
   assert.equal(result.disk_read_peak_mb_s, 500);
   assert.equal(result.bench_session_id, "s1");
   assert.equal(result.llama_server_version, "b9999");
@@ -176,6 +193,7 @@ test("aggregateBenchResult preserves vanilla control provenance", () => {
     runs: [run(0, 7000, 30, 410, 46)],
   });
   assert.equal(result.control_kind, "vanilla");
+  assert.equal(result.row_role, "raw_control");
   assert.equal(result.extra_args, "");
 });
 
@@ -219,6 +237,7 @@ test("fit and failure classification match the transitional engine rules", () =>
     error: "llama.cpp compatibility check failed: unsupported option --fit",
   }), "unsupported_argument");
   assert.equal(getFailureReason({ ok: false, fit_status: "failed_but_running" }), "load_oom");
+  assert.equal(getFailureReason({ ok: false, error: "GGML_ASSERT(tensor) failed" }), "engine_assert");
   assert.equal(getFailureReason({ ok: false, shared_peak_mib: 900 }), "unknown");
   assert.equal(getFailureReason({ ok: false, ready: false, shared_peak_mib: 0 }), "load_process_exit");
   assert.equal(getFailureReason({ ok: false, ready: true, shared_peak_mib: 0 }), "unknown");
@@ -319,7 +338,18 @@ test("buildReportRows assigns cold load and disk once per model", () => {
   assert.equal(rows[0].model_cold_load_ms, 1500);
   assert.equal(rows[0].model_cold_disk_read_peak_mb_s, 400);
   assert.equal(rows[1].model_cold_load_ms, 1500);
-  assert.equal(rows[1].metric_schema_version, 5);
+  assert.equal(rows[1].metric_schema_version, 7);
+});
+
+test("buildReportRows derives capability class from model size labels", () => {
+  const rows = buildReportRows([
+    { id: "e4b", model: "gemma-4-E4B-it", variant: "Q4_K_M", label: "gemma-4-E4B-it Q4_K_M", timestamp: "2026-01-01", ok: true, eval_tps: 60, vram_peak_mib: 4000, shared_peak_mib: 0 },
+    { id: "moe", model: "gemma-4-26B-A4B-it", variant: "UD-Q4_K_M", label: "gemma-4-26B-A4B-it UD-Q4_K_M", timestamp: "2026-01-01", ok: true, eval_tps: 10, vram_peak_mib: 7000, shared_peak_mib: 0 },
+  ], 8192);
+  assert.equal(rows[0].capability_params_b, 4);
+  assert.equal(rows[0].capability_class, "small");
+  assert.equal(rows[1].capability_params_b, 26);
+  assert.equal(rows[1].capability_class, "large");
 });
 
 test("resultCoreCli reads a JSON-file aggregate payload", () => {

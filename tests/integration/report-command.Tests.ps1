@@ -63,6 +63,8 @@ Describe "report.template.html structure (v1.2 redesign)" {
     }
     It "surfaces failure_reason for failed configs and 'no winner' models" {
         Assert-True ($tpl -match 'function fitLabel')                "fitLabel helper missing"
+        Assert-True ($tpl -match 'function recommendationLabel')     "recommendationLabel helper missing"
+        Assert-True ($tpl -match 'right-sized-candidate')            "recommendation labels missing from template"
         Assert-True ($tpl -match 'function failureLabel')            "failureLabel helper missing"
         Assert-True ($tpl -match 'function noWinnerSummary')         "noWinnerSummary helper missing"
         Assert-True ($tpl -match 'unsupported_architecture')         "structured unsupported architecture case missing from fitLabel"
@@ -96,22 +98,23 @@ Describe "report.template.html structure (v1.2 redesign)" {
 
     It "keeps diagnostic workload results out of launcher winner selection" {
         $source = Get-Content (Join-Path $labRoot "engine\report.ps1") -Raw
-        Assert-True ($source -match "workload_kind.*baseline") "PowerShell winner filter must require baseline workloads"
+        Assert-True ($source -match "Test-WinnerEligible") "PowerShell winner filter must use row-role eligibility"
         Assert-True ($tpl -match "isWinnerEligible") "browser winner policy must exclude diagnostic workloads"
     }
     It "shows vanilla llama.cpp controls without treating them as winners or launchers" {
         $source = Get-Content (Join-Path $labRoot "engine\report.ps1") -Raw
-        Assert-True ($source -match "not.*control_kind") "PowerShell winner filter must exclude controls"
+        Assert-True ($source -match "row_role.*candidate") "PowerShell winner filter must exclude non-candidate row roles"
         Assert-True ($tpl -match "function vanillaClaim") "vanilla uplift helper missing"
         Assert-True ($tpl -match "calibr made it usable") "loadability claim missing"
         Assert-True ($tpl -match "vanilla control") "control row label missing"
         Assert-True ($tpl -match "vanilla uses llama.cpp defaults") "vanilla launch-profile caveat missing"
-        Assert-True ($tpl -match "!c\.control_kind") "controls must not expose launcher downloads"
+        Assert-True ($tpl -match 'isRealConfig\(c\)') "controls must not expose launcher downloads"
     }
     It "separates matched-vanilla baselines and load-curve rows from the pickable config table" {
         Assert-True ($tpl -match 'function isVanillaMatched')    "matched-vanilla partition helper missing"
-        Assert-True ($tpl -match 'function isWorkloadRow')       "workload-row partition helper missing"
-        Assert-True ($tpl -match "control_kind === 'vanilla-matched'") "matched baseline filter missing"
+        Assert-True ($tpl -match 'function isLoadCurveRow')      "load-curve row partition helper missing"
+        Assert-True ($tpl -match 'function isDiagnosticRow')     "diagnostic row partition helper missing"
+        Assert-True ($tpl -match "rowRole\(c\) === 'fair_control'") "matched baseline filter missing"
         Assert-True ($tpl -match 'class="diag-details"')         "collapsed diagnostics container missing"
         Assert-True ($tpl -match 'excluded from winner selection') "diagnostics audit caption missing"
         # Diagnostics audit table must keep the launch-profile and workload context.
@@ -289,7 +292,8 @@ Describe "Invoke-Report end-to-end on canned data" {
         hardware = @{
             auto_detect = $false
             vram_total_mib = 8192
-            vram_safety_budget_mib = 7782
+            vram_budget_mib = 8006
+            vram_budget_source = "nvidia_fb_reserved"
         }
     } | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8 $tmpCfg
 

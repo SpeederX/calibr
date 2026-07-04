@@ -31,10 +31,44 @@ function ConvertTo-OffloadArgumentList {
     })
 }
 
+function Invoke-CalibrationNodeProcess {
+    param(
+        [string]$Node,
+        [string]$Script,
+        [string]$PayloadPath,
+        [string]$Prefix
+    )
+    $stdoutPath = Join-Path $script:CALIBR_DATA_DIR ("{0}-{1}.stdout.log" -f $Prefix, [guid]::NewGuid().ToString('N'))
+    $stderrPath = Join-Path $script:CALIBR_DATA_DIR ("{0}-{1}.stderr.log" -f $Prefix, [guid]::NewGuid().ToString('N'))
+    try {
+        $args = @(
+            ('"{0}"' -f $Script),
+            "--json-file",
+            ('"{0}"' -f $PayloadPath)
+        )
+        $proc = Start-Process `
+            -FilePath $Node `
+            -ArgumentList $args `
+            -NoNewWindow `
+            -Wait `
+            -PassThru `
+            -RedirectStandardOutput $stdoutPath `
+            -RedirectStandardError $stderrPath
+        return @{
+            exit_code = $proc.ExitCode
+            stdout = if (Test-Path -LiteralPath $stdoutPath) { @(Get-Content -LiteralPath $stdoutPath) } else { @() }
+            stderr = if (Test-Path -LiteralPath $stderrPath) { @(Get-Content -LiteralPath $stderrPath) } else { @() }
+        }
+    } finally {
+        Remove-Item -LiteralPath $stdoutPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stderrPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-FallbackSweepKind {
     param($Meta, $Config)
     if ($Meta.is_moe) { return 'moe-cpu' }
-    $budget = [int]$Config.hardware.vram_safety_budget_mib
+    $budget = [int]$Config.hardware.vram_budget_mib
     $mmprojMib = if ($Meta.mmproj -and (Test-Path -LiteralPath $Meta.mmproj)) {
         [math]::Ceiling((Get-Item -LiteralPath $Meta.mmproj).Length / 1MB)
     } else { 0 }
@@ -67,7 +101,7 @@ function Get-OffloadCalibrationId {
         $(if ($llama) { $llama.LastWriteTimeUtc.ToString('o') } else { '' }),
         [string]$Config.hardware.gpu_name,
         [string]$Config.hardware.vram_total_mib,
-        [string]$Config.hardware.vram_safety_budget_mib,
+        [string]$Config.hardware.vram_budget_mib,
         [string]$Meta.mmproj,
         $(if ($mmproj) { [string]$mmproj.Length } else { '' }),
         $(if ($mmproj) { $mmproj.LastWriteTimeUtc.ToString('o') } else { '' }),
@@ -152,7 +186,8 @@ function Save-OffloadCalibration {
         llama_server_exe = $Config.llama_server_exe
         gpu_name = $Config.hardware.gpu_name
         vram_total_mib = $Config.hardware.vram_total_mib
-        vram_safety_budget_mib = $Config.hardware.vram_safety_budget_mib
+        vram_budget_mib = $Config.hardware.vram_budget_mib
+        vram_budget_source = $Config.hardware.vram_budget_source
         context_size = $ContextSize
         kv_type = $KvType
         base_args = $BaseArgs
@@ -183,13 +218,9 @@ function Invoke-TsOffloadCalibration {
     if ($vramTotal -le 0) {
         return @{ calibrated = $false; mode = 'fallback'; reason = 'detected VRAM unavailable' }
     }
-    $safety = if ($Config.hardware.vram_safety_budget_mib) {
-        [double]$Config.hardware.vram_safety_budget_mib / $vramTotal
-    } else {
-        [double]$Config.hardware.vram_safety_budget_pct
-    }
-    if ($safety -gt 1) { $safety /= 100 }
-    if ($safety -le 0 -or $safety -gt 1) { $safety = 0.95 }
+    $vramBudget = if ($Config.hardware.vram_budget_mib) { [double]$Config.hardware.vram_budget_mib } else { $vramTotal }
+    if ($vramBudget -gt $vramTotal) { $vramBudget = $vramTotal }
+    if ($vramBudget -le 0) { $vramBudget = $vramTotal }
 
     $settings = $Config.planning.offload_planning
     $ctx = if ($settings.context_size) { [int]$settings.context_size } else { 16384 }
@@ -207,7 +238,7 @@ function Invoke-TsOffloadCalibration {
         kvType = $kv
         timeoutMs = $(if ($Config.bench.wait_sec_ready) { [int]$Config.bench.wait_sec_ready * 1000 } else { 120000 })
         vramTotalMib = $vramTotal
-        safetyFraction = $safety
+        vramBudgetMib = $vramBudget
         sharedConfirmMib = $(if ($Config.wddm_detection.shared_delta_confirm_mib) { [int]$Config.wddm_detection.shared_delta_confirm_mib } else { 500 })
         metadata = @{
             size_mib = $Meta.size_mib
@@ -236,17 +267,18 @@ function Invoke-TsOffloadCalibration {
             ($payload | ConvertTo-Json -Depth 12),
             (New-Object System.Text.UTF8Encoding($false))
         )
-        $output = @(& $node $script --json-file $payloadPath 2>&1 | ForEach-Object {
-            $line = $_.ToString()
+        $processResult = Invoke-CalibrationNodeProcess `
+            -Node $node -Script $script -PayloadPath $payloadPath -Prefix "offload-calibration"
+        foreach ($line in @($processResult.stderr)) {
             if ($line.StartsWith('[planning-probe]')) {
                 Write-Host $line -ForegroundColor DarkCyan
-            } else {
-                $line
             }
-        })
-        $json = $output | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 1
+        }
+        $json = @($processResult.stdout | Where-Object {
+            $_ -and $_.ToString().TrimStart().StartsWith('{')
+        } | Select-Object -Last 1)
         if (-not $json) {
-            return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $LASTEXITCODE)" }
+            return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $($processResult.exit_code))" }
         }
         return ConvertTo-Hashtable -obj ($json | ConvertFrom-Json)
     } catch {

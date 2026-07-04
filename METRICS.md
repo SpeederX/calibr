@@ -35,6 +35,16 @@ the report uplift claim because it avoids comparing a 32K calibrated run
 against a 126K/262K raw llama.cpp default profile. Older result files may call
 the same rows `vanilla-adjacent`; treat that value as a legacy alias.
 
+Baseline campaigns may also contain dynamic max-context comparison rows with
+`dynamic_plan_reason`. They are created after the vanilla probe, not during
+static plan expansion. If vanilla already loads the model's declared max
+context, lower context anchors are skipped and calibr adds focused max-context
+KV/parallel comparisons instead. `q5_1` KV rows force `--flash-attn on`.
+If vanilla fails with direct capacity evidence, dynamic rescue rows use
+`dynamic_plan_reason = vanilla_capacity_rescue` and represent a simple fit
+search over lower KV precision and lower context, not a throughput optimization
+claim.
+
 When both runs complete:
 
 `uplift_tps = winner_eval_tps - baseline_eval_tps`
@@ -347,6 +357,161 @@ confirmed spill only after the configured confirmation threshold. For
 it remains diagnostic and affects fit only when llama.cpp explicitly reports
 a fit failure. Throughput degradation remains the empirical cost signal.
 
+### `vram_available_for_run_mib`, `vram_pressure_ratio`, and headroom
+
+`vram_available_for_run_mib` is the descriptive run budget after subtracting
+the pre-run baseline. `vram_pressure_ratio` shows how much of that session-local
+run budget the benchmark consumed:
+
+```text
+vram_available_for_run_mib = vram_budget_mib - vram_baseline_mib
+vram_pressure_ratio = VRAM run / vram_available_for_run_mib
+```
+
+Budget source priority is:
+
+```text
+vram_budget_mib = NVIDIA FB Memory Total - FB Memory Reserved
+                  or detected physical VRAM when the driver field is unavailable
+```
+
+The ratio is descriptive. It tells how much of the configured run budget was
+used, but it is not proof of spill and does not by itself make a run `stretch`.
+Observed shared-memory growth and throughput behavior carry the stronger spill
+claim.
+
+`vram_run_headroom_mib` is the signed remaining driver/runtime budget after the
+observed total VRAM peak:
+
+```text
+vram_run_headroom_mib = vram_budget_mib - observed total VRAM peak
+```
+
+A negative value means the run exceeded the configured/driver usable budget.
+Resource-fit decisions use this absolute MiB headroom plus observed
+shared-memory/degradation evidence, not a universal percentage threshold.
+
+### `decode_usability`, `response_usability`, and `usability`
+
+`decode_usability` is the absolute decode-speed band derived from `eval_tps`.
+`response_usability` is derived from the best available first-response /
+prefill-latency proxy (`e2e_ttft_ms`, `client_ttft_ms`, `ttfr_ms`,
+`server_prefill_ms`, or `prompt_ms`). Top-level `usability` follows
+`decode_usability`; response latency remains a separate interactivity signal so
+long-context rows are not globally demoted merely because prefill is large.
+
+Decode thresholds:
+
+```text
+ultra-fast    >= 100 eval tokens/s
+coding-agent  >= 40 and < 100 eval tokens/s
+fast-chat     >= 15 and < 40 eval tokens/s
+chat          >= 7  and < 15 eval tokens/s
+slow          >= 3  and < 7 eval tokens/s
+crawl         >  0  and < 3 eval tokens/s
+unusable      no practical measured response
+```
+
+Initial response thresholds:
+
+```text
+instant     <= 1 s
+responsive  <= 3 s
+waiting     <= 10 s
+background  <= 30 s
+blocked     > 30 s
+```
+
+Rows without latency data get `response_usability = unknown`; calibr does not
+invent a response-latency estimate. Normal winner eligibility rejects
+`crawl`/`unusable` decode bands unless a future explicit experimental mode asks
+for frontier curiosities.
+
+### `context_growth_mib_per_1k`
+
+Measured memory growth per 1k context tokens, derived only when calibr has at
+least three comparable context-sweep points for the same model, variant,
+K/V-cache profile, parallelism, and offload/MoE regime:
+
+```text
+context_growth_mib_per_1k =
+  delta(VRAM run + shared_peak_mib) / delta(context_tokens / 1024)
+```
+
+The field is `null` when the current benchmark scope did not collect enough
+comparable points. calibr does not infer this value from similar models for
+normal report claims.
+
+### `next_context_step_risk`
+
+Predictive field derived from measured context growth, current dedicated VRAM
+headroom, and the next available context point in the same measured profile:
+
+```text
+next_context_step_cost_mib =
+  context_growth_mib_per_1k * next_context_delta / 1024
+
+next_context_step_risk = imminent
+  when next_context_step_cost_mib - next_context_step_headroom_mib
+       exceeds the shared-memory significance threshold
+```
+
+Values are `ok`, `imminent`, `unknown`, or `not-applicable`.
+
+- `ok`: the measured next context step is not predicted to create significant
+  shared-memory pressure.
+- `imminent`: the measured next context step is predicted to cross the
+  significant shared-memory threshold.
+- `unknown`: the slope or next context point is unavailable; it is not a hidden
+  estimate.
+- `not-applicable`: the run is already at the model's declared maximum context,
+  so there is no next context step to predict.
+
+### `mmap_mode`
+
+How calibr loaded the model with respect to llama.cpp mmap behavior:
+
+```text
+no-mmap                = calibr requested --no-mmap
+mmap-chosen           = calibr left mmap enabled before load
+mmap-forced-after-oom = --no-mmap failed at load with host allocation OOM,
+                         then calibr retried the same config with mmap
+unknown               = legacy/external result without provenance
+```
+
+`mmap_mode` is provenance, not a speed metric. It changes how RAM and disk
+metrics should be interpreted. With mmap enabled, model pages can remain
+file-backed and be faulted in on demand. With `--no-mmap`, llama.cpp tries to
+allocate host memory eagerly; huge models can fail at load even when they would
+generate slowly with mmap.
+
+Planning chooses mmap directly only when:
+
+```text
+model_total_size_mib + mmproj_size_mib > ram_available_before_load_mib
+```
+
+Otherwise calibr can try `--no-mmap`; if the observed load error is a host
+allocation OOM, it retries with mmap and records the rescue fields below.
+
+### `nommap_required_mib` and `ram_available_before_load_mib`
+
+Inputs used for mmap planning:
+
+```text
+nommap_required_mib = model_total_size_mib + mmproj_size_mib
+ram_available_before_load_mib = available system RAM before planning/load
+```
+
+These are absolute MiB values, not percentages.
+
+### `mmap_rescue_reason` and `mmap_rescue_alloc_bytes`
+
+Set when calibr rescues a `--no-mmap` load failure by retrying with mmap.
+`mmap_rescue_reason = host_allocation_failed` means llama.cpp failed during
+load while allocating host memory. `mmap_rescue_alloc_bytes` stores the largest
+allocation size parsed from llama-server stderr when available.
+
 ### `ram_used_peak_mib`
 
 Peak reduction in available system RAM:
@@ -354,6 +519,39 @@ Peak reduction in available system RAM:
 ```text
 RAM delta = available RAM baseline - minimum available RAM
 ```
+
+This is system pressure, not per-process attribution. It can include the OS,
+browser, file cache, and other applications active during the benchmark.
+
+### Process RAM and process disk I/O
+
+Schema v7 adds per-`llama-server` process telemetry:
+
+```text
+process_working_set_peak_mib     = peak physical RAM resident in llama-server
+process_private_bytes_peak_mib   = peak private/committed process memory
+process_virtual_bytes_peak_mib   = peak virtual address space
+process_disk_read_bytes_delta    = bytes read by llama-server during the run
+process_disk_read_peak_mb_s      = peak process-level disk read rate
+```
+
+Timeline points can also include:
+
+```text
+process_working_set_mib
+process_private_bytes_mib
+process_disk_read_mb_s
+```
+
+These fields are numeric telemetry, not recommendation labels. Interpretation
+depends on `mmap_mode`:
+
+- with `no-mmap`, working set/private bytes are closer to eager host-memory
+  load;
+- with `mmap`, low working set does not mean the model is small; pages can
+  remain file-backed and be faulted in on demand;
+- high process disk reads during load are expected for large models, while high
+  process disk reads during eval indicate possible storage-bound behavior.
 
 ### CPU/GPU utilization
 
@@ -396,9 +594,11 @@ temperature, RAM growth, and disk throughput use the maximum.
 
 ## Compatibility
 
-Metric schema version 5 adds full run timestamps, duration, and integrated GPU
-energy. Version 4 makes one full streaming request the common source for
-throughput and latency. Version 3 introduced the server/client clock split.
+Metric schema version 7 adds process RAM and process disk-I/O telemetry.
+Version 6 adds driver-derived VRAM budget and memory-policy fields. Version 5
+adds full run timestamps, duration, and integrated GPU energy. Version 4 makes
+one full streaming request the common source for throughput and latency.
+Version 3 introduced the server/client clock split.
 Legacy aliases remain:
 
 | Legacy field | Current meaning |

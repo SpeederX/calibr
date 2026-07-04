@@ -1,4 +1,6 @@
 import type { GgufBlockTensorBytes } from "./offloadEstimator.js";
+import { inferRowRole, type RowRole } from "../rowRole.js";
+import { freemem } from "node:os";
 
 export interface PlanMeta {
   path: string;
@@ -24,9 +26,11 @@ export interface PlanMeta {
 
 export interface PlanConfig {
   hardware?: {
-    vram_safety_budget_mib?: number | null;
+    vram_budget_mib?: number | null;
+    vram_driver_usable_mib?: number | null;
     cpu_cores_physical?: number | null;
     cpu_threads_logical?: number | null;
+    system_ram_available_mib?: number | null;
   };
   planning?: {
     overhead_mib?: number | null;
@@ -98,12 +102,20 @@ export interface PlanItem {
   gguf_architecture: string | null | undefined;
   workload_kind: "baseline" | "prefill" | "kv-fill";
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
+  row_role: RowRole;
+  fair_control_target_id?: string | null;
+  fair_control_matched_dims?: string[] | null;
+  fair_control_reason?: string | null;
   conditional_kind?: "kv_rescue" | null;
   conditional_source_id?: string | null;
   prefill_target_tokens: number;
   kv_fill_target_tokens: number;
   label: string;
   extra_args: string;
+  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown";
+  mmap_policy_reason?: string | null;
+  nommap_required_mib?: number | null;
+  ram_available_before_load_mib?: number | null;
 }
 
 function asInt(value: unknown, fallback = 0): number {
@@ -112,6 +124,57 @@ function asInt(value: unknown, fallback = 0): number {
 
 function baseName(path: string): string {
   return path.split(/[\\/]/).pop() || "";
+}
+
+function removeFlag(args: string, flag: string): string {
+  return args.split(/\s+/).filter((arg) => arg && arg !== flag).join(" ");
+}
+
+function hasFlag(args: string, flag: string): boolean {
+  return args.split(/\s+/).includes(flag);
+}
+
+interface MmapPlanPolicy {
+  baseArgs: string;
+  mode: PlanItem["mmap_mode"];
+  reason: string | null;
+  nommapRequiredMib: number | null;
+  ramAvailableBeforeLoadMib: number | null;
+}
+
+function modelBaseArgs(
+  meta: Pick<PlanMeta, "path" | "size_mib" | "mmproj_mib">,
+  base: string,
+  ramAvailableBeforeLoadMib: number,
+  vramDriverUsableMib: number,
+): MmapPlanPolicy {
+  const nommapRequiredMib = asInt(meta.size_mib) + asInt(meta.mmproj_mib);
+  const plausibleSplitMemoryMib = Math.max(0, asInt(ramAvailableBeforeLoadMib)) + Math.max(0, asInt(vramDriverUsableMib));
+  if (!hasFlag(base, "--no-mmap")) {
+    return {
+      baseArgs: base.trim(),
+      mode: "mmap-chosen",
+      reason: "base_args_allow_mmap",
+      nommapRequiredMib,
+      ramAvailableBeforeLoadMib,
+    };
+  }
+  if (nommapRequiredMib > 0 && plausibleSplitMemoryMib > 0 && nommapRequiredMib > plausibleSplitMemoryMib) {
+    return {
+      baseArgs: removeFlag(base, "--no-mmap"),
+      mode: "mmap-chosen",
+      reason: "model_size_exceeds_plausible_ram_vram_before_load",
+      nommapRequiredMib,
+      ramAvailableBeforeLoadMib,
+    };
+  }
+  return {
+    baseArgs: base.trim(),
+    mode: "no-mmap",
+    reason: "model_size_within_plausible_ram_vram_before_load",
+    nommapRequiredMib,
+    ramAvailableBeforeLoadMib,
+  };
 }
 
 export function contextCandidateKv(candidate: {
@@ -127,7 +190,7 @@ export function contextCandidateKv(candidate: {
 
 export function getSweepKind(meta: Pick<PlanMeta, "is_moe" | "size_mib" | "mmproj_mib">, cfg: PlanConfig): PlanItem["sweep"] {
   if (meta.is_moe) return "moe-cpu";
-  const budget = asInt(cfg.hardware?.vram_safety_budget_mib);
+  const budget = asInt(cfg.hardware?.vram_budget_mib) || asInt(cfg.hardware?.vram_driver_usable_mib);
   const overhead = asInt(cfg.planning?.overhead_mib);
   const needed = asInt(meta.size_mib) + asInt(meta.mmproj_mib) + overhead;
   return needed < budget ? "context" : "offload";
@@ -234,6 +297,7 @@ export function newPlanItem(
   label: string,
   workload: PlanWorkload = {},
   controlKind: PlanItem["control_kind"] = null,
+  mmapPolicy?: MmapPlanPolicy,
 ): PlanItem {
   const sanitizedModel = `${meta.model}_${meta.variant}`.replace(/[^\w]/g, "_").slice(0, 40);
   const workloadKind = workload.kind ?? "baseline";
@@ -255,10 +319,15 @@ export function newPlanItem(
     gguf_architecture: meta.gguf_architecture,
     workload_kind: workloadKind,
     control_kind: controlKind,
+    row_role: inferRowRole({ control_kind: controlKind, workload_kind: workloadKind }),
     prefill_target_tokens: asInt(workload.prefillTokens),
     kv_fill_target_tokens: asInt(workload.kvFillTokens),
     label: `${meta.model} ${meta.variant} @ ${identityLabel}`,
     extra_args: extraArgs,
+    mmap_mode: mmapPolicy?.mode ?? (hasFlag(extraArgs, "--no-mmap") ? "no-mmap" : "unknown"),
+    mmap_policy_reason: mmapPolicy?.reason ?? null,
+    nommap_required_mib: mmapPolicy?.nommapRequiredMib ?? null,
+    ram_available_before_load_mib: mmapPolicy?.ramAvailableBeforeLoadMib ?? null,
   };
 }
 
@@ -266,22 +335,44 @@ function matchedVanillaBaselines(
   meta: PlanMeta,
   sweep: PlanItem["sweep"],
   level: string | null,
-  ctx: number,
-  cacheType = "q8_0",
+  anchor: { ctx: number; kvK: string; kvV: string },
+  targetId: string,
 ): PlanItem[] {
-  return [
-    newPlanItem(meta, sweep, level, `--ctx-size ${ctx}`, `llama_cpp_matched_ctx=${ctx}_default`, {}, "vanilla-matched"),
-    newPlanItem(meta, sweep, level, `--ctx-size ${ctx} --parallel 1`, `llama_cpp_matched_ctx=${ctx}_parallel1`, {}, "vanilla-matched"),
-    newPlanItem(
-      meta,
-      sweep,
-      level,
-      `--ctx-size ${ctx} --parallel 1 --cache-type-k ${cacheType} --cache-type-v ${cacheType}`,
-      `llama_cpp_matched_ctx=${ctx}_parallel1_kv=${cacheType}`,
-      {},
-      "vanilla-matched",
-    ),
+  const { ctx, kvK, kvV } = anchor;
+  const rows: Array<{ args: string; label: string; dims: string[]; reason: string }> = [
+    {
+      args: `--ctx-size ${ctx}`,
+      label: `llama_cpp_matched_ctx=${ctx}_default`,
+      dims: ["ctx"],
+      reason: "raw llama.cpp constrained to the anchor candidate context",
+    },
+    {
+      args: `--ctx-size ${ctx} --parallel 1`,
+      label: `llama_cpp_matched_ctx=${ctx}_parallel1`,
+      dims: ["ctx", "parallel"],
+      reason: "anchor context plus single-slot parallelism matching the candidate profile",
+    },
+    {
+      args: `--ctx-size ${ctx} --parallel 1 --cache-type-k ${kvK} --cache-type-v ${kvV}`,
+      label: kvK === kvV
+        ? `llama_cpp_matched_ctx=${ctx}_parallel1_kv=${kvK}`
+        : `llama_cpp_matched_ctx=${ctx}_parallel1_kvk=${kvK}_kvv=${kvV}`,
+      dims: ["ctx", "parallel", "ctk", "ctv"],
+      reason: "anchor context, single slot, and candidate KV cache profile",
+    },
   ];
+  return rows.map((row) => {
+    const item = newPlanItem(meta, sweep, level, row.args, row.label, {}, "vanilla-matched");
+    item.fair_control_target_id = targetId;
+    item.fair_control_matched_dims = row.dims;
+    item.fair_control_reason = row.reason;
+    item.row_role = inferRowRole({
+      control_kind: "vanilla-matched",
+      workload_kind: "baseline",
+      fair_control_target_id: targetId,
+    });
+    return item;
+  });
 }
 
 export function invokePlan(
@@ -301,7 +392,8 @@ export function invokePlan(
     ? ` --threads ${cfg.hardware.cpu_cores_physical} --threads-batch ${cfg.hardware.cpu_threads_logical ?? cfg.hardware.cpu_cores_physical}`
     : "";
   const base = `${cfg.base_args ?? ""}${threads}`;
-  const suffix = base ? ` ${base}` : "";
+  const ramAvailableBeforeLoadMib = asInt(cfg.hardware?.system_ram_available_mib)
+    || Math.trunc(freemem() / 1024 / 1024);
   const levelMap = getCatalogLevelMap(modelsCatalog, presets);
   const contextMap = getCatalogMaxContextMap(modelsCatalog);
 
@@ -326,6 +418,9 @@ export function invokePlan(
     if (opts.level && level !== opts.level) continue;
 
     const perModelCap = name && contextMap[name] ? contextMap[name] : asInt(meta.gguf_context_length);
+    const mmapPolicy = modelBaseArgs(meta, base, ramAvailableBeforeLoadMib, asInt(cfg.hardware?.vram_driver_usable_mib ?? cfg.hardware?.vram_budget_mib));
+    const perModelBase = mmapPolicy.baseArgs;
+    const suffix = perModelBase ? ` ${perModelBase}` : "";
     plan.push(newPlanItem(meta, sweep, level, "", "vanilla_llama_cpp", {}, "vanilla"));
     if (sweep === "context") {
       let modelCandidates = !ctxOverride && perModelCap > 0
@@ -347,12 +442,16 @@ export function invokePlan(
       }
       const validCandidates = modelCandidates.filter((candidate) =>
         testCtxAllowedForModel(candidate.ctx, candidate.fromModelMax ? absoluteCtxCap : globalCtxCap, perModelCap));
+      let anchorPrimaryId = "";
       for (const candidate of validCandidates) {
         const kv = contextCandidateKv(candidate);
         const label = `ctx=${candidate.ctx}_${kv.label}`;
         const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
-        const primary = newPlanItem(meta, sweep, level, args, label);
+        const primary = newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy);
         plan.push(primary);
+        // validCandidates is ctx-ascending, so the last primary written is the
+        // anchor candidate the matched baselines compare against.
+        anchorPrimaryId = primary.id;
         const rescue = cfg.planning?.kv_rescue;
         const rescueK = rescue?.kv_k ?? "q4_0";
         const rescueV = rescue?.kv_v ?? "q4_0";
@@ -362,7 +461,7 @@ export function invokePlan(
           const rescueKv = contextCandidateKv({ kv_k: rescueK, kv_v: rescueV });
           const rescueLabel = `ctx=${candidate.ctx}_${rescueKv.label}_rescue`;
           const rescueArgs = `--ctx-size ${candidate.ctx} --gpu-layers 99 --cache-type-k ${rescueK} --cache-type-v ${rescueV}${suffix}`;
-          const rescueItem = newPlanItem(meta, sweep, level, rescueArgs, rescueLabel);
+          const rescueItem = newPlanItem(meta, sweep, level, rescueArgs, rescueLabel, {}, null, mmapPolicy);
           rescueItem.conditional_kind = "kv_rescue";
           rescueItem.conditional_source_id = primary.id;
           plan.push(rescueItem);
@@ -371,25 +470,31 @@ export function invokePlan(
       const anchor = validCandidates.at(-1);
       if (anchor) {
         const kv = contextCandidateKv(anchor);
-        for (const probe of matchedVanillaBaselines(meta, sweep, level, anchor.ctx, kv.k)) {
+        for (const probe of matchedVanillaBaselines(
+          meta,
+          sweep,
+          level,
+          { ctx: anchor.ctx, kvK: kv.k, kvV: kv.v },
+          anchorPrimaryId,
+        )) {
           plan.push(probe);
         }
         const args = `--ctx-size ${anchor.ctx} --gpu-layers 99 --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
         for (const workload of workloadProfilesForContext(anchor.ctx, cfg, opts.workloadSweep ?? "baseline")) {
           const target = workload.kind === "prefill" ? workload.prefillTokens : workload.kvFillTokens;
           const label = `ctx=${anchor.ctx}_${kv.label}`;
-          plan.push(newPlanItem(meta, sweep, level, args, label, workload));
+          plan.push(newPlanItem(meta, sweep, level, args, label, workload, null, mmapPolicy));
         }
       }
     } else if (sweep === "moe-cpu") {
       for (const n of cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]) {
         const args = `--ctx-size 16384 --gpu-layers 99 --n-cpu-moe ${n} --cache-type-k q8_0 --cache-type-v q8_0${suffix}`;
-        plan.push(newPlanItem(meta, sweep, level, args, `ncpumoe_${n}`));
+        plan.push(newPlanItem(meta, sweep, level, args, `ncpumoe_${n}`, {}, null, mmapPolicy));
       }
     } else {
       for (const n of cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]) {
         const args = `--ctx-size 16384 --gpu-layers ${n} --cache-type-k q8_0 --cache-type-v q8_0${suffix}`;
-        plan.push(newPlanItem(meta, sweep, level, args, `ngl_${n}`));
+        plan.push(newPlanItem(meta, sweep, level, args, `ngl_${n}`, {}, null, mmapPolicy));
       }
     }
   }

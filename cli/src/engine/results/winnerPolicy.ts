@@ -15,6 +15,10 @@ export interface WinnerPolicyResult {
   extra_args?: string | null;
   workload_kind?: string | null;
   control_kind?: string | null;
+  row_role?: string | null;
+  fair_control_target_id?: string | null;
+  measurement_confidence?: string | null;
+  decode_usability?: string | null;
   [key: string]: unknown;
 }
 
@@ -69,12 +73,61 @@ export function isSafe(result: WinnerPolicyResult, confirmMib = DEFAULT_CONFIRM_
   return finiteNumber(result.shared_peak_mib) <= confirmMib;
 }
 
+export function rowRole(result: WinnerPolicyResult): "candidate" | "raw_control" | "fair_control" | "diagnostic" {
+  const fairTarget = typeof result.fair_control_target_id === "string" ? result.fair_control_target_id.trim() : "";
+  const explicit = typeof result.row_role === "string" ? result.row_role : "";
+  // fair_control requires a declared target candidate; undeclared matched rows
+  // (including legacy rows that predate the target field) are diagnostics.
+  if (explicit === "fair_control") return fairTarget ? "fair_control" : "diagnostic";
+  if (explicit === "candidate" || explicit === "raw_control" || explicit === "diagnostic") {
+    return explicit;
+  }
+  if (result.control_kind === "vanilla") return "raw_control";
+  if (result.control_kind === "vanilla-matched") return fairTarget ? "fair_control" : "diagnostic";
+  if (result.control_kind === "vanilla-adjacent" || result.control_kind) return "diagnostic";
+  if (result.workload_kind && result.workload_kind !== "baseline") return "diagnostic";
+  return "candidate";
+}
+
 export function isWinnerEligible(result: WinnerPolicyResult): boolean {
-  return !result.control_kind && (!result.workload_kind || result.workload_kind === "baseline");
+  return rowRole(result) === "candidate";
+}
+
+export function measurementConfidence(result: WinnerPolicyResult): string {
+  return typeof result.measurement_confidence === "string"
+    ? result.measurement_confidence.trim().toLowerCase()
+    : "";
+}
+
+export function decodeUsability(result: WinnerPolicyResult): string {
+  return typeof result.decode_usability === "string"
+    ? result.decode_usability.trim().toLowerCase()
+    : "";
+}
+
+export function isUsabilityWinnerEligible(result: WinnerPolicyResult): boolean {
+  const usability = decodeUsability(result);
+  return usability === ""
+    || usability === "slow"
+    || usability === "chat"
+    || usability === "fast-chat"
+    || usability === "coding-agent"
+    || usability === "ultra-fast";
+}
+
+export function isNormalWinnerEligible(result: WinnerPolicyResult): boolean {
+  if (!isWinnerEligible(result)) return false;
+  if (!isUsabilityWinnerEligible(result)) return false;
+  const confidence = measurementConfidence(result);
+  return confidence === "" || confidence === "reliable" || confidence === "noisy";
+}
+
+export function isLimitedWinnerFallbackEligible(result: WinnerPolicyResult): boolean {
+  return isWinnerEligible(result) && isUsabilityWinnerEligible(result) && measurementConfidence(result) === "limited";
 }
 
 export function computeAnchors(results: WinnerPolicyResult[]): WinnerPolicyAnchors {
-  const ok = results.filter((r) => r.ok && isWinnerEligible(r));
+  const ok = results.filter((r) => r.ok && isNormalWinnerEligible(r));
   const evalMax = Math.max(1, ...ok.map((r) => finiteNumber(r.eval_tps)));
   const effs = ok
     .filter((r) => finiteNumber(r.gpu_power_peak_w) > 0)
@@ -164,25 +217,41 @@ export function groupWinners<T extends WinnerPolicyResult>(
   options: WinnerPolicyOptions = {},
 ): Record<string, WinnerWithMeta<T>> {
   const byModel: Record<string, WinnerWithMeta<T>> = {};
-  const fallbacks: Record<string, WinnerWithMeta<T>> = {};
+  const normalFallbacks: Record<string, WinnerWithMeta<T>> = {};
+  const limitedByModel: Record<string, WinnerWithMeta<T>> = {};
+  const limitedFallbacks: Record<string, WinnerWithMeta<T>> = {};
 
   for (const result of results) {
     if (!result.ok || !isWinnerEligible(result)) continue;
     const model = String(result.model ?? result.id ?? "");
     if (!model) continue;
 
+    const normalEligible = isNormalWinnerEligible(result);
+    const limitedEligible = isLimitedWinnerFallbackEligible(result);
+    if (!normalEligible && !limitedEligible) continue;
+
     const score = winnerScore(result, profile, options);
-    if (score > -Infinity && isBetterWinner(result, byModel[model], profile, options)) {
+    if (normalEligible && score > -Infinity && isBetterWinner(result, byModel[model], profile, options)) {
       byModel[model] = { ...result, _score: score };
+    } else if (limitedEligible && score > -Infinity && isBetterWinner(result, limitedByModel[model], profile, options)) {
+      limitedByModel[model] = { ...result, _score: score };
     }
 
     const speedScore = winnerScore(result, "speed", options);
-    if (isBetterWinner(result, fallbacks[model], "speed", options)) {
-      fallbacks[model] = { ...result, _score: speedScore };
+    if (normalEligible && isBetterWinner(result, normalFallbacks[model], "speed", options)) {
+      normalFallbacks[model] = { ...result, _score: speedScore };
+    } else if (limitedEligible && isBetterWinner(result, limitedFallbacks[model], "speed", options)) {
+      limitedFallbacks[model] = { ...result, _score: speedScore };
     }
   }
 
-  for (const [model, fallback] of Object.entries(fallbacks)) {
+  for (const [model, fallback] of Object.entries(normalFallbacks)) {
+    if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
+  }
+  for (const [model, fallback] of Object.entries(limitedByModel)) {
+    if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
+  }
+  for (const [model, fallback] of Object.entries(limitedFallbacks)) {
     if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
   }
   return byModel;
@@ -194,7 +263,13 @@ export function createReportWinnerPolicySource(): string {
     ctxValue,
     kvQualityValue,
     isSafe,
+    rowRole,
     isWinnerEligible,
+    measurementConfidence,
+    decodeUsability,
+    isUsabilityWinnerEligible,
+    isNormalWinnerEligible,
+    isLimitedWinnerFallbackEligible,
     computeAnchors,
     winnerScore,
     lowerMemoryTieBreak,

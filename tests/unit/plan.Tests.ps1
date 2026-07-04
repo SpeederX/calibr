@@ -99,7 +99,7 @@ Describe "Adaptive offload adapter" {
             Save-OffloadCalibration -CalibrationId "abc123" `
                 -Result @{ calibrated = $true; probes = @(@{ requested_layers = 20 }) } `
                 -Meta @{ path = "model.gguf"; size_mib = 5000 } `
-                -Config @{ llama_server_exe = "llama-server"; hardware = @{ gpu_name = "GPU"; vram_total_mib = 8192; vram_safety_budget_mib = 7782 } } `
+                -Config @{ llama_server_exe = "llama-server"; hardware = @{ gpu_name = "GPU"; vram_total_mib = 8192; vram_budget_mib = 8006; vram_budget_source = "nvidia_fb_reserved" } } `
                 -BaseArgs "--parallel 1" -ContextSize 16384 -KvType "q8_0"
             $record = Get-Content (Join-Path $tmp "abc123.json") -Raw | ConvertFrom-Json
             Assert-Equal "abc123" $record.calibration_id
@@ -123,7 +123,7 @@ Describe "Adaptive offload adapter" {
             Save-OffloadCalibration -CalibrationId "cached" `
                 -Result @{ calibrated = $true; baseline_vram_mib = 500; verified_fit_layers = 28 } `
                 -Meta @{ path = "model.gguf"; size_mib = 5000 } `
-                -Config @{ llama_server_exe = "llama-server"; hardware = @{ gpu_name = "GPU"; vram_total_mib = 8192; vram_safety_budget_mib = 7782 } } `
+                -Config @{ llama_server_exe = "llama-server"; hardware = @{ gpu_name = "GPU"; vram_total_mib = 8192; vram_budget_mib = 8006; vram_budget_source = "nvidia_fb_reserved" } } `
                 -BaseArgs "--parallel 1" -ContextSize 16384 -KvType "q8_0"
 
             $hit = Get-CachedOffloadCalibration -CalibrationId "cached" -Config $cfg -CurrentBaselineMib 520
@@ -176,21 +176,38 @@ Describe "Plan workload identity" {
             -extraArgs "--ctx-size 16384" -label "ctx=16384_kv=q8_0" -idx 1
         Assert-Equal "Model_Q4_K_M__ctx_16384_kv_q8_0" $item.id
         Assert-Equal "baseline" $item.workload_kind
+        Assert-Equal "candidate" $item.row_role
     }
 
     It "marks a vanilla llama.cpp control without tuning arguments" {
         $item = New-PlanItem -meta (_meta) -sweep "context" -level "middle" `
             -extraArgs "" -label "vanilla_llama_cpp" -idx 1 -ControlKind "vanilla"
         Assert-Equal "vanilla" $item.control_kind
+        Assert-Equal "raw_control" $item.row_role
         Assert-Equal "" $item.extra_args
     }
 
-    It "marks matched vanilla baselines as controls" {
+    It "marks matched vanilla baselines with a declared target as fair controls" {
+        $item = New-PlanItem -meta (_meta) -sweep "context" -level "middle" `
+            -extraArgs "--ctx-size 131072 --parallel 1" -label "llama_cpp_matched_ctx=131072_parallel1" `
+            -idx 1 -ControlKind "vanilla-matched" `
+            -FairControlTargetId "Model_Q4_K_M__ctx_131072_kv_q8_0" `
+            -FairControlMatchedDims @('ctx', 'parallel') `
+            -FairControlReason "anchor context plus single-slot parallelism"
+        Assert-Equal "vanilla-matched" $item.control_kind
+        Assert-Equal "fair_control" $item.row_role
+        Assert-Equal "--ctx-size 131072 --parallel 1" $item.extra_args
+        Assert-Equal "Model_Q4_K_M__ctx_131072_kv_q8_0" $item.fair_control_target_id
+        Assert-Equal 2 $item.fair_control_matched_dims.Count
+        Assert-Equal "ctx" $item.fair_control_matched_dims[0]
+    }
+
+    It "demotes matched vanilla baselines without a declared target to diagnostic" {
         $item = New-PlanItem -meta (_meta) -sweep "context" -level "middle" `
             -extraArgs "--ctx-size 131072 --parallel 1" -label "llama_cpp_matched_ctx=131072_parallel1" `
             -idx 1 -ControlKind "vanilla-matched"
         Assert-Equal "vanilla-matched" $item.control_kind
-        Assert-Equal "--ctx-size 131072 --parallel 1" $item.extra_args
+        Assert-Equal "diagnostic" $item.row_role
     }
 
     It "links a conditional KV rescue to its same-context primary config" {

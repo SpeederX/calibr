@@ -15,7 +15,7 @@ export interface OffloadCalibrationPayload {
   kvType: string;
   timeoutMs: number;
   vramTotalMib: number;
-  safetyFraction: number;
+  vramBudgetMib: number;
   sharedConfirmMib?: number;
   metadata: GgufWeightMetadata;
   planning?: {
@@ -34,7 +34,7 @@ export interface OffloadCalibrationResult {
   calibrated: boolean;
   block_count: number;
   baseline_vram_mib: number | null;
-  safe_cap_mib: number;
+  vram_budget_cap_mib: number;
   available_mib: number;
   structural_estimate_layers: number;
   predicted_fit_layers: number;
@@ -112,12 +112,12 @@ async function freePort(): Promise<number> {
 }
 
 function failedResult(payload: OffloadCalibrationPayload, reason: string, baseline: number | null, structural = 0): OffloadCalibrationResult {
-  const safeCap = Math.max(0, Math.floor(payload.vramTotalMib * payload.safetyFraction));
+  const budgetCap = Math.max(0, Math.floor(payload.vramBudgetMib));
   return {
     mode: "fallback", calibrated: false,
     block_count: Math.max(0, Math.trunc(payload.metadata.gguf_block_count ?? 0)),
-    baseline_vram_mib: baseline, safe_cap_mib: safeCap,
-    available_mib: Math.max(0, safeCap - (baseline ?? 0)),
+    baseline_vram_mib: baseline, vram_budget_cap_mib: budgetCap,
+    available_mib: Math.max(0, budgetCap - (baseline ?? 0)),
     structural_estimate_layers: structural, predicted_fit_layers: structural,
     verified_fit_layers: null, first_spill_layers: null,
     benchmark_layers: [], probe_count: 0, probes: [], reason,
@@ -132,8 +132,8 @@ export async function calibrateOffload(
   if (blockCount === 0) return failedResult(payload, "GGUF block count unavailable", null);
   const baselineSample = await (deps.collectBaseline ?? (() => collectMetricSample(0, "nvidia-smi", () => new Date(), true)))();
   const baseline = Number.isFinite(baselineSample.gpu_mem_mib) ? Math.max(0, baselineSample.gpu_mem_mib) : null;
-  const safeCap = Math.max(0, Math.floor(payload.vramTotalMib * payload.safetyFraction));
-  const available = Math.max(0, safeCap - (baseline ?? 0));
+  const budgetCap = Math.max(0, Math.floor(payload.vramBudgetMib));
+  const available = Math.max(0, budgetCap - (baseline ?? 0));
   const mmprojMib = payload.mmprojPath ? Math.max(0, payload.mmprojMib ?? 0) : 0;
   const structural = estimateInitialOffload(payload.metadata, {
     availableMib: available,
@@ -148,7 +148,7 @@ export async function calibrateOffload(
   const runProbe = deps.runProbe ?? runLoadProbe;
   const findPort = deps.findPort ?? freePort;
   let cliff = estimateOffloadCliff({
-    blockCount, safeCapMib: safeCap, initialEstimate: structural.estimatedLayers,
+    blockCount, vramBudgetCapMib: budgetCap, initialEstimate: structural.estimatedLayers,
     probes: observations, maxProbeCount,
   });
 
@@ -167,7 +167,7 @@ export async function calibrateOffload(
       timeoutMs: payload.timeoutMs,
       requestedLayers: requested,
       vramTotalMib: payload.vramTotalMib,
-      safetyFraction: payload.safetyFraction,
+      vramBudgetMib: payload.vramBudgetMib,
       sharedConfirmMib: payload.sharedConfirmMib,
       stableSampleCount: payload.planning?.stableSampleCount,
       stableToleranceMib: payload.planning?.stableToleranceMib,
@@ -183,7 +183,7 @@ export async function calibrateOffload(
     probes.push(result);
     observations.push(result);
     cliff = estimateOffloadCliff({
-      blockCount, safeCapMib: safeCap, initialEstimate: structural.estimatedLayers,
+      blockCount, vramBudgetCapMib: budgetCap, initialEstimate: structural.estimatedLayers,
       probes: observations, maxProbeCount,
     });
   }
@@ -192,17 +192,17 @@ export async function calibrateOffload(
   if (verified === blockCount) {
     return {
       mode: "context", calibrated: true, block_count: blockCount,
-      baseline_vram_mib: baseline, safe_cap_mib: safeCap, available_mib: available,
+      baseline_vram_mib: baseline, vram_budget_cap_mib: budgetCap, available_mib: available,
       structural_estimate_layers: structural.estimatedLayers,
       predicted_fit_layers: cliff.predicted_fit_layers,
       verified_fit_layers: verified, first_spill_layers: cliff.first_spill_layers,
       benchmark_layers: [], probe_count: probes.length, probes,
-      reason: "full model offload verified under safe cap",
+      reason: "full model offload verified under VRAM budget",
     };
   }
   if (verified === null) {
     return {
-      ...failedResult(payload, "no safe GPU-layer probe was verified", baseline, structural.estimatedLayers),
+      ...failedResult(payload, "no VRAM-budget GPU-layer probe was verified", baseline, structural.estimatedLayers),
       predicted_fit_layers: cliff.predicted_fit_layers,
       first_spill_layers: cliff.first_spill_layers,
       probe_count: probes.length,
@@ -211,7 +211,7 @@ export async function calibrateOffload(
   }
   return {
     mode: "offload", calibrated: true, block_count: blockCount,
-    baseline_vram_mib: baseline, safe_cap_mib: safeCap, available_mib: available,
+    baseline_vram_mib: baseline, vram_budget_cap_mib: budgetCap, available_mib: available,
     structural_estimate_layers: structural.estimatedLayers,
     predicted_fit_layers: cliff.predicted_fit_layers,
     verified_fit_layers: verified, first_spill_layers: cliff.first_spill_layers,

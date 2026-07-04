@@ -78,13 +78,20 @@ function Invoke-Init {
     }
 
     if ($hw.vram_total_mib) {
-        $budget = [int]($hw.vram_total_mib * $cfg.hardware.vram_safety_budget_pct)
-        Write-Host "  VRAM safety budget: $budget MiB ($(($cfg.hardware.vram_safety_budget_pct * 100).ToString('F0'))% of total)"
+        if ($hw.vram_driver_usable_mib) {
+            $reservedLabel = if ($null -ne $hw.fb_reserved_mib) { ", reserved $($hw.fb_reserved_mib) MiB" } else { "" }
+            Write-Host "  VRAM budget: $($hw.vram_driver_usable_mib) MiB (driver usable FB; total $($hw.vram_total_mib) MiB$reservedLabel)" -ForegroundColor Green
+        } else {
+            Write-Host "  VRAM budget: $($hw.vram_total_mib) MiB (physical total fallback)" -ForegroundColor Yellow
+        }
     }
 
     $override.hardware = @{
         vram_total_mib         = $hw.vram_total_mib
-        vram_safety_budget_mib = if ($hw.vram_total_mib) { [int]($hw.vram_total_mib * $cfg.hardware.vram_safety_budget_pct) } else { $null }
+        vram_budget_mib        = if ($hw.vram_driver_usable_mib) { $hw.vram_driver_usable_mib } else { $hw.vram_total_mib }
+        vram_driver_usable_mib = $hw.vram_driver_usable_mib
+        vram_budget_source     = if ($hw.vram_driver_usable_mib) { "nvidia_fb_reserved" } elseif ($hw.vram_total_mib) { "physical_total_fallback" } else { $null }
+        fb_reserved_mib        = $hw.fb_reserved_mib
         gpu_name               = $hw.gpu_name
         gpu_compute_cap        = $hw.gpu_compute_cap
         gpu_backend_hint       = $hw.gpu_backend_hint
@@ -188,7 +195,10 @@ function Invoke-Init {
     $out.hardware = @{
         auto_detect            = $false
         vram_total_mib         = $override.hardware.vram_total_mib
-        vram_safety_budget_mib = $override.hardware.vram_safety_budget_mib
+        vram_budget_mib        = $override.hardware.vram_budget_mib
+        vram_driver_usable_mib = $override.hardware.vram_driver_usable_mib
+        vram_budget_source     = $override.hardware.vram_budget_source
+        fb_reserved_mib        = $override.hardware.fb_reserved_mib
         gpu_name               = $override.hardware.gpu_name
         gpu_compute_cap        = $override.hardware.gpu_compute_cap
         gpu_backend_hint       = $override.hardware.gpu_backend_hint
@@ -368,7 +378,7 @@ function Invoke-Status {
     Write-Host "Config:"
     Write-Host "  llama_server_exe = $($cfg.llama_server_exe)"
     Write-Host "  scan_paths       = $($cfg.scan_paths -join ', ')"
-    Write-Host "  vram_budget      = $($cfg.hardware.vram_safety_budget_mib) / $($cfg.hardware.vram_total_mib) MiB"
+    Write-Host "  vram_budget      = $($cfg.hardware.vram_budget_mib) / $($cfg.hardware.vram_total_mib) MiB ($($cfg.hardware.vram_budget_source))"
     $catN = if (Test-Path $CALIBR_CATALOG) { (Get-Content $CALIBR_CATALOG -Raw | ConvertFrom-Json).Count } else { 0 }
     $planN = if (Test-Path $CALIBR_PLAN) { (Get-Content $CALIBR_PLAN -Raw | ConvertFrom-Json).Count } else { 0 }
     $resN = (Get-ChildItem $CALIBR_RESULTS_DIR -Filter "*.json" -ErrorAction SilentlyContinue).Count
@@ -611,7 +621,7 @@ function Invoke-Help {
             Examples = @(
                 "calibr config list"
                 "calibr config get hardware.vram_total_mib"
-                "calibr config set hardware.vram_safety_budget_pct 0.92"
+                "calibr config set hardware.vram_budget_mib 8006"
                 "calibr config set scan_paths 'D:\models,E:\cache'"
                 "calibr config unset llama_server_exe"
                 "calibr config detect llama_server_exe"

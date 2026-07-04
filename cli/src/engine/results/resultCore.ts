@@ -1,4 +1,5 @@
 import { deriveMemoryPolicies } from "../bench/memoryPolicy.js";
+import { inferRowRole, type RowRole } from "../rowRole.js";
 
 export interface BenchItem {
   id?: string;
@@ -10,6 +11,10 @@ export interface BenchItem {
   sweep?: string;
   workload_kind?: "baseline" | "prefill" | "kv-fill";
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
+  row_role?: RowRole | string | null;
+  fair_control_target_id?: string | null;
+  fair_control_matched_dims?: string[] | null;
+  fair_control_reason?: string | null;
   prefill_target_tokens?: number;
   kv_fill_target_tokens?: number;
   reasoning_mode?: string | null;
@@ -28,18 +33,32 @@ export interface BenchItem {
   predicted_n_cpu_moe?: number | null;
   verified_n_cpu_moe?: number | null;
   first_spill_n_cpu_moe?: number | null;
+  dynamic_plan_reason?: string | null;
   model_path?: string;
   mmproj_path?: string | null;
   extra_args?: string;
+  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_policy_reason?: string | null;
+  nommap_required_mib?: number | null;
+  ram_available_before_load_mib?: number | null;
+  mmap_rescue_reason?: string | null;
+  mmap_rescue_alloc_bytes?: number | null;
+  mmap_original_extra_args?: string | null;
 }
 
 export interface BenchConfig {
   llama_server_exe?: string;
   hardware?: {
     vram_total_mib?: number | null;
+    vram_budget_mib?: number | null;
+    vram_driver_usable_mib?: number | null;
+    vram_budget_source?: string | null;
+    fb_reserved_mib?: number | null;
   };
   wddm_detection?: {
     shared_delta_confirm_mib?: number | null;
+    shared_minor_upper_mib?: number | null;
+    shared_pressure_upper_mib?: number | null;
     vram_saturation_threshold?: number | null;
   };
   preferences?: {
@@ -118,7 +137,19 @@ export interface BenchRun {
   cpu_util_avg_pct?: number | null;
   ram_baseline_mib?: number | null;
   ram_used_peak_mib?: number | null;
+  process_working_set_peak_mib?: number | null;
+  process_private_bytes_peak_mib?: number | null;
+  process_virtual_bytes_peak_mib?: number | null;
+  process_disk_read_bytes_delta?: number | null;
+  process_disk_read_peak_mb_s?: number | null;
   disk_read_peak_mb_s?: number | null;
+  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_policy_reason?: string | null;
+  nommap_required_mib?: number | null;
+  ram_available_before_load_mib?: number | null;
+  mmap_rescue_reason?: string | null;
+  mmap_rescue_alloc_bytes?: number | null;
+  mmap_original_extra_args?: string | null;
   telemetry?: BenchTelemetryPoint[];
   failure?: import("../bench/failurePolicy.js").RuntimeFailure | null;
 }
@@ -141,6 +172,9 @@ export interface BenchTelemetryPoint {
   vram_total_mib: number;
   vram_run_mib: number;
   ram_used_mib: number;
+  process_working_set_mib?: number | null;
+  process_private_bytes_mib?: number | null;
+  process_disk_read_mb_s?: number | null;
   shared_mib: number;
   gpu_util_pct: number | null;
   cpu_util_pct: number | null;
@@ -153,7 +187,7 @@ export interface ResultCoreSession {
   llama_server_version?: string;
 }
 
-export const METRIC_SCHEMA_VERSION = 5;
+export const METRIC_SCHEMA_VERSION = 7;
 
 export const METRIC_GLOSSARY = {
   load_ms: "Process start to /v1/models readiness; model load plus backend initialization.",
@@ -177,6 +211,11 @@ export const METRIC_GLOSSARY = {
   vram_peak_mib: "Peak system dedicated VRAM observed during the run.",
   shared_peak_mib: "Peak shared/spill GPU memory above the pre-run baseline.",
   ram_used_peak_mib: "Peak reduction in available system RAM relative to the pre-run baseline.",
+  process_working_set_peak_mib: "Peak physical RAM resident in the llama-server process.",
+  process_private_bytes_peak_mib: "Peak private/committed memory attributed to the llama-server process.",
+  process_virtual_bytes_peak_mib: "Peak virtual address space used by the llama-server process.",
+  process_disk_read_bytes_delta: "Approximate bytes read from disk by the llama-server process during the run.",
+  process_disk_read_peak_mb_s: "Peak process-level disk read rate observed for llama-server.",
   gpu_util_avg_pct: "Average GPU utilization across collected samples.",
   cpu_util_avg_pct: "Average total CPU utilization across collected samples.",
   gpu_energy_wh: "Estimated GPU-board energy used during the measured run, integrated from sampled power over elapsed time.",
@@ -230,6 +269,30 @@ function max(values: Array<number | null | undefined>): number {
 
 function roundOrNull(value: number | null, digits: number): number | null {
   return value === null ? null : round(value, digits);
+}
+
+function inferCapabilityParamsB(result: Record<string, unknown>): number | null {
+  const haystack = [
+    result.model,
+    result.series,
+    result.variant,
+    result.label,
+    result.model_path,
+  ].map((value) => String(value ?? "")).join(" ");
+  const matches = [...haystack.matchAll(/(\d+(?:\.\d+)?)\s*B\b/gi)]
+    .map((match) => Number.parseFloat(match[1]))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  return matches.length > 0 ? Math.max(...matches) : null;
+}
+
+function capabilityClass(paramsB: number | null): "micro" | "small" | "medium" | "large" | "xlarge" | "frontier" | "unknown" {
+  if (paramsB === null) return "unknown";
+  if (paramsB < 3) return "micro";
+  if (paramsB < 7) return "small";
+  if (paramsB < 14) return "medium";
+  if (paramsB < 35) return "large";
+  if (paramsB < 70) return "xlarge";
+  return "frontier";
 }
 
 export function inferFitStatus(status: string | null | undefined, ok: boolean, sharedPeakMib: number, sharedConfirmMib = 500): string | null | undefined {
@@ -320,7 +383,9 @@ export function getFailureReason(result: Record<string, unknown>, _sharedConfirm
   if (result.ok === true) return null;
   const structured = result.failure as { cause?: unknown } | null | undefined;
   if (typeof structured?.cause === "string") return structured.cause;
-  if (String(result.error ?? "").startsWith("llama.cpp compatibility check failed:")) return "unsupported_argument";
+  const error = String(result.error ?? "");
+  if (error.startsWith("llama.cpp compatibility check failed:")) return "unsupported_argument";
+  if (/GGML_ASSERT|ggml assertion|assertion.*failed/i.test(error)) return "engine_assert";
   if (result.unsupported_architecture) return "unsupported_architecture";
   if (result.fit_status === "failed_but_running") return "load_oom";
   if (result.ready === false) return "load_process_exit";
@@ -391,6 +456,14 @@ export function runStats(result: Record<string, unknown>): {
 export function buildReportRows(
   results: Array<Record<string, unknown>>,
   vramTotalMib: number,
+  options: {
+    vramBudgetMib?: number | null;
+    vramDriverUsableMib?: number | null;
+    vramBudgetSource?: string | null;
+    sharedThresholdMib?: number | null;
+    sharedMinorUpperMib?: number | null;
+    sharedPressureUpperMib?: number | null;
+  } = {},
 ): Array<Record<string, unknown>> {
   const coldByModel = new Map<string, { disk: number; loadMs: number | null }>();
   const ordered = [...results].sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")));
@@ -402,12 +475,23 @@ export function buildReportRows(
     if (!current || disk > current.disk) coldByModel.set(model, { disk, loadMs });
   }
 
-  const memoryPolicies = deriveMemoryPolicies(results, vramTotalMib);
+  const memoryPolicies = deriveMemoryPolicies(results, vramTotalMib, {
+    vramBudgetMib: options.vramBudgetMib ?? null,
+    vramDriverUsableMib: options.vramDriverUsableMib ?? null,
+    vramBudgetSource: options.vramBudgetSource ?? null,
+    sharedThresholdMib: options.sharedThresholdMib ?? undefined,
+    sharedMinorUpperMib: options.sharedMinorUpperMib ?? undefined,
+    sharedPressureUpperMib: options.sharedPressureUpperMib ?? undefined,
+  });
   return results.map((result) => {
     const cold = coldByModel.get(String(result.model ?? ""));
+    const paramsB = inferCapabilityParamsB(result);
     return {
       ...result,
       metric_schema_version: num(result.metric_schema_version) ?? METRIC_SCHEMA_VERSION,
+      capability_params_b: roundOrNull(paramsB, 3),
+      capability_class: capabilityClass(paramsB),
+      row_role: inferRowRole(result),
       failure_reason: result.failure_reason ?? null,
       unsupported_architecture: result.unsupported_architecture ?? null,
       ready: result.ready ?? null,
@@ -442,6 +526,11 @@ export function buildReportRows(
       cpu_util_avg_pct: num(result.cpu_util_avg_pct),
       ram_used_peak_mib: num(result.ram_used_peak_mib),
       ram_baseline_mib: num(result.ram_baseline_mib),
+      process_working_set_peak_mib: num(result.process_working_set_peak_mib),
+      process_private_bytes_peak_mib: num(result.process_private_bytes_peak_mib),
+      process_virtual_bytes_peak_mib: num(result.process_virtual_bytes_peak_mib),
+      process_disk_read_bytes_delta: num(result.process_disk_read_bytes_delta),
+      process_disk_read_peak_mb_s: num(result.process_disk_read_peak_mb_s),
       disk_read_peak_mb_s: num(result.disk_read_peak_mb_s),
       vram_baseline_mib: num(result.vram_baseline_mib),
       vram_baseline_pct: num(result.vram_baseline_pct),
@@ -477,6 +566,9 @@ export function aggregateBenchResult(payload: {
   const vramTotalPeakMed = int(median(runs.map((r) => num(r.vram_total_peak_mib) ?? num(r.vram_peak_mib))));
   const vramProcessPeakMed = median(runs.map((r) => num(r.vram_process_peak_mib)));
   const vramExternalPeakMed = median(runs.map((r) => num(r.vram_external_peak_mib)));
+  const processWorkingSetPeakMed = median(runs.map((r) => num(r.process_working_set_peak_mib)));
+  const processPrivateBytesPeakMed = median(runs.map((r) => num(r.process_private_bytes_peak_mib)));
+  const processVirtualBytesPeakMed = median(runs.map((r) => num(r.process_virtual_bytes_peak_mib)));
   const vramBaselineMed = median(runs.map((r) => num(r.vram_baseline_mib) ?? num(r.vram_before_mib)));
   const vramBaselinePctMed = median(runs.map((r) => num(r.vram_baseline_pct)));
   const sharedPeakMed = int(median(runs.map((r) => num(r.shared_peak_mib))));
@@ -498,7 +590,7 @@ export function aggregateBenchResult(payload: {
   const satRatio = vramTotal > 0 ? round(vramPeakMed / vramTotal, 3) : 0;
   const extraArgs = item.extra_args ?? "";
 
-  return {
+  const result = {
     metric_schema_version: METRIC_SCHEMA_VERSION,
     id: item.id,
     label: item.label,
@@ -509,6 +601,10 @@ export function aggregateBenchResult(payload: {
     sweep: item.sweep,
     workload_kind: item.workload_kind ?? "baseline",
     control_kind: item.control_kind ?? null,
+    row_role: inferRowRole(item),
+    fair_control_target_id: item.fair_control_target_id ?? null,
+    fair_control_matched_dims: item.fair_control_matched_dims ?? null,
+    fair_control_reason: item.fair_control_reason ?? null,
     prefill_target_tokens: int(item.prefill_target_tokens),
     kv_fill_target_tokens: int(item.kv_fill_target_tokens),
     reasoning_mode: item.reasoning_mode,
@@ -527,6 +623,7 @@ export function aggregateBenchResult(payload: {
     predicted_n_cpu_moe: item.predicted_n_cpu_moe,
     verified_n_cpu_moe: item.verified_n_cpu_moe,
     first_spill_n_cpu_moe: item.first_spill_n_cpu_moe,
+    dynamic_plan_reason: item.dynamic_plan_reason ?? null,
     timestamp: first.timestamp,
     run_started_at: runStartedAt,
     run_ended_at: runEndedAt,
@@ -537,6 +634,13 @@ export function aggregateBenchResult(payload: {
     model_path: item.model_path,
     mmproj_path: item.mmproj_path,
     extra_args: item.extra_args,
+    mmap_mode: item.mmap_mode ?? first.mmap_mode ?? null,
+    mmap_policy_reason: item.mmap_policy_reason ?? first.mmap_policy_reason ?? null,
+    nommap_required_mib: item.nommap_required_mib ?? first.nommap_required_mib ?? null,
+    ram_available_before_load_mib: item.ram_available_before_load_mib ?? first.ram_available_before_load_mib ?? null,
+    mmap_rescue_reason: item.mmap_rescue_reason ?? first.mmap_rescue_reason ?? null,
+    mmap_rescue_alloc_bytes: item.mmap_rescue_alloc_bytes ?? first.mmap_rescue_alloc_bytes ?? null,
+    mmap_original_extra_args: item.mmap_original_extra_args ?? first.mmap_original_extra_args ?? null,
     requested_context_size: argInt(extraArgs, ["--ctx-size", "-c"]),
     requested_cache_type_k: argValue(extraArgs, ["--cache-type-k", "-ctk"]),
     requested_cache_type_v: argValue(extraArgs, ["--cache-type-v", "-ctv"]),
@@ -607,6 +711,11 @@ export function aggregateBenchResult(payload: {
     gpu_temp_peak_c: int(max(runs.map((r) => num(r.gpu_temp_peak_c)))),
     ram_baseline_mib: first.ram_baseline_mib,
     ram_used_peak_mib: int(max(runs.map((r) => num(r.ram_used_peak_mib)))),
+    process_working_set_peak_mib: roundOrNull(processWorkingSetPeakMed, 0),
+    process_private_bytes_peak_mib: roundOrNull(processPrivateBytesPeakMed, 0),
+    process_virtual_bytes_peak_mib: roundOrNull(processVirtualBytesPeakMed, 0),
+    process_disk_read_bytes_delta: int(max(runs.map((r) => num(r.process_disk_read_bytes_delta)))),
+    process_disk_read_peak_mb_s: round(max(runs.map((r) => num(r.process_disk_read_peak_mb_s))), 1),
     disk_read_peak_mb_s: round(max(runs.map((r) => num(r.disk_read_peak_mb_s))), 1),
     wddm_vram_saturation: satRatio,
     wddm_flag_high_vram: satRatio > satThreshold,
@@ -618,5 +727,17 @@ export function aggregateBenchResult(payload: {
     llama_server_version: payload.session?.llama_server_version || "unknown",
     llama_server_exe: cfg.llama_server_exe || "",
     runs,
+  };
+  const policy = deriveMemoryPolicies([result], vramTotal, {
+    vramBudgetMib: cfg.hardware?.vram_budget_mib ?? null,
+    vramDriverUsableMib: cfg.hardware?.vram_driver_usable_mib ?? null,
+    vramBudgetSource: cfg.hardware?.vram_budget_source ?? null,
+    sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? undefined,
+    sharedMinorUpperMib: cfg.wddm_detection?.shared_minor_upper_mib ?? undefined,
+    sharedPressureUpperMib: cfg.wddm_detection?.shared_pressure_upper_mib ?? undefined,
+  }).get(String(result.id ?? ""));
+  return {
+    ...result,
+    ...(policy ?? {}),
   };
 }

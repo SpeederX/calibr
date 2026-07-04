@@ -64,6 +64,61 @@ function Get-CompatibleContextCandidateKv {
     }
 }
 
+function Test-MultiShardGguf {
+    param($Meta)
+    $path = [string]$Meta.path
+    if (-not $path) { return $false }
+    $name = [System.IO.Path]::GetFileName($path)
+    if ($name -match '-\d{5}-of-\d{5}\.gguf$') { return $true }
+    return $false
+}
+
+function Get-SystemRamAvailableMib {
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        return [int]([math]::Round($os.FreePhysicalMemory / 1024))
+    } catch {
+        return 0
+    }
+}
+
+function Remove-PlanFlag {
+    param([string]$Args, [string]$Flag)
+    if (-not $Args) { return "" }
+    $tokens = @($Args -split '\s+' | Where-Object { $_ -and $_ -ne $Flag })
+    return ($tokens -join ' ')
+}
+
+function Get-ModelPlanBaseArgs {
+    param($Meta, [string]$BaseArgs, [int]$RamAvailableBeforeLoadMib = 0, [int]$VramDriverUsableMib = 0)
+    $resolved = [string]$BaseArgs
+    $need = 0
+    if ($null -ne $Meta.size_mib) { $need += [int]$Meta.size_mib }
+    if ($null -ne $Meta.mmproj_mib) { $need += [int]$Meta.mmproj_mib }
+    $plausibleSplitMemoryMib = [math]::Max(0, $RamAvailableBeforeLoadMib) + [math]::Max(0, $VramDriverUsableMib)
+    $hasNoMmap = $resolved -match '(^|\s)--no-mmap(\s|$)'
+    $mode = if ($hasNoMmap) { 'no-mmap' } else { 'mmap-chosen' }
+    $reason = if ($hasNoMmap) { 'model_size_within_plausible_ram_vram_before_load' } else { 'base_args_allow_mmap' }
+    # --no-mmap asks llama.cpp to allocate model storage eagerly instead of
+    # leaving it file-backed. For GPU/MoE runs the resident load can split
+    # across host RAM and VRAM, so RAM-only gating is too conservative.
+    # Only skip no-mmap when the model files exceed the plausible RAM+VRAM
+    # envelope; ambiguous cases still try no-mmap and are rescued at bench
+    # time if the observed load error is a host allocation OOM.
+    if ($hasNoMmap -and $need -gt 0 -and $plausibleSplitMemoryMib -gt 0 -and $need -gt $plausibleSplitMemoryMib) {
+        $resolved = Remove-PlanFlag -Args $resolved -Flag '--no-mmap'
+        $mode = 'mmap-chosen'
+        $reason = 'model_size_exceeds_plausible_ram_vram_before_load'
+    }
+    return [pscustomobject]@{
+        args = $resolved.Trim()
+        mmap_mode = $mode
+        mmap_policy_reason = $reason
+        nommap_required_mib = $need
+        ram_available_before_load_mib = $RamAvailableBeforeLoadMib
+    }
+}
+
 function Get-CatalogLevelMap {
     # Builds {hf_file.ToLower() -> level} where level is the hardware preset
     # (low / middle / high / ultra) a curated model belongs to. The presets
@@ -199,6 +254,25 @@ function Get-WorkloadProfilesForContext {
     return @($profiles)
 }
 
+function Get-PlanRowRole {
+    param(
+        [string]$ControlKind = "",
+        [string]$WorkloadKind = "baseline",
+        [string]$FairControlTargetId = ""
+    )
+    if ($ControlKind -eq "vanilla") { return "raw_control" }
+    if ($ControlKind -eq "vanilla-matched") {
+        # A matched row is a fair_control only when it declares which candidate
+        # profile it compares against; otherwise it stays a diagnostic.
+        if ($FairControlTargetId) { return "fair_control" }
+        return "diagnostic"
+    }
+    if ($ControlKind -eq "vanilla-adjacent") { return "diagnostic" }
+    if ($ControlKind) { return "diagnostic" }
+    if ($WorkloadKind -and $WorkloadKind -ne "baseline") { return "diagnostic" }
+    return "candidate"
+}
+
 function New-PlanItem {
     param(
         $meta,
@@ -218,7 +292,11 @@ function New-PlanItem {
         $FitOffset = $null,
         [ValidateSet("", "kv_rescue")]
         [string]$ConditionalKind = "",
-        [string]$ConditionalSourceId = ""
+        [string]$ConditionalSourceId = "",
+        $MmapPolicy = $null,
+        [string]$FairControlTargetId = "",
+        [string[]]$FairControlMatchedDims = @(),
+        [string]$FairControlReason = ""
     )
     # IDs used to be 'T{idx:D3}_{model_variant}_{label}'. The idx prefix made
     # them NON-deterministic across plan regenerations: re-running discover
@@ -256,19 +334,30 @@ function New-PlanItem {
         gguf_architecture = $meta.gguf_architecture
         workload_kind = $WorkloadKind
         control_kind = $(if ($ControlKind) { $ControlKind } else { $null })
+        row_role = Get-PlanRowRole -ControlKind $ControlKind -WorkloadKind $WorkloadKind -FairControlTargetId $FairControlTargetId
         conditional_kind = $(if ($ConditionalKind) { $ConditionalKind } else { $null })
         conditional_source_id = $(if ($ConditionalSourceId) { $ConditionalSourceId } else { $null })
         prefill_target_tokens = $PrefillTokens
         kv_fill_target_tokens = $KvFillTokens
         label       = "$($meta.model) $($meta.variant) @ $identityLabel"
         extra_args  = $extraArgs
+        mmap_mode = if ($MmapPolicy -and $MmapPolicy.mmap_mode) { $MmapPolicy.mmap_mode } elseif ($extraArgs -match '(^|\s)--no-mmap(\s|$)') { 'no-mmap' } else { 'unknown' }
+        mmap_policy_reason = if ($MmapPolicy) { $MmapPolicy.mmap_policy_reason } else { $null }
+        nommap_required_mib = if ($MmapPolicy) { $MmapPolicy.nommap_required_mib } else { $null }
+        ram_available_before_load_mib = if ($MmapPolicy) { $MmapPolicy.ram_available_before_load_mib } else { $null }
     }
-    if ($Calibration -and $Calibration.calibrated) {
+    if ($ControlKind -eq "vanilla-matched") {
+        $item.fair_control_target_id = $(if ($FairControlTargetId) { $FairControlTargetId } else { $null })
+        $item.fair_control_matched_dims = $(if ($FairControlMatchedDims.Count -gt 0) { @($FairControlMatchedDims) } else { $null })
+        $item.fair_control_reason = $(if ($FairControlReason) { $FairControlReason } else { $null })
+    }
+    if ($Calibration -and ($Calibration.calibrated -or $Calibration.planning_mode)) {
         $item.planning_mode = if ($Calibration.planning_mode) { $Calibration.planning_mode } else { "adaptive-offload" }
         $item.calibration_id = $CalibrationId
         if ($item.planning_mode -eq "adaptive-moe") {
             $item.predicted_n_cpu_moe = $Calibration.predicted_n_cpu_moe
             $item.verified_n_cpu_moe = $Calibration.verified_n_cpu_moe
+            $item.structural_n_cpu_moe = $Calibration.structural_n_cpu_moe
             $item.first_spill_n_cpu_moe = $Calibration.first_spill_n_cpu_moe
         } else {
             $item.predicted_fit_layers = $Calibration.predicted_fit_layers
@@ -364,6 +453,7 @@ function Invoke-Plan {
     # session policy explicitly; direct raw plan calls derive it from
     # -ContextSizes. KV per size comes from the matching default, else q8_0.
     $ctxCandidates = $cfg.context_candidates
+    $ramAvailableBeforeLoadMib = Get-SystemRamAvailableMib
     $ctxOverride = @($PlanningPolicy.context_sizes | ForEach-Object { [int]$_ })
     if ($ctxOverride -and $ctxOverride.Count -gt 0) {
         $kvByCtx = @{}
@@ -386,6 +476,15 @@ function Invoke-Plan {
         Write-Host ("[planning] model {0}/{1}: {2} ({3})" -f `
             $planningModelIndex, $planningModelTotal, $m.model, $(if ($m.is_moe) { 'MoE' } else { 'dense' })) `
             -ForegroundColor Cyan
+        $vramDriverUsableMib = 0
+        if ($cfg.hardware -and $cfg.hardware.vram_driver_usable_mib) { $vramDriverUsableMib = [int]$cfg.hardware.vram_driver_usable_mib }
+        elseif ($cfg.hardware -and $cfg.hardware.vram_budget_mib) { $vramDriverUsableMib = [int]$cfg.hardware.vram_budget_mib }
+        $mmapPolicy = Get-ModelPlanBaseArgs -Meta $m -BaseArgs $base -RamAvailableBeforeLoadMib $ramAvailableBeforeLoadMib -VramDriverUsableMib $vramDriverUsableMib
+        $modelBase = [string]$mmapPolicy.args
+        if ($modelBase -ne $base) {
+            Write-Host ("  planning args adjusted: --no-mmap disabled ({0}; need {1} MiB, RAM avail {2} MiB)" -f `
+                $mmapPolicy.mmap_policy_reason, $mmapPolicy.nommap_required_mib, $mmapPolicy.ram_available_before_load_mib) -ForegroundColor DarkYellow
+        }
         $sweep = Get-SweepKind -meta $m -cfg $cfg
         $calibration = $null
         $calibrationId = ""
@@ -397,10 +496,10 @@ function Invoke-Plan {
             $probeCtx = if ($offloadSettings.context_size) { [int]$offloadSettings.context_size } else { 16384 }
             $probeKv = if ($offloadSettings.kv_type) { [string]$offloadSettings.kv_type } else { "q8_0" }
             $calibrationId = Get-OffloadCalibrationId `
-                -Meta $m -Config $cfg -BaseArgs $base -ContextSize $probeCtx -KvType $probeKv
+                -Meta $m -Config $cfg -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
             $calibration = Get-CachedOffloadCalibration -CalibrationId $calibrationId -Config $cfg
             if (-not $calibration) {
-                $calibration = Invoke-TsOffloadCalibration -Meta $m -Config $cfg -BaseArgs $base
+                $calibration = Invoke-TsOffloadCalibration -Meta $m -Config $cfg -BaseArgs $modelBase
                 if ($calibration) { $calibration.cache_hit = $false }
             }
             if ($calibration -and $calibration.calibrated) {
@@ -408,7 +507,7 @@ function Invoke-Plan {
                 if (-not $calibration.cache_hit) {
                     Save-OffloadCalibration `
                         -CalibrationId $calibrationId -Result $calibration -Meta $m -Config $cfg `
-                        -BaseArgs $base -ContextSize $probeCtx -KvType $probeKv
+                        -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
                 }
                 $source = if ($calibration.cache_hit) { "cached" } else { "$($calibration.probe_count) probes" }
                 Write-Host ("  adaptive offload: {0}, fit {1}/{2} layers ({3})" -f `
@@ -424,18 +523,18 @@ function Invoke-Plan {
             $requestedProbeKv = if ($moeSettings.kv_type) { [string]$moeSettings.kv_type } else { "q8_0" }
             $probeKv = Resolve-CompatibleKvType -Requested $requestedProbeKv -Allowed $llamaCapabilities.cacheTypesK
             $calibrationId = Get-MoeCalibrationId `
-                -Meta $m -Config $cfg -BaseArgs $base -ContextSize $probeCtx -KvType $probeKv
+                -Meta $m -Config $cfg -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
             $calibration = Get-CachedOffloadCalibration `
                 -CalibrationId $calibrationId -Config $cfg -Settings $moeSettings
             if (-not $calibration) {
-                $calibration = Invoke-TsMoeCalibration -Meta $m -Config $cfg -BaseArgs $base
+                $calibration = Invoke-TsMoeCalibration -Meta $m -Config $cfg -BaseArgs $modelBase
                 if ($calibration) { $calibration.cache_hit = $false }
             }
             if ($calibration -and $calibration.calibrated) {
                 if (-not $calibration.cache_hit) {
                     Save-OffloadCalibration `
                         -CalibrationId $calibrationId -Result $calibration -Meta $m -Config $cfg `
-                        -BaseArgs $base -ContextSize $probeCtx -KvType $probeKv
+                        -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
                 }
                 $source = if ($calibration.cache_hit) { "cached" } else { "$($calibration.probe_count) probes" }
                 Write-Host ("  adaptive MoE: {0}, load-fit anchor n-cpu-moe {1} ({2})" -f `
@@ -500,6 +599,7 @@ function Invoke-Plan {
                     $modelCandidates = @($modelCandidates | Sort-Object { [int]$_.ctx })
                 }
                 $validCandidates = @()
+                $primaryIdByCtx = @{}
                 foreach ($c in $modelCandidates) {
                     $candidateGlobalCap = if ($c.from_model_max) { $absoluteCtxCap } else { $globalCtxCap }
                     if (-not (Test-CtxAllowedForModel -Ctx ([int]$c.ctx) -GlobalCap $candidateGlobalCap -PerModelCap $perModelCap)) {
@@ -510,12 +610,14 @@ function Invoke-Plan {
                     $kv = Get-CompatibleContextCandidateKv -Candidate $c -Capabilities $llamaCapabilities
                     $fitArg = if ($calibration -and $calibration.calibrated -and $supportsFit) { " --fit off" } else { "" }
                     $cacheArgs = if ($supportsCacheK -and $supportsCacheV) { " --cache-type-k $($kv.k) --cache-type-v $($kv.v)" } else { "" }
-                    $argStr = "--ctx-size $($c.ctx) --gpu-layers 99$cacheArgs $base$fitArg"
+                    $argStr = "--ctx-size $($c.ctx) --gpu-layers 99$cacheArgs $modelBase$fitArg"
                     $primary = New-PlanItem `
                         -meta $m -sweep $sweep -level $level -extraArgs $argStr `
                         -label "ctx=$($c.ctx)_$($kv.label)" -idx $idx `
-                        -Calibration $calibration -CalibrationId $calibrationId
+                        -Calibration $calibration -CalibrationId $calibrationId `
+                        -MmapPolicy $mmapPolicy
                     $plan += $primary
+                    $primaryIdByCtx[[int]$c.ctx] = [string]$primary.id
                     $idx++
                     $rescueSettings = $cfg.planning.kv_rescue
                     $rescueEnabled = (-not $rescueSettings -or $rescueSettings.enabled -ne $false)
@@ -529,13 +631,14 @@ function Invoke-Plan {
                     if ($rescueEnabled -and [int]$c.ctx -ge $rescueMinCtx -and
                         ($kv.k -ne $rescueK -or $kv.v -ne $rescueV)) {
                         $rescueCacheArgs = if ($supportsCacheK -and $supportsCacheV) { " --cache-type-k $rescueK --cache-type-v $rescueV" } else { "" }
-                        $rescueArgs = "--ctx-size $($c.ctx) --gpu-layers 99$rescueCacheArgs $base$fitArg"
+                        $rescueArgs = "--ctx-size $($c.ctx) --gpu-layers 99$rescueCacheArgs $modelBase$fitArg"
                         $rescueLabel = if ($rescueK -eq $rescueV) { "kv=$rescueK" } else { "kvk=${rescueK}_kvv=${rescueV}" }
                         $plan += (New-PlanItem `
                             -meta $m -sweep $sweep -level $level -extraArgs $rescueArgs `
                             -label "ctx=$($c.ctx)_${rescueLabel}_rescue" -idx $idx `
                             -Calibration $calibration -CalibrationId $calibrationId `
-                            -ConditionalKind "kv_rescue" -ConditionalSourceId $primary.id)
+                            -ConditionalKind "kv_rescue" -ConditionalSourceId $primary.id `
+                            -MmapPolicy $mmapPolicy)
                         $idx++
                     }
                 }
@@ -543,29 +646,44 @@ function Invoke-Plan {
                 if ($anchor.Count -gt 0) {
                     $anchorCtx = [int]$anchor[0].ctx
                     $anchorKv = Get-CompatibleContextCandidateKv -Candidate $anchor[0] -Capabilities $llamaCapabilities
+                    $anchorTargetId = [string]$primaryIdByCtx[$anchorCtx]
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level `
                         -extraArgs "--ctx-size $anchorCtx" `
                         -label "llama_cpp_matched_ctx=${anchorCtx}_default" -idx $idx `
-                        -ControlKind "vanilla-matched")
+                        -ControlKind "vanilla-matched" `
+                        -FairControlTargetId $anchorTargetId `
+                        -FairControlMatchedDims @('ctx') `
+                        -FairControlReason "raw llama.cpp constrained to the anchor candidate context")
                     $idx++
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level `
                         -extraArgs "--ctx-size $anchorCtx --parallel 1" `
                         -label "llama_cpp_matched_ctx=${anchorCtx}_parallel1" -idx $idx `
-                        -ControlKind "vanilla-matched")
+                        -ControlKind "vanilla-matched" `
+                        -FairControlTargetId $anchorTargetId `
+                        -FairControlMatchedDims @('ctx', 'parallel') `
+                        -FairControlReason "anchor context plus single-slot parallelism matching the candidate profile")
                     $idx++
                     if ($supportsCacheK -and $supportsCacheV) {
+                        $matchedKvLabel = if ($anchorKv.k -eq $anchorKv.v) {
+                            "kv=$($anchorKv.k)"
+                        } else {
+                            "kvk=$($anchorKv.k)_kvv=$($anchorKv.v)"
+                        }
                         $plan += (New-PlanItem `
                             -meta $m -sweep $sweep -level $level `
-                            -extraArgs "--ctx-size $anchorCtx --parallel 1 --cache-type-k $($anchorKv.k) --cache-type-v $($anchorKv.k)" `
-                            -label "llama_cpp_matched_ctx=${anchorCtx}_parallel1_kv=$($anchorKv.k)" -idx $idx `
-                            -ControlKind "vanilla-matched")
+                            -extraArgs "--ctx-size $anchorCtx --parallel 1 --cache-type-k $($anchorKv.k) --cache-type-v $($anchorKv.v)" `
+                            -label "llama_cpp_matched_ctx=${anchorCtx}_parallel1_${matchedKvLabel}" -idx $idx `
+                            -ControlKind "vanilla-matched" `
+                            -FairControlTargetId $anchorTargetId `
+                            -FairControlMatchedDims @('ctx', 'parallel', 'ctk', 'ctv') `
+                            -FairControlReason "anchor context, single slot, and candidate KV cache profile")
                         $idx++
                     }
                     $fitArg = if ($calibration -and $calibration.calibrated -and $supportsFit) { " --fit off" } else { "" }
                     $cacheArgs = if ($supportsCacheK -and $supportsCacheV) { " --cache-type-k $($anchorKv.k) --cache-type-v $($anchorKv.v)" } else { "" }
-                    $argStr = "--ctx-size $anchorCtx --gpu-layers 99$cacheArgs $base$fitArg"
+                    $argStr = "--ctx-size $anchorCtx --gpu-layers 99$cacheArgs $modelBase$fitArg"
                     $profiles = @(Get-WorkloadProfilesForContext `
                         -ContextSize $anchorCtx `
                         -Config $cfg `
@@ -579,7 +697,8 @@ function Invoke-Plan {
                             -PrefillTokens $profile.prefill_tokens `
                             -KvFillTokens $profile.kv_fill_tokens `
                             -Calibration $calibration `
-                            -CalibrationId $calibrationId)
+                            -CalibrationId $calibrationId `
+                            -MmapPolicy $mmapPolicy)
                         $idx++
                     }
                 }
@@ -594,7 +713,7 @@ function Invoke-Plan {
             }
             "moe-cpu" {
                 if (-not $supportsMoe) { break }
-                $values = if ($calibration -and $calibration.calibrated) {
+                $values = if ($calibration -and @($calibration.benchmark_n_cpu_moe).Count -gt 0) {
                     @($calibration.benchmark_n_cpu_moe | ForEach-Object { [int]$_ })
                 } else {
                     @(Get-FallbackMoeCpuLayers)
@@ -606,14 +725,17 @@ function Invoke-Plan {
                 foreach ($n in $values) {
                     $fitArg = if ($calibration -and $calibration.calibrated -and $supportsFit) { " --fit off" } else { "" }
                     $cacheArgs = if ($supportsCacheK -and $supportsCacheV) { " --cache-type-k $moeKv --cache-type-v $moeKv" } else { "" }
-                    $argStr = "--ctx-size $moeCtx --gpu-layers 99 --n-cpu-moe $n$cacheArgs $base$fitArg"
+                    $argStr = "--ctx-size $moeCtx --gpu-layers 99 --n-cpu-moe $n$cacheArgs $modelBase$fitArg"
                     $fitOffset = if ($calibration -and $calibration.calibrated) {
                         [int]$n - [int]$calibration.verified_n_cpu_moe
+                    } elseif ($calibration -and $calibration.structural_n_cpu_moe -ne $null) {
+                        [int]$n - [int]$calibration.structural_n_cpu_moe
                     } else { $null }
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level -extraArgs $argStr `
                         -label "ncpumoe_$n" -idx $idx -Calibration $calibration `
-                        -CalibrationId $calibrationId -FitOffset $fitOffset)
+                        -CalibrationId $calibrationId -FitOffset $fitOffset `
+                        -MmapPolicy $mmapPolicy)
                     $idx++
                 }
             }
@@ -630,14 +752,15 @@ function Invoke-Plan {
                 foreach ($n in $layers) {
                     $fitArg = if ($calibration -and $calibration.calibrated -and $supportsFit) { " --fit off" } else { "" }
                     $cacheArgs = if ($supportsCacheK -and $supportsCacheV) { " --cache-type-k $offloadKv --cache-type-v $offloadKv" } else { "" }
-                    $argStr = "--ctx-size $offloadCtx --gpu-layers $n$cacheArgs $base$fitArg"
+                    $argStr = "--ctx-size $offloadCtx --gpu-layers $n$cacheArgs $modelBase$fitArg"
                     $fitOffset = if ($calibration -and $calibration.calibrated) {
                         [int]$n - [int]$calibration.verified_fit_layers
                     } else { $null }
                     $plan += (New-PlanItem `
                         -meta $m -sweep $sweep -level $level -extraArgs $argStr `
                         -label "ngl_$n" -idx $idx -Calibration $calibration `
-                        -CalibrationId $calibrationId -FitOffset $fitOffset)
+                        -CalibrationId $calibrationId -FitOffset $fitOffset `
+                        -MmapPolicy $mmapPolicy)
                     $idx++
                 }
             }

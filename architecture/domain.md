@@ -80,6 +80,17 @@ prefill target establishes the short-prompt baseline, then prefill and KV-fill
 use context ratios such as 25/50/75/90%. Tiny fixed targets must not be
 presented as evidence for high-context behavior.
 
+### Row role
+
+Result-row purpose. `candidate` rows are calibr-generated configs eligible for
+recommendations and launcher winners. `raw_control` is the untouched llama.cpp
+default control. `fair_control` is a declared comparison baseline for a specific
+claim/profile. A `fair_control` must declare `fair_control_target_id` and the
+matched comparison dimensions; matched rows without that target are diagnostics.
+`diagnostic` rows are probes, ablations, prefill/KV-fill stress rows, or legacy
+adjacent controls. Controls and diagnostics explain claims but are not
+winner-eligible.
+
 ### Launch profile
 
 The pair of requested runtime flags and effective values observed from
@@ -90,14 +101,15 @@ not directly comparable to calibrated configs until the launch profile is shown.
 
 ### Control run
 
-A non-winner diagnostic run used for comparison. `vanilla` is the raw
-llama.cpp-default control. `vanilla-matched` controls add one launch constraint
-at a time near the calibrated context target so calibr can attribute a speed gap
-to context, parallelism, KV-cache precision, or the remaining runtime flags.
-Matched vanilla controls are preferred for throughput-uplift claims because
-they avoid comparing a small calibrated context against a much larger raw
-llama.cpp default context. Older result files may contain `vanilla-adjacent`;
-that is a legacy alias for matched vanilla. Controls are never launcher
+A non-winner row used for comparison. `vanilla` is the raw llama.cpp-default
+control (`row_role = raw_control`). A matched/fair control constrains llama.cpp
+to a declared comparison profile (`row_role = fair_control`) and must record
+`fair_control_target_id`, `fair_control_matched_dims`, and a reason. Additional
+matched rows used only to attribute a speed gap to context, parallelism,
+KV-cache precision, or remaining runtime flags are diagnostics
+(`row_role = diagnostic`). Older result files may contain `vanilla-adjacent` or
+untargeted `vanilla-matched`; treat them as diagnostic unless a report explicitly
+promotes them to a fair comparison baseline. Controls are never launcher
 winners.
 
 ### Winner
@@ -140,11 +152,173 @@ proof of spill.
 
 `installed VRAM - VRAM peak`.
 
-### VRAM safety budget
+### VRAM budget
 
-Planning heuristic based on installed VRAM, configured safety percentage, and
-estimated non-weight overhead. It narrows candidate configs; measured fit and
-spill determine actual safety.
+Canonical dedicated-VRAM budget used for planning and run-pressure reporting.
+On NVIDIA, this is the driver-reported usable framebuffer memory:
+
+```text
+vram_budget_mib = FB Memory Total - FB Memory Reserved
+```
+
+When that driver field is unavailable, calibr falls back to detected physical
+VRAM and records the fallback in `vram_budget_source`. The budget is not proof
+that a measured run is safe; measured fit, shared memory, degradation, and
+failure state determine actual safety.
+
+### VRAM available for run
+
+`VRAM budget - VRAM baseline`. This is the budget calibr uses when
+reporting how much of the configured run budget was consumed. This ratio is a
+descriptive pressure signal, not proof of spill and not a universal hardware
+boundary.
+
+### Context growth slope
+
+Measured memory growth per 1k context tokens for comparable context-sweep
+points:
+
+```text
+context_growth_mib_per_1k =
+  delta(run dedicated VRAM + shared allocation) / delta(context_tokens / 1024)
+```
+
+It is only valid when the points use the same model, variant, KV-cache profile,
+parallelism, and offload/MoE regime. It may be used to predict whether the next
+context step is likely to hit the wall. If no comparable sweep exists, the
+predictive fields are unavailable; calibr must not infer them from a similar
+model.
+
+### Residency
+
+Memory-regime classification derived from measured VRAM run usage, shared
+memory growth, failure state, and workload/offload type. It is not a raw
+hardware counter.
+
+Current states:
+
+- **vram-only** — dense/context-only run stayed within dedicated VRAM, without
+  significant shared allocation.
+- **vram-pressure** — dense/context-only run stayed within dedicated VRAM but
+  consumed a high share of the available VRAM run budget.
+- **shared-allocated** — shared memory grew above the configured significance
+  threshold, but correlated throughput degradation was not confirmed.
+- **spill-risk** — shared memory grew above threshold and KV-fill validation is
+  missing, so high-context spill is a warning, not a confirmed claim.
+- **spill-confirmed** — shared growth and KV-fill throughput degradation are
+  correlated across the estimated cliff.
+- **mixed-expected** — MoE, CPU expert, or partial-offload run where RAM/shared
+  memory is part of the intended strategy.
+- **mixed-pressure** — mixed/offload run with significant shared-memory
+  pressure.
+- **memory-failed** — load or execution failed with a memory-related cause.
+
+### Resource fit
+
+How much the run config loads this machine, independent of model size and
+speed:
+
+`light-fit`, `comfortable`, `loaded`, `max-usage`, `stretch`.
+
+The numeric anchor uses absolute VRAM headroom against the session's canonical
+driver/runtime budget, not a universal percentage:
+
+```text
+vram_run_headroom_mib = vram_budget_mib - observed_total_vram_peak_mib
+```
+
+Initial tiered bands:
+
+| `vram_budget_mib` | light-fit headroom | comfortable headroom | loaded headroom | max-usage headroom |
+|---:|---:|---:|---:|---:|
+| <= 4096 | >= 2048 MiB | >= 1024 MiB | >= 512 MiB | >= 0 MiB |
+| <= 8192 | >= 4096 MiB | >= 2048 MiB | >= 1024 MiB | >= 0 MiB |
+| <= 16384 | >= 6144 MiB | >= 4096 MiB | >= 2048 MiB | >= 0 MiB |
+| <= 24576 | >= 12288 MiB | >= 8192 MiB | >= 4096 MiB | >= 0 MiB |
+| > 24576 | >= 24576 MiB | >= 16384 MiB | >= 8192 MiB | >= 0 MiB |
+
+`stretch` is evidence-based rather than ratio-only. Shared-memory pressure,
+spill-risk/spill-confirmed residency, or mixed-pressure can raise the bucket to
+`stretch`. A high VRAM ratio alone describes a heavily loaded run, not
+confirmed spill.
+
+Shared-memory pressure can raise the bucket. MoE and explicit offload are
+classified as mixed residency first, then resource fit is interpreted as a
+mixed CPU/GPU regime rather than dense spill by default.
+
+Observed and predictive claims are separate:
+
+- observed/present claims use counters from the run: VRAM, shared memory, RAM,
+  throughput, spread, and failures;
+- predictive/future claims such as next-step risk or estimated cliff require a
+  measured context-growth slope from comparable points, or remain unknown.
+  If the run is already at the model's declared maximum context, next-step risk
+  is `not-applicable` rather than `ok` or `unknown`.
+
+### mmap mode
+
+llama.cpp loading mode provenance for model files:
+
+- **no-mmap** — calibr requested `--no-mmap`; model data is loaded eagerly into
+  host memory, which gives cleaner RAM attribution for models that fit.
+- **mmap-chosen** — calibr left mmap enabled before load because model files
+  plus projector exceeded available RAM before load, or the base/control
+  profile did not request `--no-mmap`.
+- **mmap-forced-after-oom** — calibr tried `--no-mmap`, observed a load-time
+  host-allocation OOM, then retried the same config with mmap.
+- **unknown** — legacy or external result without mmap provenance.
+
+mmap mode is not a performance metric. It defines how RAM, process residency,
+and disk-I/O telemetry should be interpreted. A `--no-mmap` failure is not a
+frontier-model fit claim unless the claim is specifically about no-mmap loading.
+
+### System RAM pressure
+
+`ram_used_peak_mib` is the peak reduction in available system RAM relative to
+the pre-run baseline. It describes pressure on the whole machine and can include
+other applications, OS cache, and driver behavior.
+
+### Process RAM residency
+
+Per-process RAM telemetry is attributed to the `llama-server` PID:
+
+- `process_working_set_peak_mib`: physical RAM resident in the process;
+- `process_private_bytes_peak_mib`: private/committed process memory;
+- `process_virtual_bytes_peak_mib`: virtual address space;
+- `process_disk_read_bytes_delta`: process disk-read bytes during the run;
+- `process_disk_read_peak_mb_s`: peak process disk-read rate.
+
+These are observed counters, not fit labels. With `mmap`, a model can have a
+low working set because pages remain file-backed; with `no-mmap`, host memory
+is allocated eagerly and process RAM is closer to the loaded model footprint.
+
+### Usability
+
+Whether the measured decode speed is practical for the intended use. Top-level
+`usability` follows `decode_usability`; first-response latency is tracked as
+`response_usability` and interpreted separately.
+
+- `ultra-fast`: `eval_tps >= 100`
+- `coding-agent`: `40 <= eval_tps < 100`
+- `fast-chat`: `15 <= eval_tps < 40`
+- `chat`: `7 <= eval_tps < 15`
+- `slow`: `3 <= eval_tps < 7`
+- `crawl`: `0 < eval_tps < 3`
+- `unusable`: no practical measured response
+
+`response_usability` bands are:
+
+- `instant`: first-response / prefill proxy <= 1 s
+- `responsive`: <= 3 s
+- `waiting`: <= 10 s
+- `background`: <= 30 s
+- `blocked`: > 30 s
+- `unknown`: legacy or external row without a latency signal
+
+### Recommendation
+
+Derived verdict from status, usability, degradation, resource fit and
+confidence. `right-sized` is a recommendation, not a raw resource-fit bucket.
 
 ## Timing vocabulary
 

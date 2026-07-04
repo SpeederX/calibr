@@ -27,7 +27,7 @@ the closest approximation we have to "total memory the model is touching".
 ## Behavior
 
 A new section *"Memory vs latency"* between *"Eval tokens/s"* and
-*"VRAM peak vs safety budget"*. SVG (vanilla, no library), one `<svg>`
+*"VRAM peak vs VRAM budget"*. SVG (vanilla, no library), one `<svg>`
 sized 100 % wide × 360 px tall.
 
 ### Axes

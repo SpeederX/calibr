@@ -24,6 +24,7 @@ PowerShell preserves the same contract for portable fallback execution.
 | --- | --- | --- |
 | unsupported architecture | abandon the model | unchanged |
 | unsupported argument or incompatible cache profile | abandon that profile | unchanged |
+| llama.cpp / ggml assertion | abandon that profile | unchanged |
 | load OOM / failed fit | abandon heavier targets in the same monotonic sweep | unchanged |
 | request timeout during prefill or KV-fill | retry the same config | skip larger targets from the same diagnostic source |
 | process exit, readiness timeout, transport error, invalid completion, unknown | retry the same config | skip this config and continue |
@@ -44,6 +45,8 @@ Pruning is allowed only when the failure identifies a monotonic relationship:
   same diagnostic source;
 - an unsupported cache pair can prune that cache profile, but not other
   profiles or contexts;
+- a llama.cpp / ggml assertion can abandon the exact profile that triggered the
+  engine assertion, but must not be interpreted as capacity evidence;
 - an unsupported architecture can prune the whole model.
 
 An ambiguous process exit, timeout, or invalid response must not be interpreted

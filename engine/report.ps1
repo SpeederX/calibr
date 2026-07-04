@@ -77,7 +77,17 @@ function Get-ResultKvQuality {
 }
 
 function Invoke-TsReportPayload {
-    param($results, $cfg, [int]$vramTotal)
+    param(
+        $results,
+        $cfg,
+        [int]$vramTotal,
+        [int]$vramBudget = 0,
+        [int]$vramDriverUsable = 0,
+        [string]$vramBudgetSource = "",
+        [int]$sharedConfirmMib = 500,
+        [int]$sharedMinorUpperMib = 1024,
+        [int]$sharedPressureUpperMib = 2048
+    )
     $script = Resolve-TsResultCoreScript
     if (-not $script) { return $null }
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
@@ -86,6 +96,12 @@ function Invoke-TsReportPayload {
         results      = @($results)
         cfg          = $cfg
         vramTotalMib = $vramTotal
+        vramBudgetMib = $vramBudget
+        vramDriverUsableMib = $vramDriverUsable
+        vramBudgetSource = $vramBudgetSource
+        sharedConfirmMib = $sharedConfirmMib
+        sharedMinorUpperMib = $sharedMinorUpperMib
+        sharedPressureUpperMib = $sharedPressureUpperMib
     } | ConvertTo-Json -Compress -Depth 20
     $payloadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-report-payload-{0}.json" -f ([Guid]::NewGuid().ToString("N")))
     try {
@@ -103,14 +119,89 @@ function Invoke-TsReportPayload {
     }
 }
 
+function Compress-ReportTelemetry {
+    param($telemetry)
+    if (-not $telemetry) { return @() }
+    $allowed = @{
+        kv_fill = $true
+        latency_prompt = $true
+        latency_eval = $true
+        latency_reasoning = $true
+        latency_answer = $true
+    }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($p in @($telemetry)) {
+        $phase = [string]$p.phase
+        if (-not $allowed.ContainsKey($phase)) { continue }
+        $rows.Add([pscustomobject]@{
+            elapsed_ms              = $p.elapsed_ms
+            phase                   = $p.phase
+            event_kind              = $p.event_kind
+            vram_total_mib          = $p.vram_total_mib
+            vram_run_mib            = $p.vram_run_mib
+            shared_mib              = $p.shared_mib
+            ram_used_mib            = $p.ram_used_mib
+            process_working_set_mib = $p.process_working_set_mib
+            process_private_bytes_mib = $p.process_private_bytes_mib
+            process_disk_read_mb_s  = $p.process_disk_read_mb_s
+            server_tps              = $p.server_tps
+            rolling_tps             = $p.rolling_tps
+            delivery_gap_ms         = $p.delivery_gap_ms
+        }) | Out-Null
+    }
+    if ($rows.Count -le 240) { return @($rows) }
+
+    $out = New-Object System.Collections.ArrayList
+    $stride = [math]::Ceiling($rows.Count / 240.0)
+    for ($i = 0; $i -lt $rows.Count; $i += $stride) {
+        $out.Add($rows[$i]) | Out-Null
+    }
+    $last = $rows[$rows.Count - 1]
+    if ($out.Count -eq 0 -or $out[$out.Count - 1].elapsed_ms -ne $last.elapsed_ms) {
+        $out.Add($last) | Out-Null
+    }
+    return @($out)
+}
+
+function Compress-ReportRuns {
+    param($runs)
+    if (-not $runs) { return @() }
+    $out = New-Object System.Collections.ArrayList
+    foreach ($run in @($runs)) {
+        $out.Add([pscustomobject]@{
+            run_index = $run.run_index
+            eval_tps  = $run.eval_tps
+            telemetry = @(Compress-ReportTelemetry $run.telemetry)
+        }) | Out-Null
+    }
+    return @($out)
+}
+
+function Read-ReportResultFile {
+    param(
+        [string]$Path,
+        [switch]$IncludeRuns
+    )
+    $r = Get-Content $Path -Raw | ConvertFrom-Json
+    if ($r.PSObject.Properties.Name -contains 'runs') {
+        if ($IncludeRuns) {
+            $r.runs = @(Compress-ReportRuns $r.runs)
+        } else {
+            $r.runs = @()
+        }
+    }
+    return $r
+}
+
 function Invoke-Report {
     $cfg = Get-Config
     Write-Host "=== report ===" -ForegroundColor Cyan
 
-    $results = @()
+    $results = New-Object System.Collections.ArrayList
     Get-ChildItem $CALIBR_RESULTS_DIR -Filter "*.json" | Sort-Object Name | ForEach-Object {
-        $r = Get-Content $_.FullName -Raw | ConvertFrom-Json
-        $results += $r
+        $result = Read-ReportResultFile -Path $_.FullName
+        $result | Add-Member -NotePropertyName __report_source_path -NotePropertyValue $_.FullName -Force
+        $results.Add($result) | Out-Null
     }
     if ($results.Count -eq 0) { throw "No results. Run 'calibr bench' first." }
 
@@ -173,9 +264,31 @@ function Invoke-Report {
     if ($migrated -gt 0) {
         Write-Host ("migrated {0} result file(s) to v1 schema" -f $migrated) -ForegroundColor DarkGray
         # Reload the now-migrated results so the rest of the function sees the new shape.
-        $results = @()
+        $results = New-Object System.Collections.ArrayList
         Get-ChildItem $CALIBR_RESULTS_DIR -Filter "*.json" | Sort-Object Name | ForEach-Object {
-            $results += (Get-Content $_.FullName -Raw | ConvertFrom-Json)
+            $result = Read-ReportResultFile -Path $_.FullName
+            $result | Add-Member -NotePropertyName __report_source_path -NotePropertyValue $_.FullName -Force
+            $results.Add($result) | Out-Null
+        }
+    }
+
+    # Report timelines are useful for the current run/debug session, but keeping
+    # every historical run telemetry block in the self-contained HTML makes the
+    # report and the PowerShell process explode in memory. Keep compact runs only
+    # for the latest benchmark session; historical rows remain comparable through
+    # their aggregate metrics.
+    $latestSessionStarted = ($results | Where-Object { $_.bench_session_started_at } |
+        Sort-Object bench_session_started_at -Descending | Select-Object -First 1).bench_session_started_at
+    foreach ($r in $results) {
+        $sourcePath = if ($r.PSObject.Properties.Name -contains '__report_source_path') { $r.__report_source_path } else { "" }
+        if ($latestSessionStarted -and $sourcePath -and $r.bench_session_started_at -eq $latestSessionStarted) {
+            $withRuns = Read-ReportResultFile -Path $sourcePath -IncludeRuns
+            if ($withRuns.PSObject.Properties.Name -contains 'runs') {
+                $r.runs = @($withRuns.runs)
+            }
+        }
+        if ($r.PSObject.Properties.Name -contains '__report_source_path') {
+            $r.PSObject.Properties.Remove('__report_source_path') | Out-Null
         }
     }
 
@@ -188,13 +301,19 @@ function Invoke-Report {
         return $r.model
     }
 
+    function Test-WinnerEligible {
+        param($r)
+        if ($r.PSObject.Properties.Name -contains 'row_role' -and $r.row_role) {
+            return ([string]$r.row_role -eq 'candidate')
+        }
+        return (-not $r.control_kind -and (-not $r.workload_kind -or $r.workload_kind -eq 'baseline'))
+    }
+
     $confirmMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_delta_confirm_mib) {
         [int]$cfg.wddm_detection.shared_delta_confirm_mib
     } else { 500 }
     $winners = @{}
-    foreach ($r in ($results | Where-Object {
-        $_.ok -and -not $_.control_kind -and (-not $_.workload_kind -or $_.workload_kind -eq 'baseline')
-    })) {
+    foreach ($r in ($results | Where-Object { $_.ok -and (Test-WinnerEligible $_) })) {
         $key = Get-GroupKey -r $r -mode $GroupBy
         if (Test-IsBetterWinner -candidate $r -current $winners[$key] -preferSpeed:$PreferSpeed -sharedConfirmMib $confirmMib) {
             $winners[$key] = $r
@@ -254,7 +373,12 @@ function Invoke-Report {
 
     # Build HTML (compact, self-contained)
     $vramTotal = if ($cfg.hardware -and $cfg.hardware.vram_total_mib) { [int]$cfg.hardware.vram_total_mib } else { 0 }
-    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal
+    $vramBudget = if ($cfg.hardware -and $cfg.hardware.vram_budget_mib) { [int]$cfg.hardware.vram_budget_mib } else { 0 }
+    $vramDriverUsable = if ($cfg.hardware -and $cfg.hardware.vram_driver_usable_mib) { [int]$cfg.hardware.vram_driver_usable_mib } else { 0 }
+    $vramBudgetSource = if ($cfg.hardware -and $cfg.hardware.vram_budget_source) { [string]$cfg.hardware.vram_budget_source } else { "" }
+    $sharedMinorUpperMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_minor_upper_mib) { [int]$cfg.wddm_detection.shared_minor_upper_mib } else { 1024 }
+    $sharedPressureUpperMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_pressure_upper_mib) { [int]$cfg.wddm_detection.shared_pressure_upper_mib } else { 2048 }
+    $reportPayload = Invoke-TsReportPayload -results $results -cfg $cfg -vramTotal $vramTotal -vramBudget $vramBudget -vramDriverUsable $vramDriverUsable -vramBudgetSource $vramBudgetSource -sharedConfirmMib $confirmMib -sharedMinorUpperMib $sharedMinorUpperMib -sharedPressureUpperMib $sharedPressureUpperMib
     if (-not $reportPayload) { throw "TypeScript report payload builder unavailable. Run 'npm run build' or reinstall calibr." }
     $resJson = @($reportPayload.rows) | ConvertTo-Json -Depth 10 -Compress
     $cfgJson = $reportPayload.cfg | ConvertTo-Json -Depth 10 -Compress

@@ -60,6 +60,10 @@ headless experiments, diagnostics, and resuming a specific artifact boundary.
      llama.cpp defaults that may choose the model's full context;
    - for MoE models, estimate expert tensor placement from GGUF metadata and
      load-probe an initial `--n-cpu-moe` allocation anchor;
+   - choose mmap/no-mmap empirically from absolute RAM, not from model class:
+     if model files plus projector exceed available RAM before load, keep mmap
+     enabled; otherwise `--no-mmap` may be tried, and a host-allocation load
+     OOM is rescued by retrying the same config with mmap;
    - for dense models, estimate an initial GPU-layer position from GGUF tensor
      storage, then run bounded load-only probes against the detected VRAM
      budget;
@@ -77,11 +81,17 @@ real llama-server loads rather than in-memory plan expansion, so large model
 sets can spend substantial time here before token generation begins.
 5. **Benchmark**
    - start llama-server and wait for readiness;
+   - after a successful raw vanilla context-primary run, inspect the effective
+     context and slot count reported by llama-server. If vanilla already loads
+     the model's declared max context, baseline mode skips lower regular
+     context anchors, keeps only max-context comparisons, adds a `q5_1` KV
+     comparison when the llama.cpp build supports it, and keeps `parallel=1`
+     controls only when vanilla actually auto-parallelized above one slot;
    - optionally warm up, then reset the KV slot;
    - issue one full-length streaming request;
    - use llama-server timings for official prefill/decode throughput;
-   - collect TTFT, TPOT, ITL, delivery, VRAM/RAM, power, temperature, and
-     utilization from the same measured run;
+   - collect TTFT, TPOT, ITL, delivery, VRAM/RAM, process RAM, disk I/O, power,
+     temperature, and utilization from the same measured run;
    - integrate sampled GPU-board power over the complete run and retain full
      UTC start/end timestamps plus elapsed duration;
    - repeat and aggregate according to metric policy.
@@ -114,6 +124,19 @@ context/cache/offload flags plus effective slot context, parallelism, offloaded
 layers, buffer sizes, and Flash Attention state parsed from llama-server logs
 when available.
 
+Baseline context planning is vanilla-anchored at runtime. The static plan keeps
+safe anchors, but the benchmark loop may prune them after the vanilla probe. If
+vanilla already loads the declared max context without failure, lower context
+anchors are not useful evidence for "can it run?" and are skipped in baseline
+mode. The remaining comparison focuses on max-context KV precision and
+auto-parallelism. `q5_1` KV comparisons are launched with `--flash-attn on`,
+matching llama.cpp's usual requirement for quantized V-cache profiles.
+If vanilla fails with direct capacity evidence, rescue becomes a fit search:
+calibr keeps the simple q8 context anchors and appends q4 fallbacks at the
+declared max context and at half context when those profiles are not already in
+the plan. This is intentionally not a RAM/VRAM-derived next-step formula; it is
+a predictable "try lower KV, then lower context" fallback.
+
 Adaptive offload probes reuse the TypeScript llama-server lifecycle and
 hardware sampler. They force `--fit off`, disable warmup and prompt-cache
 retention, wait for stable ready-state memory, then stop without inference.
@@ -144,6 +167,15 @@ fit veto: on WDDM, intentional CPU-offloaded model buffers may appear as
 shared GPU memory. The load boundary uses readiness, dedicated VRAM against
 the safety cap, and an explicit llama.cpp fit failure.
 
+Report classification separates observed memory state from predictive context
+risk. Observed state comes from the current run's VRAM, shared memory, RAM,
+throughput, spread, and failure evidence. Predictive fields such as
+`next_context_step_risk` are emitted only when calibr has comparable context
+sweep points for the same model/KV/parallel/offload regime. The context-growth
+slope uses `run VRAM + shared allocation`, because dedicated VRAM can flatten
+after WDDM starts paging while shared memory carries the extra KV/context
+allocation.
+
 Successful probe sets are stored separately under
 `data/calibrations/<calibration_id>.json`. Benchmark results carry only the
 calibration id, fitted boundary, probe count, and candidate offset; probe
@@ -159,11 +191,13 @@ identify whether planning used fresh probes or a cached calibration.
 For MoE, llama.cpp keeps expert weights from the first `N` layers on CPU.
 calibr maps that inverse axis to the same monotonic load-time estimator used
 for dense GPU layers, then maps the result back to `--n-cpu-moe`. Unlike dense
-offload, this load-fit point is only an anchor: runtime routing can activate
-expert weights through WDDM shared memory even when dedicated VRAM looked
-acceptable at startup. The actual benchmark therefore samples near the anchor,
-at proportional CPU-offload points, and near full expert CPU offload. Winner
-selection remains empirical and can prefer a much larger `--n-cpu-moe`.
+offload, this load-fit point is not assumed to be the speed optimum: MoE
+throughput can be non-monotonic because runtime routing, CPU expert placement,
+and WDDM shared memory interact after load. The actual benchmark therefore
+samples both the verified load-fit anchor and the structural CPU-offload anchor,
+plus proportional CPU-offload points and the CPU-heavy tail. Winner selection
+remains empirical and can prefer a larger `--n-cpu-moe` than the load-fit
+minimum.
 When diagnostic workloads are enabled, calibr completes the baseline MoE
 sweep first, selects its empirical speed winner, then runs the configured
 prefill and KV-fill targets only on that placement. This preserves diagnostic
@@ -234,6 +268,11 @@ Windows/NVIDIA uses system-level dedicated VRAM plus WDDM shared-memory
 deltas. Linux/AMD can use GTT via `radeontop`. NVIDIA/Linux generally fails
 cleanly on OOM. Per-process VRAM is not claimed when the platform cannot
 attribute it reliably.
+
+System RAM pressure and process residency are separate. `ram_used_peak_mib`
+describes whole-machine available-RAM movement; process working set/private
+bytes and process disk-read counters describe the `llama-server` PID and must
+be interpreted with `mmap_mode`.
 
 The balanced winner policy prefers configurations without confirmed spill.
 Speed mode ignores that preference. High saturation remains a warning rather

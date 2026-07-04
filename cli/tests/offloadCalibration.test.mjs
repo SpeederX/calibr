@@ -15,7 +15,7 @@ function payload(blockCount = 40) {
     executable: "llama-server", modelPath: "model.gguf", mmprojPath: null,
     baseArgs: ["--flash-attn", "auto", "--gpu-layers", "99", "--ctx-size", "4096", "--cache-ram", "128"],
     contextSize: 16384, kvType: "q8_0", timeoutMs: 1000,
-    vramTotalMib: 8192, safetyFraction: 0.95, sharedConfirmMib: 500,
+    vramTotalMib: 8192, vramBudgetMib: 7782, sharedConfirmMib: 500,
     metadata: {
       size_mib: blockCount * 200 + 500,
       gguf_block_count: blockCount,
@@ -29,12 +29,12 @@ function payload(blockCount = 40) {
 function probeResult(requested, fit, actual = requested) {
   return {
     requested_layers: requested, offloaded_layers: actual, total_layers: 40,
-    ready: fit, load_ms: 100, vram_total_mib: 8192, vram_safe_cap_mib: 7782,
+    ready: fit, load_ms: 100, vram_total_mib: 8192, vram_budget_cap_mib: 7782,
     vram_baseline_mib: 500, vram_ready_mib: fit ? 500 + requested * 250 : null,
     vram_run_mib: fit ? requested * 250 : null, process_vram_ready_mib: null,
     shared_growth_mib: fit ? 0 : null, cpu_model_mib: null,
     cuda_model_mib: null, kv_cache_mib: null, compute_cuda_mib: null,
-    compute_host_mib: null, fit_under_safe_cap: fit, stable: fit,
+    compute_host_mib: null, fit_under_vram_budget: fit, stable: fit,
     sample_count: fit ? 3 : 0, stderr: "", error: fit ? null : "exited",
   };
 }
@@ -86,7 +86,7 @@ test("calibrateOffload brackets a partial fit and returns dense candidates", asy
   assert.equal(result.probe_count, 4);
   assert.equal(progress.length, 8);
   assert.deepEqual(progress.filter((event) => !event.result).map((event) => event.requestedLayers), seen);
-  assert.equal(progress.at(-1).result.fit_under_safe_cap, true);
+  assert.equal(progress.at(-1).result.fit_under_vram_budget, true);
 });
 
 test("calibrateOffload falls back when no safe probe is verified", async () => {

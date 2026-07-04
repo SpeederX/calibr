@@ -158,6 +158,11 @@ VRAM baseline still agree. The expanded model details show the verified fit,
 probe/cache source, and candidate offset.
 
 MoE models use load probes to find an initial `--n-cpu-moe` allocation anchor.
+calibr chooses mmap/no-mmap from absolute RAM rather than model class: if model
+files plus projector exceed available RAM before load, mmap stays enabled; if
+`--no-mmap` is tried and llama.cpp fails at load with a host-allocation OOM,
+calibr retries the same config with mmap and records the rescue provenance.
+The effective args are still recorded per run.
 That anchor is not treated as a performance boundary: expert activation during
 inference can create heavy WDDM shared-memory traffic that is invisible at
 load time. The benchmark therefore covers the anchor neighborhood, proportional
@@ -211,17 +216,24 @@ Attention state parsed from llama-server logs when available.
 
 "Safe" currently means no confirmed shared-memory spill. On Windows, that is a
 delta above `wddm_detection.shared_delta_confirm_mib` (default `500 MiB`) in
-the WDDM shared-memory counter. A high VRAM saturation warning also appears
-above `wddm_detection.vram_saturation_threshold` (default `0.92`, or 92% of
-VRAM), but the hard disqualifier for the default safety picker is confirmed
-shared spill. On AMD/Linux, GTT via `radeontop` feeds the same
+the WDDM shared-memory counter. Legacy high-VRAM saturation is still recorded
+as a display warning when configured, but resource-fit and spill decisions use
+driver VRAM budget headroom plus observed shared-memory/degradation evidence,
+not a universal percentage threshold. On AMD/Linux, GTT via `radeontop` feeds the same
 `shared_peak_mib` signal when available. NVIDIA/Linux usually fails cleanly
 instead of silently spilling.
 
-The report also records RAM, VRAM/shared memory, GPU power, temperature,
-utilization, headroom, and load/throughput fields. New full-metrics runs retain
-a per-run timeline covering warm-up, streaming prefill, reasoning/answer
-phases, server-side generation rate, client delivery gaps, and memory pressure.
+When a run scope collected enough comparable context points, calibr can also
+show predictive context-risk fields. These are separate from observed safety:
+observed safety comes from the run that actually happened; next-step/cliff
+predictions require measured context-growth data for the same model/KV/offload
+profile and remain unknown when that sweep data is missing.
+
+The report also records RAM, per-process llama-server RAM, VRAM/shared memory,
+GPU power, temperature, utilization, headroom, disk reads, and load/throughput
+fields. New full-metrics runs retain a per-run timeline covering warm-up,
+streaming prefill, reasoning/answer phases, server-side generation rate, client
+delivery gaps, and memory pressure.
 Official throughput and timeline diagnostics now come from the same measured
 streaming request. Those are shown for
 inspection and secondary scoring, but calibr does not yet optimize for
@@ -236,6 +248,12 @@ values under WDDM, so calibr does not pretend the number belongs only to
 `llama-server`. The report shows the baseline captured before each config so
 background apps, browsers, overlays, or 3D workloads are visible as possible
 benchmark pollution.
+
+System RAM pressure and process RAM residency are separate. `ram_used_peak_mib`
+is whole-machine available-RAM delta; `process_working_set_peak_mib`,
+`process_private_bytes_peak_mib`, and process disk-read fields describe the
+`llama-server` process when the platform exposes those counters. These process
+fields are interpreted together with `mmap_mode`.
 
 The warning percentage is calculated as:
 `VRAM used before the run / total VRAM * 100`. Baseline is measured before the

@@ -75,3 +75,15 @@ test("aborts on persistence failures", () => {
   assert.equal(failure?.cause, "persistence_error");
   assert.equal(failure?.action, "abort_benchmark");
 });
+
+test("classifies llama.cpp assertions as profile-specific engine assertions", () => {
+  const failure = classifyRuntimeFailure({
+    ok: false,
+    ready: false,
+    stderr: "ggml-cuda.cu:814: GGML_ASSERT(tensor->nb[0] == ggml_element_size(tensor)) failed",
+  });
+  assert.equal(failure?.cause, "engine_assert");
+  assert.equal(failure?.phase, "load");
+  assert.equal(failure?.action, "abandon_profile");
+  assert.equal(failure?.retryable, false);
+});

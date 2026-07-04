@@ -66,8 +66,8 @@ requested key:
   warn. If 1, auto-pick. If >1, prompt the user with numbered list (or
   pick `[0]` under `-NonInteractive`).
 - `hardware`: query `nvidia-smi` and WMI. Set `auto_detect=false`,
-  `vram_total_mib`, `vram_safety_budget_mib` (computed from
-  `vram_safety_budget_pct`), `gpu_name`, `gpu_compute_cap`,
+  `vram_total_mib`, `vram_budget_mib`, `vram_budget_source`, `gpu_name`,
+  `gpu_compute_cap`,
   `cpu_cores_physical`, `cpu_threads_logical`.
 - No key, or `all`: do both, in that order.
 

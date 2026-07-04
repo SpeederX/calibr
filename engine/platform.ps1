@@ -522,9 +522,40 @@ function Get-MacGpuInfo {
 # ============================================================================
 # HARDWARE DETECTION (for `init`)
 # ============================================================================
+function Get-NvidiaFbMemoryUsage {
+    $info = @{
+        fb_total_mib = $null
+        fb_reserved_mib = $null
+        fb_used_mib = $null
+        fb_free_mib = $null
+        vram_driver_usable_mib = $null
+    }
+    try {
+        $q = nvidia-smi -q 2>$null | Out-String
+        $section = [regex]::Match($q, 'FB Memory Usage(?<body>[\s\S]*?)(?:\r?\n\s{4}\S|\z)')
+        if (-not $section.Success) { return $info }
+        $body = $section.Groups['body'].Value
+        $total = [regex]::Match($body, 'Total\s*:\s*(\d+)\s*MiB')
+        $reserved = [regex]::Match($body, 'Reserved\s*:\s*(\d+)\s*MiB')
+        $used = [regex]::Match($body, 'Used\s*:\s*(\d+)\s*MiB')
+        $free = [regex]::Match($body, 'Free\s*:\s*(\d+)\s*MiB')
+        if ($total.Success) { $info.fb_total_mib = [int]$total.Groups[1].Value }
+        if ($reserved.Success) { $info.fb_reserved_mib = [int]$reserved.Groups[1].Value }
+        if ($used.Success) { $info.fb_used_mib = [int]$used.Groups[1].Value }
+        if ($free.Success) { $info.fb_free_mib = [int]$free.Groups[1].Value }
+        if ($info.fb_total_mib -and $null -ne $info.fb_reserved_mib) {
+            $info.vram_driver_usable_mib = [Math]::Max(0, [int]$info.fb_total_mib - [int]$info.fb_reserved_mib)
+        }
+    } catch { }
+    return $info
+}
+
 function Get-DetectedHardware {
     $hw = @{
         vram_total_mib          = $null
+        vram_driver_usable_mib  = $null
+        vram_budget_source      = $null
+        fb_reserved_mib         = $null
         gpu_name                = $null
         gpu_compute_cap         = $null
         gpu_backend_hint        = $null
@@ -546,6 +577,15 @@ function Get-DetectedHardware {
             $hw.gpu_backend_hint = "cuda"
         }
     } catch { }
+    if ($hw.gpu_backend_hint -eq "cuda" -or $hw.gpu_name) {
+        $fb = Get-NvidiaFbMemoryUsage
+        if ($fb.fb_total_mib -and -not $hw.vram_total_mib) { $hw.vram_total_mib = $fb.fb_total_mib }
+        if ($fb.fb_reserved_mib -ne $null) { $hw.fb_reserved_mib = $fb.fb_reserved_mib }
+        if ($fb.vram_driver_usable_mib) {
+            $hw.vram_driver_usable_mib = $fb.vram_driver_usable_mib
+            $hw.vram_budget_source = "nvidia_fb_reserved"
+        }
+    }
     if ($script:IsLin) {
         if (-not $hw.gpu_name -or -not $hw.vram_total_mib) {
             $amd = Get-AmdSmiStaticInfo

@@ -78,6 +78,77 @@ Describe "Test-KvRescueEligibility" {
     }
 }
 
+Describe "Dynamic vanilla-anchored bench planning" {
+    It "builds q5_1 max-context comparisons with flash-attn on" {
+        $source = [pscustomobject]@{
+            id = "M_Q__ctx_262144_kv_q8_0"
+            model = "M"; variant = "Q"; series = "S"; level = "low"; sweep = "context"
+            model_path = "x.gguf"; mmproj_path = $null
+            reasoning_mode = $null; template_note = $null
+            gguf_context_length = 262144; gguf_architecture = "x"
+            extra_args = "--ctx-size 262144 --gpu-layers 99 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn auto --parallel 1"
+            label = "M Q @ ctx=262144_kv=q8_0"
+            workload_kind = "baseline"; control_kind = $null
+            prefill_target_tokens = 0; kv_fill_target_tokens = 0
+        }
+
+        $item = Copy-PlanItemForDynamicContext -Source $source -ContextSize 262144 -KvType "q5_1" -Reason "test"
+
+        Assert-Equal "M_Q__ctx_262144_kv_q5_1" $item.id
+        Assert-Equal "M Q @ ctx=262144_kv=q5_1" $item.label
+        Assert-True ($item.extra_args -match "--ctx-size 262144")
+        Assert-True ($item.extra_args -match "--cache-type-k q5_1")
+        Assert-True ($item.extra_args -match "--cache-type-v q5_1")
+        Assert-True ($item.extra_args -match "--flash-attn on")
+        Assert-True ($item.extra_args -match "--parallel 1")
+        Assert-Equal "test" $item.dynamic_plan_reason
+    }
+
+    It "increments dynamic model status for hashtables and objects" {
+        $filtered = [System.Collections.ArrayList]::new()
+        $known = @{}
+        $item = [pscustomobject]@{
+            id = "dyn"
+            model_path = "x.gguf"
+        }
+
+        $hashStatus = @{ "x.gguf" = @{ needed = 1 } }
+        Assert-True (Add-DynamicPlanItem -Filtered $filtered -ModelStatus $hashStatus -KnownIds $known -Item $item)
+        Assert-Equal 2 $hashStatus["x.gguf"]["needed"]
+
+        $filtered = [System.Collections.ArrayList]::new()
+        $known = @{}
+        $objectStatus = @{ "x.gguf" = [pscustomobject]@{ needed = 1 } }
+        Assert-True (Add-DynamicPlanItem -Filtered $filtered -ModelStatus $objectStatus -KnownIds $known -Item $item)
+        Assert-Equal 2 $objectStatus["x.gguf"].needed
+    }
+
+    It "does not throw when dynamic model status is null-like" {
+        Assert-False (Increment-ModelStatusNeeded -Status $null)
+        Assert-False (Increment-ModelStatusNeeded -Status @($null))
+    }
+
+    It "updates all mutable model-status fields through safe helpers" {
+        $hash = @{ skip = 0; done = 0; ok = 0; fail = 0; rotated = $false }
+        Assert-True (Increment-ModelStatusField -Status $hash -Name "skip")
+        Assert-True (Increment-ModelStatusField -Status $hash -Name "done")
+        Assert-True (Increment-ModelStatusField -Status $hash -Name "ok")
+        Assert-True (Increment-ModelStatusField -Status $hash -Name "fail")
+        Assert-True (Set-ModelStatusField -Status $hash -Name "rotated" -Value $true)
+        Assert-Equal 1 $hash.skip
+        Assert-Equal 1 $hash.done
+        Assert-Equal 1 $hash.ok
+        Assert-Equal 1 $hash.fail
+        Assert-True $hash.rotated
+
+        $object = [pscustomobject]@{ skip = 0; done = 0; ok = 0; fail = 0; rotated = $false }
+        Assert-True (Increment-ModelStatusField -Status $object -Name "skip")
+        Assert-True (Set-ModelStatusField -Status $object -Name "rotated" -Value $true)
+        Assert-Equal 1 $object.skip
+        Assert-True $object.rotated
+    }
+}
+
 Describe "Resolve-TsBenchRunnerScript" {
     It "finds the local cli/dist runner for standalone repo runs" {
         $oldRoot = $script:CALIBR_ROOT
@@ -492,14 +563,39 @@ Describe "Get-FailureReason" {
     }
 }
 
+Describe "Resolve-RetryExhaustedChoice" {
+    It "skips safely when there is no failure object" {
+        $orig = $script:NonInteractive
+        try {
+            $script:NonInteractive = $false
+            $choice = Resolve-RetryExhaustedChoice -item @{ label = "x" } -failure $null
+            Assert-Equal "skip" $choice
+        } finally {
+            $script:NonInteractive = $orig
+        }
+    }
+
+    It "skips exhausted failures in non-interactive mode" {
+        $orig = $script:NonInteractive
+        try {
+            $script:NonInteractive = $true
+            $failure = [pscustomobject]@{ retry_exhausted = $true; evidence = "timeout" }
+            $choice = Resolve-RetryExhaustedChoice -item @{ label = "x" } -failure $failure
+            Assert-Equal "skip" $choice
+        } finally {
+            $script:NonInteractive = $orig
+        }
+    }
+}
+
 Describe "Select-PlanForBench" {
     It "returns empty when the plan is empty" {
-        $r = Select-PlanForBench -plan @()
+        $r = @(Select-PlanForBench -plan @())
         Assert-Equal 0 $r.Count
     }
     It "returns the single matching entry when no filters are set" {
         $plan = @(@{ model = "Qwen3.5-9B"; level = "high"; id = "T001" })
-        $r = Select-PlanForBench -plan $plan
+        $r = @(Select-PlanForBench -plan $plan)
         Assert-Equal 1 $r.Count
         Assert-Equal "Qwen3.5-9B" $r[0].model
     }
@@ -508,7 +604,7 @@ Describe "Select-PlanForBench" {
             @{ model = "Qwen3.5-9B"; level = "high" }
             @{ model = "Gemma-4-E2B"; level = "low" }
         )
-        $r = Select-PlanForBench -plan $plan -ModelFilter "Qwen"
+        $r = @(Select-PlanForBench -plan $plan -ModelFilter "Qwen")
         Assert-Equal 1 $r.Count
         Assert-Equal "Qwen3.5-9B" $r[0].model
     }
@@ -517,9 +613,19 @@ Describe "Select-PlanForBench" {
             @{ model = "Qwen3.5-9B"; level = "high" }
             @{ model = "Gemma-4-E2B"; level = "low" }
         )
-        $r = Select-PlanForBench -plan $plan -LevelFilter "low"
+        $r = @(Select-PlanForBench -plan $plan -LevelFilter "low")
         Assert-Equal 1 $r.Count
         Assert-Equal "Gemma-4-E2B" $r[0].model
+    }
+    It "does not return a nested array when the caller wraps the output" {
+        $plan = @(
+            @{ model = "Qwen3.5-9B"; level = "high"; label = "a" }
+            @{ model = "Qwen3.5-4B"; level = "middle"; label = "b" }
+        )
+        $r = @(Select-PlanForBench -plan $plan -ModelFilter "Qwen3\.5")
+        Assert-Equal 2 $r.Count
+        Assert-Equal "a" $r[0].label
+        Assert-Equal "b" $r[1].label
     }
     It "drops phantom \$null entries from the input (regression: empty-plan ContainsKey crash)" {
         # When $plan is empty in PowerShell, `$plan | Where-Object` actually
@@ -527,7 +633,7 @@ Describe "Select-PlanForBench" {
         # array, which downstream then crashed Invoke-Bench's rotation
         # context build with `ContainsKey($null)`. The leading `$_ -and`
         # in Select-PlanForBench filters those nulls back out.
-        $r = Select-PlanForBench -plan @($null)
+        $r = @(Select-PlanForBench -plan @($null))
         Assert-Equal 0 $r.Count
     }
 }

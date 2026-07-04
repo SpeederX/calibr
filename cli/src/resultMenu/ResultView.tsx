@@ -38,11 +38,42 @@ function safetyTag(r: Result, threshold: number): { text: string; color: string;
 const STATUS_ORDER: Record<ResultStatus, number> = {
   safe: 0, wddm: 0, high: 0, fail: 1, noload: 2, na: 3,
 };
+
+function rowRoleFromResult(result: Result): "candidate" | "raw_control" | "fair_control" | "diagnostic" {
+  const fairTarget = typeof result.fair_control_target_id === "string" ? result.fair_control_target_id.trim() : "";
+  const explicit = result.row_role;
+  if (explicit === "fair_control") return fairTarget ? "fair_control" : "diagnostic";
+  if (explicit === "candidate" || explicit === "raw_control" || explicit === "diagnostic") {
+    return explicit;
+  }
+  if (result.control_kind === "vanilla") return "raw_control";
+  if (result.control_kind === "vanilla-matched") return fairTarget ? "fair_control" : "diagnostic";
+  if (result.control_kind === "vanilla-adjacent" || result.control_kind) return "diagnostic";
+  if (result.workload_kind && result.workload_kind !== "baseline") return "diagnostic";
+  return "candidate";
+}
+
+function roleLabel(result: Result): string {
+  switch (rowRoleFromResult(result)) {
+    case "candidate": return "cand";
+    case "raw_control": return "raw";
+    case "fair_control": return "fair";
+    case "diagnostic": return "diag";
+  }
+}
+
+const ROLE_ORDER: Record<ReturnType<typeof rowRoleFromResult>, number> = {
+  candidate: 0, raw_control: 1, fair_control: 2, diagnostic: 3,
+};
+
 function sortDrillConfigs(configs: Result[], threshold: number): Result[] {
   return [...configs].sort((a, b) => {
     const sa = STATUS_ORDER[classifyResult(a, threshold)];
     const sb = STATUS_ORDER[classifyResult(b, threshold)];
     if (sa !== sb) return sa - sb;
+    const ra = ROLE_ORDER[rowRoleFromResult(a)];
+    const rb = ROLE_ORDER[rowRoleFromResult(b)];
+    if (ra !== rb) return ra - rb;
     return (b.eval_tps ?? -1) - (a.eval_tps ?? -1);
   });
 }
@@ -74,9 +105,9 @@ function launchProfileFromResult(result: Result): string {
 }
 
 function workloadFromResult(result: Result): string {
-  if (result.control_kind === "vanilla") return "vanilla llama.cpp control";
-  if (result.control_kind === "vanilla-matched") return "matched vanilla baseline";
-  if (result.control_kind === "vanilla-adjacent") return "matched vanilla baseline (legacy)";
+  if (rowRoleFromResult(result) === "raw_control") return "raw llama.cpp control";
+  if (rowRoleFromResult(result) === "fair_control") return "fair comparison control";
+  if (result.control_kind === "vanilla-adjacent") return "legacy matched diagnostic";
   if (result.workload_kind === "prefill") return `prefill ${result.workload_prompt_tokens ?? result.prefill_target_tokens ?? "?"} tok`;
   if (result.workload_kind === "kv-fill") {
     const cached = result.kv_fill_cached_tokens != null ? ` · ${result.kv_fill_cached_tokens} cached` : "";
@@ -215,7 +246,7 @@ function DetailView({
       <Box marginTop={1} flexDirection="column">
         <Box>
           <Text dimColor>
-            {"  "}{"config".padEnd(50)} {"safe".padEnd(6)} {" eval t/s"} {" prompt t/s"} {" vram".padStart(9)} {" ctx".padStart(7)} {" kv"}
+            {"  "}{"config".padEnd(50)} {"role".padEnd(5)} {"safe".padEnd(6)} {" eval t/s"} {" prompt t/s"} {" vram".padStart(9)} {" ctx".padStart(7)} {" kv"}
           </Text>
         </Box>
         {ordered.map((c, i) => {
@@ -226,6 +257,9 @@ function DetailView({
               <Text color={selected ? "cyan" : undefined} inverse={selected}>
                 {selected ? "▶ " : "  "}
                 {c.id.padEnd(50)}{" "}
+              </Text>
+              <Text color={rowRoleFromResult(c) === "candidate" ? "green" : "gray"}>
+                {roleLabel(c).padEnd(5)}{" "}
               </Text>
               <Text color={tag.color}>{tag.text}</Text>
               <Text color={selected ? "cyan" : undefined} inverse={selected}>
@@ -238,6 +272,7 @@ function DetailView({
       {sel && (
         <Box marginTop={1} flexDirection="column" borderStyle="round" borderColor="gray" paddingX={1}>
           <Text bold>{sel.label}</Text>
+          <Text dimColor>row role: {rowRoleFromResult(sel)}</Text>
           <Text dimColor>workload: {workloadFromResult(sel)}</Text>
           <Text dimColor>launch profile: {launchProfileFromResult(sel)}</Text>
           {sel.workload_kind !== "baseline" && (
@@ -248,6 +283,16 @@ function DetailView({
           )}
           {calibrationFromResult(sel) && <Text color="magenta">{calibrationFromResult(sel)}</Text>}
           <Text dimColor>{sel.extra_args ?? ""}</Text>
+          {sel.mmap_mode && (
+            <Text dimColor>
+              mmap: {sel.mmap_mode}
+              {sel.mmap_policy_reason ? ` Â· ${sel.mmap_policy_reason}` : ""}
+              {typeof sel.nommap_required_mib === "number" && typeof sel.ram_available_before_load_mib === "number"
+                ? ` Â· no-mmap need ${sel.nommap_required_mib} MiB / RAM avail ${sel.ram_available_before_load_mib} MiB`
+                : ""}
+              {sel.mmap_rescue_reason ? ` Â· rescue ${sel.mmap_rescue_reason}` : ""}
+            </Text>
+          )}
           {sel.error && <Text color="red">error: {sel.error}</Text>}
           {sel.failure && (
             <Text color="yellow">
@@ -269,6 +314,33 @@ function DetailView({
             <Text dimColor>shared peak: </Text>{sel.shared_peak_mib ?? "—"} MiB ·{" "}
             <Text dimColor>saturation: </Text>{((sel.wddm_vram_saturation ?? 0) * 100).toFixed(0)}%
           </Text>
+          {sel.residency && (
+            <Text>
+              <Text dimColor>residency: </Text>{sel.residency}
+              {sel.vram_run_headroom_mib != null ? ` · run headroom ${sel.vram_run_headroom_mib} MiB` : ""}
+              {sel.vram_pressure_ratio != null ? ` · VRAM budget use ${(sel.vram_pressure_ratio * 100).toFixed(0)}%` : ""}
+            </Text>
+          )}
+          {sel.residency_reason && <Text dimColor>{sel.residency_reason}</Text>}
+          {sel.context_growth_confidence === "measured" && (
+            <Text>
+              <Text dimColor>context growth: </Text>{sel.context_growth_mib_per_1k ?? "â€”"} MiB/1k
+              {sel.next_context_step_cost_mib != null ? ` Â· next step ${sel.next_context_step_cost_mib} MiB` : ""}
+              {sel.next_context_step_headroom_mib != null ? ` Â· headroom ${sel.next_context_step_headroom_mib} MiB` : ""}
+              {sel.next_context_step_risk ? ` Â· ${sel.next_context_step_risk}` : ""}
+            </Text>
+          )}
+          {sel.next_context_step_reason && <Text dimColor>{sel.next_context_step_reason}</Text>}
+          {sel.recommendation && (
+            <Text>
+              <Text dimColor>recommendation: </Text>{sel.recommendation}
+              {sel.decode_usability && sel.response_usability ? ` · decode ${sel.decode_usability} / response ${sel.response_usability}` : ""}
+              {sel.resource_fit ? ` · fit ${sel.resource_fit}` : ""}
+              {sel.usability ? ` · decode ${sel.usability}` : ""}
+              {sel.measurement_confidence ? ` · ${sel.measurement_confidence}` : ""}
+            </Text>
+          )}
+          {sel.recommendation_reason && <Text dimColor>{sel.recommendation_reason}</Text>}
         </Box>
       )}
       {notice && <Box marginTop={1}><Text color="cyan">{notice}</Text></Box>}

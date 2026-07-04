@@ -2,7 +2,7 @@
 
 ## Goal
 
-Sort the *"VRAM peak (MiB) vs safety budget"* bar chart in `report.html`
+Sort the *"VRAM peak (MiB) vs VRAM budget"* bar chart in `report.html`
 by `vram_peak_mib` **ascending** (least VRAM at the top), so the visual
 order matches the semantic intent (less VRAM = better).
 
