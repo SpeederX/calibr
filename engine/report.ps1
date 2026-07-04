@@ -119,14 +119,84 @@ function Invoke-TsReportPayload {
     }
 }
 
+function Compress-ReportTelemetry {
+    param($telemetry)
+    if (-not $telemetry) { return @() }
+    $allowed = @{
+        kv_fill = $true
+        latency_prompt = $true
+        latency_eval = $true
+        latency_reasoning = $true
+        latency_answer = $true
+    }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($p in @($telemetry)) {
+        $phase = [string]$p.phase
+        if (-not $allowed.ContainsKey($phase)) { continue }
+        $rows.Add([pscustomobject]@{
+            elapsed_ms      = $p.elapsed_ms
+            phase           = $p.phase
+            event_kind      = $p.event_kind
+            vram_total_mib  = $p.vram_total_mib
+            ram_used_mib    = $p.ram_used_mib
+            server_tps      = $p.server_tps
+            rolling_tps     = $p.rolling_tps
+            delivery_gap_ms = $p.delivery_gap_ms
+        }) | Out-Null
+    }
+    if ($rows.Count -le 240) { return @($rows) }
+
+    $out = New-Object System.Collections.ArrayList
+    $stride = [math]::Ceiling($rows.Count / 240.0)
+    for ($i = 0; $i -lt $rows.Count; $i += $stride) {
+        $out.Add($rows[$i]) | Out-Null
+    }
+    $last = $rows[$rows.Count - 1]
+    if ($out.Count -eq 0 -or $out[$out.Count - 1].elapsed_ms -ne $last.elapsed_ms) {
+        $out.Add($last) | Out-Null
+    }
+    return @($out)
+}
+
+function Compress-ReportRuns {
+    param($runs)
+    if (-not $runs) { return @() }
+    $out = New-Object System.Collections.ArrayList
+    foreach ($run in @($runs)) {
+        $out.Add([pscustomobject]@{
+            run_index = $run.run_index
+            eval_tps  = $run.eval_tps
+            telemetry = @(Compress-ReportTelemetry $run.telemetry)
+        }) | Out-Null
+    }
+    return @($out)
+}
+
+function Read-ReportResultFile {
+    param(
+        [string]$Path,
+        [switch]$IncludeRuns
+    )
+    $r = Get-Content $Path -Raw | ConvertFrom-Json
+    if ($r.PSObject.Properties.Name -contains 'runs') {
+        if ($IncludeRuns) {
+            $r.runs = @(Compress-ReportRuns $r.runs)
+        } else {
+            $r.runs = @()
+        }
+    }
+    return $r
+}
+
 function Invoke-Report {
     $cfg = Get-Config
     Write-Host "=== report ===" -ForegroundColor Cyan
 
-    $results = @()
+    $results = New-Object System.Collections.ArrayList
     Get-ChildItem $CALIBR_RESULTS_DIR -Filter "*.json" | Sort-Object Name | ForEach-Object {
-        $r = Get-Content $_.FullName -Raw | ConvertFrom-Json
-        $results += $r
+        $result = Read-ReportResultFile -Path $_.FullName
+        $result | Add-Member -NotePropertyName __report_source_path -NotePropertyValue $_.FullName -Force
+        $results.Add($result) | Out-Null
     }
     if ($results.Count -eq 0) { throw "No results. Run 'calibr bench' first." }
 
@@ -189,9 +259,31 @@ function Invoke-Report {
     if ($migrated -gt 0) {
         Write-Host ("migrated {0} result file(s) to v1 schema" -f $migrated) -ForegroundColor DarkGray
         # Reload the now-migrated results so the rest of the function sees the new shape.
-        $results = @()
+        $results = New-Object System.Collections.ArrayList
         Get-ChildItem $CALIBR_RESULTS_DIR -Filter "*.json" | Sort-Object Name | ForEach-Object {
-            $results += (Get-Content $_.FullName -Raw | ConvertFrom-Json)
+            $result = Read-ReportResultFile -Path $_.FullName
+            $result | Add-Member -NotePropertyName __report_source_path -NotePropertyValue $_.FullName -Force
+            $results.Add($result) | Out-Null
+        }
+    }
+
+    # Report timelines are useful for the current run/debug session, but keeping
+    # every historical run telemetry block in the self-contained HTML makes the
+    # report and the PowerShell process explode in memory. Keep compact runs only
+    # for the latest benchmark session; historical rows remain comparable through
+    # their aggregate metrics.
+    $latestSessionStarted = ($results | Where-Object { $_.bench_session_started_at } |
+        Sort-Object bench_session_started_at -Descending | Select-Object -First 1).bench_session_started_at
+    foreach ($r in $results) {
+        $sourcePath = if ($r.PSObject.Properties.Name -contains '__report_source_path') { $r.__report_source_path } else { "" }
+        if ($latestSessionStarted -and $sourcePath -and $r.bench_session_started_at -eq $latestSessionStarted) {
+            $withRuns = Read-ReportResultFile -Path $sourcePath -IncludeRuns
+            if ($withRuns.PSObject.Properties.Name -contains 'runs') {
+                $r.runs = @($withRuns.runs)
+            }
+        }
+        if ($r.PSObject.Properties.Name -contains '__report_source_path') {
+            $r.PSObject.Properties.Remove('__report_source_path') | Out-Null
         }
     }
 
