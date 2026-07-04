@@ -134,14 +134,19 @@ function Compress-ReportTelemetry {
         $phase = [string]$p.phase
         if (-not $allowed.ContainsKey($phase)) { continue }
         $rows.Add([pscustomobject]@{
-            elapsed_ms      = $p.elapsed_ms
-            phase           = $p.phase
-            event_kind      = $p.event_kind
-            vram_total_mib  = $p.vram_total_mib
-            ram_used_mib    = $p.ram_used_mib
-            server_tps      = $p.server_tps
-            rolling_tps     = $p.rolling_tps
-            delivery_gap_ms = $p.delivery_gap_ms
+            elapsed_ms              = $p.elapsed_ms
+            phase                   = $p.phase
+            event_kind              = $p.event_kind
+            vram_total_mib          = $p.vram_total_mib
+            vram_run_mib            = $p.vram_run_mib
+            shared_mib              = $p.shared_mib
+            ram_used_mib            = $p.ram_used_mib
+            process_working_set_mib = $p.process_working_set_mib
+            process_private_bytes_mib = $p.process_private_bytes_mib
+            process_disk_read_mb_s  = $p.process_disk_read_mb_s
+            server_tps              = $p.server_tps
+            rolling_tps             = $p.rolling_tps
+            delivery_gap_ms         = $p.delivery_gap_ms
         }) | Out-Null
     }
     if ($rows.Count -le 240) { return @($rows) }
