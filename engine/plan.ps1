@@ -90,22 +90,25 @@ function Remove-PlanFlag {
 }
 
 function Get-ModelPlanBaseArgs {
-    param($Meta, [string]$BaseArgs, [int]$RamAvailableBeforeLoadMib = 0)
+    param($Meta, [string]$BaseArgs, [int]$RamAvailableBeforeLoadMib = 0, [int]$VramDriverUsableMib = 0)
     $resolved = [string]$BaseArgs
     $need = 0
     if ($null -ne $Meta.size_mib) { $need += [int]$Meta.size_mib }
     if ($null -ne $Meta.mmproj_mib) { $need += [int]$Meta.mmproj_mib }
+    $plausibleSplitMemoryMib = [math]::Max(0, $RamAvailableBeforeLoadMib) + [math]::Max(0, $VramDriverUsableMib)
     $hasNoMmap = $resolved -match '(^|\s)--no-mmap(\s|$)'
     $mode = if ($hasNoMmap) { 'no-mmap' } else { 'mmap-chosen' }
-    $reason = if ($hasNoMmap) { 'model_size_within_available_ram_before_load' } else { 'base_args_allow_mmap' }
-    # --no-mmap asks llama.cpp to allocate the model eagerly in host memory.
-    # If the model files are larger than RAM currently available before load,
-    # mmap is chosen directly. Ambiguous cases still try --no-mmap and are
-    # rescued at bench time if the observed load error is a host allocation OOM.
-    if ($hasNoMmap -and $need -gt 0 -and $RamAvailableBeforeLoadMib -gt 0 -and $need -gt $RamAvailableBeforeLoadMib) {
+    $reason = if ($hasNoMmap) { 'model_size_within_plausible_ram_vram_before_load' } else { 'base_args_allow_mmap' }
+    # --no-mmap asks llama.cpp to allocate model storage eagerly instead of
+    # leaving it file-backed. For GPU/MoE runs the resident load can split
+    # across host RAM and VRAM, so RAM-only gating is too conservative.
+    # Only skip no-mmap when the model files exceed the plausible RAM+VRAM
+    # envelope; ambiguous cases still try no-mmap and are rescued at bench
+    # time if the observed load error is a host allocation OOM.
+    if ($hasNoMmap -and $need -gt 0 -and $plausibleSplitMemoryMib -gt 0 -and $need -gt $plausibleSplitMemoryMib) {
         $resolved = Remove-PlanFlag -Args $resolved -Flag '--no-mmap'
         $mode = 'mmap-chosen'
-        $reason = 'model_size_exceeds_available_ram_before_load'
+        $reason = 'model_size_exceeds_plausible_ram_vram_before_load'
     }
     return [pscustomobject]@{
         args = $resolved.Trim()
@@ -473,7 +476,10 @@ function Invoke-Plan {
         Write-Host ("[planning] model {0}/{1}: {2} ({3})" -f `
             $planningModelIndex, $planningModelTotal, $m.model, $(if ($m.is_moe) { 'MoE' } else { 'dense' })) `
             -ForegroundColor Cyan
-        $mmapPolicy = Get-ModelPlanBaseArgs -Meta $m -BaseArgs $base -RamAvailableBeforeLoadMib $ramAvailableBeforeLoadMib
+        $vramDriverUsableMib = 0
+        if ($cfg.hardware -and $cfg.hardware.vram_driver_usable_mib) { $vramDriverUsableMib = [int]$cfg.hardware.vram_driver_usable_mib }
+        elseif ($cfg.hardware -and $cfg.hardware.vram_budget_mib) { $vramDriverUsableMib = [int]$cfg.hardware.vram_budget_mib }
+        $mmapPolicy = Get-ModelPlanBaseArgs -Meta $m -BaseArgs $base -RamAvailableBeforeLoadMib $ramAvailableBeforeLoadMib -VramDriverUsableMib $vramDriverUsableMib
         $modelBase = [string]$mmapPolicy.args
         if ($modelBase -ne $base) {
             Write-Host ("  planning args adjusted: --no-mmap disabled ({0}; need {1} MiB, RAM avail {2} MiB)" -f `

@@ -146,8 +146,10 @@ function modelBaseArgs(
   meta: Pick<PlanMeta, "path" | "size_mib" | "mmproj_mib">,
   base: string,
   ramAvailableBeforeLoadMib: number,
+  vramDriverUsableMib: number,
 ): MmapPlanPolicy {
   const nommapRequiredMib = asInt(meta.size_mib) + asInt(meta.mmproj_mib);
+  const plausibleSplitMemoryMib = Math.max(0, asInt(ramAvailableBeforeLoadMib)) + Math.max(0, asInt(vramDriverUsableMib));
   if (!hasFlag(base, "--no-mmap")) {
     return {
       baseArgs: base.trim(),
@@ -157,11 +159,11 @@ function modelBaseArgs(
       ramAvailableBeforeLoadMib,
     };
   }
-  if (nommapRequiredMib > 0 && ramAvailableBeforeLoadMib > 0 && nommapRequiredMib > ramAvailableBeforeLoadMib) {
+  if (nommapRequiredMib > 0 && plausibleSplitMemoryMib > 0 && nommapRequiredMib > plausibleSplitMemoryMib) {
     return {
       baseArgs: removeFlag(base, "--no-mmap"),
       mode: "mmap-chosen",
-      reason: "model_size_exceeds_available_ram_before_load",
+      reason: "model_size_exceeds_plausible_ram_vram_before_load",
       nommapRequiredMib,
       ramAvailableBeforeLoadMib,
     };
@@ -169,7 +171,7 @@ function modelBaseArgs(
   return {
     baseArgs: base.trim(),
     mode: "no-mmap",
-    reason: "model_size_within_available_ram_before_load",
+    reason: "model_size_within_plausible_ram_vram_before_load",
     nommapRequiredMib,
     ramAvailableBeforeLoadMib,
   };
@@ -416,7 +418,7 @@ export function invokePlan(
     if (opts.level && level !== opts.level) continue;
 
     const perModelCap = name && contextMap[name] ? contextMap[name] : asInt(meta.gguf_context_length);
-    const mmapPolicy = modelBaseArgs(meta, base, ramAvailableBeforeLoadMib);
+    const mmapPolicy = modelBaseArgs(meta, base, ramAvailableBeforeLoadMib, asInt(cfg.hardware?.vram_driver_usable_mib ?? cfg.hardware?.vram_budget_mib));
     const perModelBase = mmapPolicy.baseArgs;
     const suffix = perModelBase ? ` ${perModelBase}` : "";
     plan.push(newPlanItem(meta, sweep, level, "", "vanilla_llama_cpp", {}, "vanilla"));

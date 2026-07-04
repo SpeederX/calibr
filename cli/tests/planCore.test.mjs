@@ -155,7 +155,7 @@ test("invokePlan matches the PowerShell-equivalent mixed-sweep fixture", () => {
   ]);
 });
 
-test("plan chooses mmap when model files exceed RAM available before load", () => {
+test("plan chooses mmap only when model files exceed the plausible RAM+VRAM envelope", () => {
   const hugeMoe = {
     ...catalog[1],
     path: "D:\\models\\frontier\\gpt-oss-120b\\gpt-oss-120b-mxfp4-00001-of-00003.gguf",
@@ -170,11 +170,12 @@ test("plan chooses mmap when model files exceed RAM available before load", () =
   const plan = invokePlan([catalog[1], hugeMoe], lowRamCfg, modelsCatalog, presets);
   const ordinary = plan.find((item) => item.model === "Qwen3.6-35B-A3B" && item.label.includes("ncpumoe_28"));
   const sharded = plan.find((item) => item.model === "gpt-oss-120b" && item.label.includes("ncpumoe_28"));
-  assert.ok(!ordinary?.extra_args.includes("--no-mmap"));
-  assert.equal(ordinary?.mmap_mode, "mmap-chosen");
-  assert.equal(ordinary?.mmap_policy_reason, "model_size_exceeds_available_ram_before_load");
+  assert.ok(ordinary?.extra_args.includes("--no-mmap"));
+  assert.equal(ordinary?.mmap_mode, "no-mmap");
+  assert.equal(ordinary?.mmap_policy_reason, "model_size_within_plausible_ram_vram_before_load");
   assert.ok(!sharded?.extra_args.includes("--no-mmap"));
   assert.equal(sharded?.mmap_mode, "mmap-chosen");
+  assert.equal(sharded?.mmap_policy_reason, "model_size_exceeds_plausible_ram_vram_before_load");
   assert.ok(sharded?.extra_args.includes("--gpu-layers 99 --n-cpu-moe 28"));
 });
 

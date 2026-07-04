@@ -590,7 +590,7 @@ export function aggregateBenchResult(payload: {
   const satRatio = vramTotal > 0 ? round(vramPeakMed / vramTotal, 3) : 0;
   const extraArgs = item.extra_args ?? "";
 
-  return {
+  const result = {
     metric_schema_version: METRIC_SCHEMA_VERSION,
     id: item.id,
     label: item.label,
@@ -727,5 +727,17 @@ export function aggregateBenchResult(payload: {
     llama_server_version: payload.session?.llama_server_version || "unknown",
     llama_server_exe: cfg.llama_server_exe || "",
     runs,
+  };
+  const policy = deriveMemoryPolicies([result], vramTotal, {
+    vramBudgetMib: cfg.hardware?.vram_budget_mib ?? null,
+    vramDriverUsableMib: cfg.hardware?.vram_driver_usable_mib ?? null,
+    vramBudgetSource: cfg.hardware?.vram_budget_source ?? null,
+    sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? undefined,
+    sharedMinorUpperMib: cfg.wddm_detection?.shared_minor_upper_mib ?? undefined,
+    sharedPressureUpperMib: cfg.wddm_detection?.shared_pressure_upper_mib ?? undefined,
+  }).get(String(result.id ?? ""));
+  return {
+    ...result,
+    ...(policy ?? {}),
   };
 }

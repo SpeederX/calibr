@@ -175,6 +175,12 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.process_virtual_bytes_peak_mib, 10240);
   assert.equal(result.process_disk_read_bytes_delta, 20000000);
   assert.equal(result.process_disk_read_peak_mb_s, 48);
+  assert.equal(typeof result.residency, "string");
+  assert.equal(typeof result.resource_fit, "string");
+  assert.equal(typeof result.decode_usability, "string");
+  assert.equal(typeof result.response_usability, "string");
+  assert.equal(typeof result.measurement_confidence, "string");
+  assert.equal(typeof result.recommendation, "string");
   assert.equal(result.disk_read_peak_mb_s, 500);
   assert.equal(result.bench_session_id, "s1");
   assert.equal(result.llama_server_version, "b9999");
