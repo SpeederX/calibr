@@ -417,6 +417,75 @@ pcie_rx_tx_mb_s    = sampled PCIe host/device traffic during run
 These can explain noisy runs, throttling, storage/shared-memory behavior, and
 PCIe pressure during spill scenarios.
 
+### Frontier storage and mmap comparison
+
+GPT-OSS 120B on the RTX 2070 / 24 GB RAM workstation is a useful frontier case:
+raw mmap loading can run slowly, while forced `--no-mmap` can fail by requiring
+the full model buffer in host RAM. Keep this as a measured frontier diagnostic,
+not a normal recommendation claim.
+
+Next validation:
+
+- compare the same GPT-OSS 120B shard set from SATA SSD vs NVMe;
+- keep mmap enabled for the frontier control path unless a no-mmap probe is
+  explicitly testing load failure behavior;
+- capture load time, eval t/s, process working set/private bytes, system RAM
+  delta, disk read throughput, and paging/storage-bound symptoms;
+- distinguish `mmap-chosen` from `mmap-forced-after-oom` in results so failed
+  no-mmap probes do not pollute frontier comparisons.
+
+### MoE shared-memory interpretation
+
+Recent MoE tests show two distinct regimes that the report must not collapse:
+
+- MoE RAM-assisted execution with high process working set/private bytes but low
+  WDDM shared allocation can still be a valid `max-usage` result.
+- MoE runs with high WDDM shared allocation are currently demoted toward
+  `stretch`, but this needs a dedicated diagnostic because shared memory may be
+  either harmless Windows accounting, a real pressure signal, or a performance
+  limiter depending on the model and split.
+
+Add a targeted MoE diagnostic:
+
+- compare best/near-best `n-cpu-moe` points with low-shared vs high-shared
+  behavior;
+- keep context, KV cache, mmap mode, and run count identical;
+- record whether high shared memory correlates with eval/prompt drop, latency,
+  or instability;
+- if high shared does not degrade throughput, treat it as a MoE-specific
+  residency note rather than an automatic `stretch` signal.
+
+Open methodology correction: until this is validated, high WDDM shared memory
+for MoE must be treated as `unknown` / diagnostic-only, not as automatic
+`stretch`. Dense spill and MoE RAM-assisted residency are different regimes.
+
+### Paging / storage-bound residency taxonomy
+
+The current taxonomy distinguishes VRAM pressure, WDDM shared allocation, and
+MoE mixed residency, but it does not yet classify paging-to-disk behavior.
+This is the missing layer for frontier models and may also explain dense or MoE
+slowdowns when RAM/shared pressure crosses into storage-backed paging.
+
+Define and validate a storage residency layer for both dense and MoE:
+
+- `process_working_set_peak_mib`: physical RAM resident in the llama-server
+  process;
+- `process_private_bytes_peak_mib`: private committed process memory;
+- `process_virtual_bytes_peak_mib`: virtual address space, expected to become
+  very large with mmap / mapped shards;
+- `process_disk_read_bytes_delta` and `process_disk_read_peak_mb_s`: storage
+  activity during load/run;
+- mmap mode: `no-mmap`, `mmap-chosen`, or `mmap-forced-after-oom`.
+
+Important interpretation rule:
+
+- Dense spill is primarily VRAM/shared/degradation evidence.
+- MoE mixed residency is expected when CPU expert offload is used.
+- Paging/storage-bound must be detected from disk/process telemetry and
+  throughput behavior, not inferred from WDDM shared memory alone.
+
+Use GPT-OSS 120B on SATA SSD vs NVMe as the first validation case.
+
 ### Disk read as a per-model cold-load datum
 
 `disk_read_peak_mb_s` is captured only during the load phase. After the first
@@ -513,6 +582,35 @@ Needed:
 - capacity view across VRAM, shared/spill memory, and system RAM
 - report changes that explain CPU/RAM offload instead of framing everything as
   VRAM-only
+
+### Tool footprint and report memory pressure
+
+Recent local footprint probes show that the interactive Ink shell is light, but
+the raw PowerShell report path can become very memory-heavy even after a small
+benchmark. Keep this visible because it can freeze the UI or distort benchmarks
+on RAM-constrained machines.
+
+Measured on a Qwen3.5 0.8B micro-run (`ContextSizes=4096`, `Runs=1`,
+`WorkloadSweep=baseline`, 10 planned configs):
+
+| Operation | Peak working set | Peak private bytes | Notes |
+|---|---:|---:|---|
+| Ink idle (`node cli/dist/index.js`) | ~72 MiB total, ~62 MiB Node | ~64 MiB total | TUI shell itself is not the issue. |
+| raw discover/plan | ~300-390 MiB | ~320-380 MiB | Acceptable. |
+| raw bench wrapper, excluding `llama-server` | ~250-300 MiB | ~245-320 MiB | Acceptable. |
+| `llama-server` for Qwen3.5 0.8B micro-run | ~1.5 GiB working set | ~5.6 GiB private | Model/runtime footprint, expected to be separate from tool overhead. |
+| raw report generation | ~6.8 GiB | ~6.77 GiB | Problematic; report/result aggregation is the next footprint target. |
+
+Next work:
+
+- profile `engine/report.ps1` and the result-loading path;
+- avoid loading all historical results when the current report only needs the
+  current session or selected scope;
+- stream/partition result processing where possible;
+- keep generated `.bat`/leaderboard emission from forcing full in-memory
+  materialization of every result row;
+- after TypeScript owns more of report generation, repeat the same footprint
+  probe and compare.
 
 ### reasoning_mode wiring
 
