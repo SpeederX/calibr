@@ -76,10 +76,9 @@ completes in well under a second.
 
 ## Acceptance
 
-- [ ] No `family` token survives in `llm-lab.ps1` (or its successor),
-      tests, specs, plans, design docs, samples.json, or
-      `report.template.html`. Grep returns zero matches outside of the
-      historical plans (`plans/2026-04-25-*.md`, kept for archeology).
+- [ ] No `family` token survives in the public code, tests, specs,
+      `samples.json`, or `report.template.html`. Archived private history is
+      outside this acceptance check.
 - [ ] Every existing v0.3.2 test still passes after the rename.
 - [ ] `bench -Model Qwen3.5-9B` works exactly like the old
       `bench -Family Qwen3.5-9B`.

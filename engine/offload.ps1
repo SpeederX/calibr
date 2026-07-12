@@ -240,6 +240,7 @@ function Invoke-TsOffloadCalibration {
         vramTotalMib = $vramTotal
         vramBudgetMib = $vramBudget
         sharedConfirmMib = $(if ($Config.wddm_detection.shared_delta_confirm_mib) { [int]$Config.wddm_detection.shared_delta_confirm_mib } else { 500 })
+        parentPid = $PID
         metadata = @{
             size_mib = $Meta.size_mib
             gguf_block_count = $Meta.gguf_block_count

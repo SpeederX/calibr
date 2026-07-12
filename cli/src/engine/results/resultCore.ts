@@ -37,7 +37,7 @@ export interface BenchItem {
   model_path?: string;
   mmproj_path?: string | null;
   extra_args?: string;
-  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_mode?: "mmap-disabled" | "mmap-default" | "mmap-forced-after-oom" | "not-measured" | string | null;
   mmap_policy_reason?: string | null;
   nommap_required_mib?: number | null;
   ram_available_before_load_mib?: number | null;
@@ -59,7 +59,6 @@ export interface BenchConfig {
     shared_delta_confirm_mib?: number | null;
     shared_minor_upper_mib?: number | null;
     shared_pressure_upper_mib?: number | null;
-    vram_saturation_threshold?: number | null;
   };
   preferences?: {
     vram_usage_warning_pct?: number | null;
@@ -142,8 +141,17 @@ export interface BenchRun {
   process_virtual_bytes_peak_mib?: number | null;
   process_disk_read_bytes_delta?: number | null;
   process_disk_read_peak_mb_s?: number | null;
+  process_page_faults_delta?: number | null;
+  process_page_faults_peak_per_sec?: number | null;
+  system_page_reads_peak_per_sec?: number | null;
+  system_pages_input_peak_per_sec?: number | null;
+  pagefile_usage_peak_pct?: number | null;
+  model_storage?: ModelStorage | null;
+  paging_state?: PagingState | null;
+  storage_diagnostic_reason?: string | null;
+  process_virtual_headroom_gap_mib?: number | null;
   disk_read_peak_mb_s?: number | null;
-  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_mode?: "mmap-disabled" | "mmap-default" | "mmap-forced-after-oom" | "not-measured" | string | null;
   mmap_policy_reason?: string | null;
   nommap_required_mib?: number | null;
   ram_available_before_load_mib?: number | null;
@@ -174,7 +182,15 @@ export interface BenchTelemetryPoint {
   ram_used_mib: number;
   process_working_set_mib?: number | null;
   process_private_bytes_mib?: number | null;
+  process_virtual_bytes_mib?: number | null;
+  process_disk_read_bytes?: number | null;
   process_disk_read_mb_s?: number | null;
+  process_page_faults?: number | null;
+  process_page_faults_per_sec?: number | null;
+  disk_read_mb_s?: number | null;
+  system_page_reads_per_sec?: number | null;
+  system_pages_input_per_sec?: number | null;
+  pagefile_usage_pct?: number | null;
   shared_mib: number;
   gpu_util_pct: number | null;
   cpu_util_pct: number | null;
@@ -187,7 +203,14 @@ export interface ResultCoreSession {
   llama_server_version?: string;
 }
 
-export const METRIC_SCHEMA_VERSION = 7;
+export const METRIC_SCHEMA_VERSION = 12;
+
+export type ModelStorage = "not-measured" | "memory-model" | "file-backed-model";
+export type PagingState = "not-measured" | "not-observed" | "load-read" | "runtime-read";
+export type KvConfiguredResidence = "gpu-kv" | "cpu-kv";
+export type KvEffectiveResidence = "gpu-kv" | "gpu-cpu-kv" | "cpu-kv" | "cpu-disk-kv";
+export type KvPressure = "low" | "ram-pressure" | "paging-correlated" | "expected-oom" | "allocation-failed" | "not-measured";
+export type KvAllocationFailureDomain = "gpu" | "host" | "unknown" | null;
 
 export const METRIC_GLOSSARY = {
   load_ms: "Process start to /v1/models readiness; model load plus backend initialization.",
@@ -216,6 +239,20 @@ export const METRIC_GLOSSARY = {
   process_virtual_bytes_peak_mib: "Peak virtual address space used by the llama-server process.",
   process_disk_read_bytes_delta: "Approximate bytes read from disk by the llama-server process during the run.",
   process_disk_read_peak_mb_s: "Peak process-level disk read rate observed for llama-server.",
+  process_page_faults_delta: "Process page-fault counter delta for llama-server; Windows includes soft and hard faults.",
+  process_page_faults_peak_per_sec: "Peak process page-fault rate for llama-server; Windows includes soft and hard faults.",
+  system_page_reads_peak_per_sec: "Peak system Memory\\Page Reads/sec; physical hard-fault disk read signal, not process-specific.",
+  system_pages_input_peak_per_sec: "Peak system Memory\\Pages Input/sec; physical hard-fault pages read, not process-specific.",
+  pagefile_usage_peak_pct: "Peak Paging File(_Total) percent usage observed during the run.",
+  model_storage: "Diagnostic interpretation of whether model files are loaded as memory-model or file-backed-model.",
+  paging_state: "Diagnostic storage read phase: not-observed, load-read, runtime-read, or not-measured.",
+  kv_configured_residence: "Configured KV cache residence requested by launch args: gpu-kv or cpu-kv.",
+  kv_effective_residence: "Effective KV cache residence after observed shared/RAM/pagefile pressure.",
+  kv_pressure: "KV-specific pressure classification: low, ram-pressure, paging-correlated, expected-oom, allocation-failed, or not-measured.",
+  kv_eval_drop_pct: "Eval throughput drop versus local same-config baseline used for KV pressure classification.",
+  kv_allocation_failure_domain: "Allocation failure domain for KV/context failures: gpu, host, unknown, or null.",
+  kv_pressure_reason: "Short explanation for the derived KV residence/pressure labels.",
+  process_virtual_headroom_gap_mib: "Virtual address space minus working set; large gaps with mmap indicate file-backed residency.",
   gpu_util_avg_pct: "Average GPU utilization across collected samples.",
   cpu_util_avg_pct: "Average total CPU utilization across collected samples.",
   gpu_energy_wh: "Estimated GPU-board energy used during the measured run, integrated from sampled power over elapsed time.",
@@ -260,6 +297,27 @@ function num(value: unknown): number | null {
 function int(value: unknown, fallback = 0): number {
   const n = num(value);
   return n === null ? fallback : Math.trunc(n);
+}
+
+function vramBudgetMib(cfg: BenchConfig): number {
+  return int(cfg.hardware?.vram_budget_mib)
+    || int(cfg.hardware?.vram_driver_usable_mib)
+    || int(cfg.hardware?.vram_total_mib);
+}
+
+function loadedHeadroomThresholdMib(budgetMib: number): number {
+  if (budgetMib <= 0) return 0;
+  if (budgetMib <= 4096) return 512;
+  if (budgetMib <= 8192) return 1024;
+  if (budgetMib <= 16384) return 2048;
+  if (budgetMib <= 24576) return 4096;
+  return 8192;
+}
+
+function highVramPressureFromHeadroom(cfg: BenchConfig, observedTotalPeakMib: number): boolean {
+  const budgetMib = vramBudgetMib(cfg);
+  if (budgetMib <= 0 || observedTotalPeakMib <= 0) return false;
+  return budgetMib - observedTotalPeakMib < loadedHeadroomThresholdMib(budgetMib);
 }
 
 function max(values: Array<number | null | undefined>): number {
@@ -363,9 +421,9 @@ export function finalizeBenchRun(payload: {
   const parsed = parseLlamaServerStderr(payload.stderr);
   const vramTotal = int(payload.cfg.hardware?.vram_total_mib);
   const peakVram = int(payload.run.vram_peak_mib);
+  const observedTotalPeak = int(payload.run.vram_total_peak_mib, peakVram);
   const sharedPeak = int(payload.run.shared_peak_mib);
   const confirm = int(payload.cfg.wddm_detection?.shared_delta_confirm_mib, 500);
-  const threshold = num(payload.cfg.wddm_detection?.vram_saturation_threshold) ?? 0.92;
   const saturation = vramTotal > 0 ? peakVram / vramTotal : 0;
   return {
     metric_schema_version: METRIC_SCHEMA_VERSION,
@@ -374,7 +432,7 @@ export function finalizeBenchRun(payload: {
     fit_status: inferFitStatus(parsed.fit_status, payload.run.ok === true, sharedPeak, confirm),
     fit_status_source: parsed.fit_status ? "llama.cpp" : "inferred",
     wddm_vram_saturation: round(saturation, 3),
-    wddm_flag_high_vram: saturation > threshold,
+    vram_flag_low_headroom: highVramPressureFromHeadroom(payload.cfg, observedTotalPeak),
     wddm_flag_shared_pos: sharedPeak > confirm,
   };
 }
@@ -399,7 +457,11 @@ export function contextSizeFromArgs(extraArgs: string | null | undefined): numbe
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-export function deriveResultFields(result: Record<string, unknown>, vramTotalMib: number): {
+export function deriveResultFields(
+  result: Record<string, unknown>,
+  vramTotalMib: number,
+  options: { vramBudgetMib?: number | null } = {},
+): {
   time_total_sec: number | null;
   headroom_mib: number;
   ctx_size: number | null;
@@ -411,11 +473,264 @@ export function deriveResultFields(result: Record<string, unknown>, vramTotalMib
   const timeTotal = promptN > 0 && evalN > 0 && promptTps > 0 && evalTps > 0
     ? round((promptN / promptTps) + (evalN / evalTps), 2)
     : null;
-  const headroom = Math.max(0, Math.trunc(vramTotalMib) - int(result.vram_peak_mib));
+  const budget = num(options.vramBudgetMib)
+    ?? num(result.vram_driver_usable_mib)
+    ?? num(result.vram_budget_mib)
+    ?? Math.trunc(vramTotalMib);
+  const peak = num(result.vram_total_peak_mib) ?? num(result.vram_peak_mib) ?? 0;
+  const headroom = Math.trunc(budget - peak);
   return {
     time_total_sec: timeTotal,
     headroom_mib: headroom,
     ctx_size: contextSizeFromArgs(typeof result.extra_args === "string" ? result.extra_args : ""),
+  };
+}
+
+function telemetryPointsForStorage(result: Record<string, unknown>): BenchTelemetryPoint[] {
+  const points: BenchTelemetryPoint[] = [];
+  if (Array.isArray(result.telemetry)) points.push(...result.telemetry as BenchTelemetryPoint[]);
+  if (Array.isArray(result.runs)) {
+    for (const run of result.runs as Array<Record<string, unknown>>) {
+      if (Array.isArray(run.telemetry)) points.push(...run.telemetry as BenchTelemetryPoint[]);
+    }
+  }
+  return points;
+}
+
+function requestDiskReadEvidence(result: Record<string, unknown>): { observed: boolean; peakMbS: number | null; deltaBytes: number | null } {
+  const requestPhases = new Set(["throughput", "latency_prompt", "latency_eval", "latency_reasoning", "latency_answer"]);
+  const points = telemetryPointsForStorage(result).filter((point) => requestPhases.has(String(point.phase)));
+  if (points.length === 0) return { observed: false, peakMbS: null, deltaBytes: null };
+  const processPeakMbS = max(points.map((point) => num(point.process_disk_read_mb_s)));
+  const systemPeakMbS = max(points.map((point) => num(point.disk_read_mb_s)));
+  const peakMbS = Math.max(processPeakMbS ?? 0, systemPeakMbS ?? 0);
+  const systemSamplesAboveThreshold = points.filter((point) => (num(point.disk_read_mb_s) ?? 0) >= 128).length;
+  const byteSamples = points.map((point) => num(point.process_disk_read_bytes)).filter((value): value is number => value !== null && value >= 0);
+  const deltaBytes = byteSamples.length >= 2 ? Math.max(...byteSamples) - Math.min(...byteSamples) : null;
+  return {
+    observed: processPeakMbS >= 128 || systemSamplesAboveThreshold >= 2 || (deltaBytes !== null && deltaBytes >= 512 * 1024 * 1024),
+    peakMbS,
+    deltaBytes,
+  };
+}
+
+
+const REQUEST_PAGE_READS_THRESHOLD_PER_SEC = 128;
+const REQUEST_PAGES_INPUT_THRESHOLD_PER_SEC = 512;
+const KV_EVAL_DROP_THRESHOLD_PCT = 15;
+const RAM_HEADROOM_PRESSURE_MIB = 2048;
+const PRIVATE_WORKING_SET_GAP_PRESSURE_MIB = 4096;
+
+function requestPageReadEvidence(result: Record<string, unknown>): {
+  observed: boolean;
+  pageReadsPeakPerSec: number | null;
+  pagesInputPeakPerSec: number | null;
+} {
+  const requestPhases = new Set(["throughput", "latency_prompt", "latency_eval", "latency_reasoning", "latency_answer"]);
+  const points = telemetryPointsForStorage(result).filter((point) => requestPhases.has(String(point.phase)));
+  if (points.length === 0) return { observed: false, pageReadsPeakPerSec: null, pagesInputPeakPerSec: null };
+  const pageReadsPeak = max(points.map((point) => num(point.system_page_reads_per_sec)));
+  const pagesInputPeak = max(points.map((point) => num(point.system_pages_input_per_sec)));
+  return {
+    observed: pageReadsPeak >= REQUEST_PAGE_READS_THRESHOLD_PER_SEC || pagesInputPeak >= REQUEST_PAGES_INPUT_THRESHOLD_PER_SEC,
+    pageReadsPeakPerSec: pageReadsPeak,
+    pagesInputPeakPerSec: pagesInputPeak,
+  };
+}
+
+function hasNoKvOffloadArg(args: unknown): boolean {
+  return /(?:^|\s)(?:-nkvo|--no-kv-offload)(?:\s|$)/.test(String(args ?? ""));
+}
+
+function kvComparableKey(result: Record<string, unknown>): string {
+  return [
+    String(result.model ?? ""),
+    String(result.variant ?? ""),
+    String(result.extra_args ?? ""),
+  ].join("|");
+}
+
+function evalDropPct(result: Record<string, unknown>, anchorEvalTps: number | null | undefined): number | null {
+  const evalTps = num(result.eval_tps);
+  if (anchorEvalTps === null || anchorEvalTps === undefined || !Number.isFinite(anchorEvalTps) || anchorEvalTps <= 0 || evalTps === null) return null;
+  return Math.max(0, round(((anchorEvalTps - evalTps) / anchorEvalTps) * 100, 1));
+}
+
+function allocationFailureDomain(result: Record<string, unknown>): { failed: boolean; domain: KvAllocationFailureDomain } {
+  if (result.ok === true) return { failed: false, domain: null };
+  const failure = result.failure as Record<string, unknown> | null | undefined;
+  const haystack = [
+    result.error,
+    result.failure_reason,
+    failure?.cause,
+    failure?.phase,
+    failure?.evidence,
+  ].map((value) => String(value ?? "")).join(" ").toLowerCase();
+  if (!/(oom|out of memory|failed to allocate|allocation|malloc|memory)/i.test(haystack)) return { failed: false, domain: null };
+  if (/(cuda|cudamalloc|ggml_cuda|vram)/i.test(haystack)) return { failed: true, domain: "gpu" };
+  if (/(host|ram|buffer of size|malloc|system memory)/i.test(haystack)) return { failed: true, domain: "host" };
+  return { failed: true, domain: "unknown" };
+}
+
+function ramPressureEvidence(result: Record<string, unknown>, requestObserved: boolean): boolean {
+  if (requestObserved) return true;
+  const ramAvailable = num(result.ram_available_before_load_mib);
+  const ramUsed = num(result.ram_used_peak_mib);
+  if (ramAvailable !== null && ramUsed !== null && ramAvailable - ramUsed <= RAM_HEADROOM_PRESSURE_MIB) return true;
+  const privateBytes = num(result.process_private_bytes_peak_mib);
+  const workingSet = num(result.process_working_set_peak_mib);
+  const pagefilePct = num(result.pagefile_usage_peak_pct);
+  if (privateBytes !== null && workingSet !== null && privateBytes - workingSet >= PRIVATE_WORKING_SET_GAP_PRESSURE_MIB && (pagefilePct ?? 0) > 0) return true;
+  const systemPageReads = num(result.system_page_reads_peak_per_sec);
+  const systemPagesInput = num(result.system_pages_input_peak_per_sec);
+  return (systemPageReads ?? 0) >= REQUEST_PAGE_READS_THRESHOLD_PER_SEC
+    || (systemPagesInput ?? 0) >= REQUEST_PAGES_INPUT_THRESHOLD_PER_SEC;
+}
+
+function normalizeMmapMode(value: unknown): "mmap-disabled" | "mmap-default" | "mmap-forced-after-oom" | "not-measured" {
+  const raw = String(value ?? "").toLowerCase();
+  if (raw === "mmap-disabled" || raw === "no-mmap") return "mmap-disabled";
+  if (raw === "mmap-default" || raw === "mmap-chosen") return "mmap-default";
+  if (raw === "mmap-forced-after-oom") return "mmap-forced-after-oom";
+  return "not-measured";
+}
+
+export function deriveStorageDiagnostics(result: Record<string, unknown>): {
+  model_storage: ModelStorage;
+  paging_state: PagingState;
+  storage_diagnostic_reason: string | null;
+  process_virtual_headroom_gap_mib: number | null;
+} {
+  if (result.ok !== true) {
+    return {
+      model_storage: "not-measured",
+      paging_state: "not-measured",
+      storage_diagnostic_reason: "No successful measured run is available for storage diagnostics.",
+      process_virtual_headroom_gap_mib: null,
+    };
+  }
+  const mmapMode = normalizeMmapMode(result.mmap_mode);
+  const workingSet = num(result.process_working_set_peak_mib);
+  const privateBytes = num(result.process_private_bytes_peak_mib);
+  const virtualBytes = num(result.process_virtual_bytes_peak_mib);
+  const processReadPeak = num(result.process_disk_read_peak_mb_s);
+  const systemReadPeak = num(result.disk_read_peak_mb_s);
+  const processReadDelta = num(result.process_disk_read_bytes_delta);
+  const loadMs = num(result.load_ms) ?? (num(result.load_sec) === null ? null : (num(result.load_sec) as number) * 1000);
+  const virtualGap = virtualBytes !== null && workingSet !== null
+    ? Math.max(0, virtualBytes - workingSet)
+    : null;
+  const modelStorage: ModelStorage = mmapMode === "mmap-disabled"
+    ? "memory-model"
+    : mmapMode === "mmap-default" || mmapMode === "mmap-forced-after-oom"
+      ? "file-backed-model"
+      : "not-measured";
+  const diskTelemetryMissing = processReadPeak === null
+    && systemReadPeak === null
+    && processReadDelta === null
+    && telemetryPointsForStorage(result).length === 0;
+  const readObserved = (processReadPeak !== null && processReadPeak >= 128)
+    || (systemReadPeak !== null && systemReadPeak >= 512)
+    || (processReadDelta !== null && processReadDelta >= 1024 * 1024 * 1024);
+  const slowMmapLoad = modelStorage === "file-backed-model" && loadMs !== null && loadMs >= 30000;
+  const requestDisk = requestDiskReadEvidence(result);
+  const requestPages = requestPageReadEvidence(result);
+  const requestObserved = requestDisk.observed || requestPages.observed;
+  const pagingState: PagingState = diskTelemetryMissing
+    ? "not-measured"
+    : requestObserved
+      ? "runtime-read"
+      : readObserved || slowMmapLoad
+        ? "load-read"
+        : "not-observed";
+  const reasonParts: string[] = [];
+  if (modelStorage === "memory-model") reasonParts.push("Model files were loaded eagerly with mmap disabled.");
+  if (modelStorage === "file-backed-model") reasonParts.push("Model files were mmap/file-backed.");
+  if (modelStorage === "not-measured") reasonParts.push("Model storage mode was not measured.");
+  if (virtualGap !== null) reasonParts.push(`Virtual address space exceeded working set by ${Math.round(virtualGap)} MiB.`);
+  if (privateBytes !== null && workingSet !== null) {
+    reasonParts.push(`Working set/private bytes were ${Math.round(workingSet)}/${Math.round(privateBytes)} MiB.`);
+  }
+  if (readObserved) {
+    reasonParts.push(`Disk read signal observed (process peak ${processReadPeak ?? "n/a"} MB/s, system peak ${systemReadPeak ?? "n/a"} MB/s).`);
+  }
+  if (requestDisk.observed) {
+    reasonParts.push(`Request-phase disk read observed (peak ${requestDisk.peakMbS ?? "n/a"} MB/s, delta ${requestDisk.deltaBytes ?? "n/a"} bytes).`);
+  }
+  if (requestPages.observed) {
+    reasonParts.push(`Request-phase page reads/input observed (${requestPages.pageReadsPeakPerSec ?? "n/a"}/${requestPages.pagesInputPeakPerSec ?? "n/a"} per sec).`);
+  }
+  if (slowMmapLoad) reasonParts.push(`Mmap load time was ${Math.round(loadMs)} ms.`);
+  return {
+    model_storage: modelStorage,
+    paging_state: pagingState,
+    storage_diagnostic_reason: reasonParts.length ? reasonParts.join(" ") : null,
+    process_virtual_headroom_gap_mib: virtualGap === null ? null : Math.round(virtualGap),
+  };
+}
+
+
+export function deriveKvDiagnostics(
+  result: Record<string, unknown>,
+  options: { sharedThresholdMib?: number | null; anchorEvalTps?: number | null } = {},
+): {
+  kv_configured_residence: KvConfiguredResidence;
+  kv_effective_residence: KvEffectiveResidence | null;
+  kv_pressure: KvPressure;
+  kv_pressure_reason: string | null;
+  kv_eval_drop_pct: number | null;
+  kv_allocation_failure_domain: KvAllocationFailureDomain;
+} {
+  const configured: KvConfiguredResidence = hasNoKvOffloadArg(result.extra_args) ? "cpu-kv" : "gpu-kv";
+  const sharedThreshold = Math.max(0, Math.trunc(options.sharedThresholdMib ?? 500));
+  const sharedPeak = num(result.shared_peak_mib) ?? 0;
+  const sharedObserved = sharedPeak >= sharedThreshold;
+  const disk = requestDiskReadEvidence(result);
+  const pages = requestPageReadEvidence(result);
+  const requestObserved = disk.observed || pages.observed;
+  const dropPct = evalDropPct(result, options.anchorEvalTps);
+  const dropObserved = dropPct !== null && dropPct >= KV_EVAL_DROP_THRESHOLD_PCT;
+  const allocation = allocationFailureDomain(result);
+  const ramPressure = configured === "cpu-kv" && ramPressureEvidence(result, requestObserved);
+  const lowVramHeadroom = result.vram_flag_low_headroom === true;
+  const gpuKvSharedPressure = configured === "gpu-kv"
+    && sharedObserved
+    && (lowVramHeadroom || requestObserved || sharedPeak >= 1024);
+
+  let pressure: KvPressure = "low";
+  if (allocation.failed) pressure = "allocation-failed";
+  else if (configured === "cpu-kv" && requestObserved && dropObserved) pressure = "paging-correlated";
+  else if (gpuKvSharedPressure && dropObserved) pressure = "expected-oom";
+  else if (gpuKvSharedPressure || ramPressure) pressure = "ram-pressure";
+  else if (configured === "cpu-kv" && options.anchorEvalTps == null && !requestObserved && !ramPressure) pressure = "not-measured";
+
+  let effective: KvEffectiveResidence | null = null;
+  if (configured === "gpu-kv") effective = gpuKvSharedPressure ? "gpu-cpu-kv" : "gpu-kv";
+  else if (pressure === "low") effective = "cpu-kv";
+  else if (pressure === "ram-pressure" || pressure === "paging-correlated" || pressure === "allocation-failed") effective = "cpu-disk-kv";
+
+  const reasonParts: string[] = [`configured ${configured}`];
+  if (effective) reasonParts.push(`effective ${effective}`);
+  if (sharedObserved) {
+    reasonParts.push(gpuKvSharedPressure
+      ? `shared ${sharedPeak} MiB >= ${sharedThreshold} MiB with corroborating KV pressure evidence`
+      : `shared ${sharedPeak} MiB >= ${sharedThreshold} MiB without corroborating KV pressure evidence`);
+  }
+  if (lowVramHeadroom) reasonParts.push("low VRAM headroom flag observed");
+  if (dropPct !== null) reasonParts.push(`eval drop ${dropPct}% vs local anchor`);
+  if (disk.observed) reasonParts.push(`request disk read peak ${disk.peakMbS ?? "n/a"} MB/s`);
+  if (pages.observed) reasonParts.push(`request page reads/input ${pages.pageReadsPeakPerSec ?? "n/a"}/${pages.pagesInputPeakPerSec ?? "n/a"} per sec`);
+  if (ramPressure && !requestObserved) reasonParts.push("RAM/pagefile pressure evidence observed");
+  if (allocation.failed) reasonParts.push(`allocation failure domain ${allocation.domain ?? "unknown"}`);
+  if (pressure === "not-measured") reasonParts.push("missing local anchor or pressure telemetry for CPU-KV classification");
+
+  return {
+    kv_configured_residence: configured,
+    kv_effective_residence: effective,
+    kv_pressure: pressure,
+    kv_pressure_reason: reasonParts.join(". ") + ".",
+    kv_eval_drop_pct: dropPct,
+    kv_allocation_failure_domain: allocation.domain,
   };
 }
 
@@ -475,6 +790,16 @@ export function buildReportRows(
     if (!current || disk > current.disk) coldByModel.set(model, { disk, loadMs });
   }
 
+  const kvAnchorEvalByConfig = new Map<string, number>();
+  for (const result of results) {
+    if ((result.workload_kind ?? "baseline") !== "baseline") continue;
+    const evalTps = num(result.eval_tps);
+    if (evalTps === null || evalTps <= 0) continue;
+    const key = kvComparableKey(result);
+    const current = kvAnchorEvalByConfig.get(key);
+    if (current === undefined || evalTps > current) kvAnchorEvalByConfig.set(key, evalTps);
+  }
+
   const memoryPolicies = deriveMemoryPolicies(results, vramTotalMib, {
     vramBudgetMib: options.vramBudgetMib ?? null,
     vramDriverUsableMib: options.vramDriverUsableMib ?? null,
@@ -486,6 +811,11 @@ export function buildReportRows(
   return results.map((result) => {
     const cold = coldByModel.get(String(result.model ?? ""));
     const paramsB = inferCapabilityParamsB(result);
+    const storageDiagnostics = deriveStorageDiagnostics(result);
+    const kvDiagnostics = deriveKvDiagnostics({ ...result, ...storageDiagnostics }, {
+      sharedThresholdMib: options.sharedThresholdMib ?? null,
+      anchorEvalTps: kvAnchorEvalByConfig.get(kvComparableKey(result)) ?? null,
+    });
     return {
       ...result,
       metric_schema_version: num(result.metric_schema_version) ?? METRIC_SCHEMA_VERSION,
@@ -540,7 +870,11 @@ export function buildReportRows(
       load_ms: num(result.load_ms) ?? (num(result.load_sec) === null ? null : round((num(result.load_sec) as number) * 1000, 2)),
       model_cold_load_ms: cold?.loadMs ?? null,
       model_cold_disk_read_peak_mb_s: cold?.disk ?? null,
-      ...deriveResultFields(result, vramTotalMib),
+      ...deriveResultFields(result, vramTotalMib, {
+        vramBudgetMib: options.vramBudgetMib ?? options.vramDriverUsableMib ?? null,
+      }),
+      ...storageDiagnostics,
+      ...kvDiagnostics,
       ...runStats(result),
       ...(memoryPolicies.get(String(result.id ?? "")) ?? {}),
     };
@@ -560,7 +894,6 @@ export function aggregateBenchResult(payload: {
   const first = runs[0];
   const vramTotal = int(cfg.hardware?.vram_total_mib);
   const confirm = int(cfg.wddm_detection?.shared_delta_confirm_mib, 500);
-  const satThreshold = num(cfg.wddm_detection?.vram_saturation_threshold) ?? 0.92;
 
   const vramPeakMed = int(median(runs.map((r) => num(r.vram_peak_mib))));
   const vramTotalPeakMed = int(median(runs.map((r) => num(r.vram_total_peak_mib) ?? num(r.vram_peak_mib))));
@@ -634,7 +967,7 @@ export function aggregateBenchResult(payload: {
     model_path: item.model_path,
     mmproj_path: item.mmproj_path,
     extra_args: item.extra_args,
-    mmap_mode: item.mmap_mode ?? first.mmap_mode ?? null,
+    mmap_mode: normalizeMmapMode(item.mmap_mode ?? first.mmap_mode ?? null),
     mmap_policy_reason: item.mmap_policy_reason ?? first.mmap_policy_reason ?? null,
     nommap_required_mib: item.nommap_required_mib ?? first.nommap_required_mib ?? null,
     ram_available_before_load_mib: item.ram_available_before_load_mib ?? first.ram_available_before_load_mib ?? null,
@@ -716,9 +1049,14 @@ export function aggregateBenchResult(payload: {
     process_virtual_bytes_peak_mib: roundOrNull(processVirtualBytesPeakMed, 0),
     process_disk_read_bytes_delta: int(max(runs.map((r) => num(r.process_disk_read_bytes_delta)))),
     process_disk_read_peak_mb_s: round(max(runs.map((r) => num(r.process_disk_read_peak_mb_s))), 1),
+    process_page_faults_delta: int(max(runs.map((r) => num(r.process_page_faults_delta)))),
+    process_page_faults_peak_per_sec: round(max(runs.map((r) => num(r.process_page_faults_peak_per_sec))), 1),
     disk_read_peak_mb_s: round(max(runs.map((r) => num(r.disk_read_peak_mb_s))), 1),
+    system_page_reads_peak_per_sec: round(max(runs.map((r) => num(r.system_page_reads_peak_per_sec))), 1),
+    system_pages_input_peak_per_sec: round(max(runs.map((r) => num(r.system_pages_input_peak_per_sec))), 1),
+    pagefile_usage_peak_pct: round(max(runs.map((r) => num(r.pagefile_usage_peak_pct))), 1),
     wddm_vram_saturation: satRatio,
-    wddm_flag_high_vram: satRatio > satThreshold,
+    vram_flag_low_headroom: highVramPressureFromHeadroom(cfg, vramTotalPeakMed),
     wddm_flag_shared_pos: sharedPeakMed > confirm,
     ok: true,
     error: null,
@@ -736,8 +1074,17 @@ export function aggregateBenchResult(payload: {
     sharedMinorUpperMib: cfg.wddm_detection?.shared_minor_upper_mib ?? undefined,
     sharedPressureUpperMib: cfg.wddm_detection?.shared_pressure_upper_mib ?? undefined,
   }).get(String(result.id ?? ""));
+  const storageDiagnostics = deriveStorageDiagnostics(result);
   return {
     ...result,
+    ...deriveResultFields(result, vramTotal, {
+      vramBudgetMib: cfg.hardware?.vram_budget_mib ?? cfg.hardware?.vram_driver_usable_mib ?? null,
+    }),
+    ...storageDiagnostics,
+    ...deriveKvDiagnostics({ ...result, ...storageDiagnostics }, {
+      sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? null,
+      anchorEvalTps: num(result.eval_tps),
+    }),
     ...(policy ?? {}),
   };
 }

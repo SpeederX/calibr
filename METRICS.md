@@ -5,6 +5,20 @@ how it should be interpreted. The benchmark target is llama.cpp inference on a
 specific machine. HTTP and SSE delivery are measured separately and are not
 treated as model throughput.
 
+## Metric schema version
+
+`metric_schema_version` is an internal provenance and staleness marker for
+result JSON files. It is not a promise to keep old reports compatible. During
+the current pre-user-base phase, a schema bump means older rows should be
+treated as historical evidence and re-run before they are used for current UAT,
+winner selection, or report claims.
+
+Increment it when a result field is added/removed or when the meaning of a
+derived metric changes. Schema v8 means the result can contain normal benchmark
+process-memory and storage diagnostics, and the high-VRAM decision flag is
+derived from absolute driver-budget headroom rather than a fixed saturation
+percentage.
+
 ## Two clocks
 
 calibr deliberately keeps two clocks separate:
@@ -17,29 +31,34 @@ calibr deliberately keeps two clocks separate:
 Server metrics describe inference. Client metrics describe delivery. A client
 timestamp must not be presented as token-generation time.
 
-## Vanilla control and calibr uplift
+## Control rows and calibr claims
 
-Every model has one `control_kind = vanilla` run using llama.cpp defaults
-instead of calibr's launch tuning. It uses the same measured request and repeat
-policy as the optimized configs, but context and allocation may differ because
-llama.cpp is allowed to choose its own defaults. This raw control is diagnostic:
-it shows what llama.cpp did out of the box, not necessarily an apples-to-apples
-throughput baseline.
+Every model can have a raw llama.cpp-default control
+(`row_role = raw_control`, usually `control_kind = vanilla`). It uses the same
+measured request/repeat policy as calibrated configs, but context, parallelism,
+KV cache type, mmap behavior, and allocation can differ because llama.cpp is
+allowed to choose its defaults. This row is diagnostic: it shows what
+llama.cpp did out of the box, not automatically an apples-to-apples throughput
+baseline.
 
-Context-primary models may also have `control_kind = vanilla-matched` baselines
-at the largest valid calibrated context. They progressively add a requested
-context, `--parallel 1`, and the primary KV cache type while leaving the
-remaining runtime defaults alone. These matched baselines are excluded from
-winner selection, but the most constrained matched baseline is preferred for
-the report uplift claim because it avoids comparing a 32K calibrated run
-against a 126K/262K raw llama.cpp default profile. Older result files may call
-the same rows `vanilla-adjacent`; treat that value as a legacy alias.
+Fair controls (`row_role = fair_control`) are allowed only when they declare a
+target candidate and matched dimensions:
 
-Baseline campaigns may also contain dynamic max-context comparison rows with
+```text
+fair_control_target_id
+fair_control_matched_dims
+fair_control_reason
+```
+
+A matched row without a target remains diagnostic even if older files call it
+`vanilla-matched` or `vanilla-adjacent`. Controls and diagnostics are excluded
+from winner selection and launcher generation.
+
+Baseline campaigns may contain dynamic rescue rows with
 `dynamic_plan_reason`. They are created after the vanilla probe, not during
 static plan expansion. If vanilla already loads the model's declared max
-context, lower context anchors are skipped and calibr adds focused max-context
-KV/parallel comparisons instead. `q5_1` KV rows force `--flash-attn on`.
+context, lower context anchors may be skipped. Additional KV ablations belong to
+explicit advanced/exhaustive scopes, not to hidden dynamic baseline expansion.
 If vanilla fails with direct capacity evidence, dynamic rescue rows use
 `dynamic_plan_reason = vanilla_capacity_rescue` and represent a simple fit
 search over lower KV precision and lower context, not a throughput optimization
@@ -51,12 +70,11 @@ When both runs complete:
 
 `uplift_pct = uplift_tps / baseline_eval_tps * 100`
 
-The report compares a winner with the matched vanilla baseline from the same
-benchmark session when available, otherwise with the raw vanilla control. If
-the comparison baseline fails to load or complete and an optimized
-config succeeds, the outcome is reported as “calibr made it usable”; no
-percentage is calculated from a missing or zero baseline. Controls are
-excluded from winner selection and launcher generation.
+The report compares a winner with a valid fair control from the same
+benchmark session when available, otherwise with the raw control. If the comparison
+baseline fails to load or complete and an optimized config succeeds, the
+outcome is reported as "calibr made it usable"; no percentage is calculated
+from a missing or zero baseline.
 
 ## Request sequence
 
@@ -292,6 +310,23 @@ target <= context size - context reserve - generated tokens
 
 The reserve covers chat-template overhead and the measured suffix.
 
+### Adaptive speed-sweep fields
+
+Ordered offload and MoE sweeps can stop after passing their measured throughput
+peak. The result that updates the adaptive state records:
+
+```text
+speed_sweep_relation         = first | new_peak | near_peak | below_peak
+speed_sweep_best_eval_tps    = best median eval throughput seen in the sweep
+speed_sweep_below_peak_count = consecutive confirmed descending points
+speed_sweep_stop_triggered   = whether this result stopped the remaining sweep
+```
+
+The configured defaults treat a result within 2% of the peak as a near tie and
+stop after two consecutive descending points. An adaptive stop marks unmeasured
+remaining configs as skipped work, not failures; rows already measured retain
+their normal winner eligibility. Full-curve mode disables the stop.
+
 ## Launch profile fields
 
 These fields explain what was requested and what llama-server actually loaded.
@@ -306,6 +341,16 @@ They are provenance, not ranking metrics.
 | `layers_offloaded` | `offloaded X/Y layers` from llama-server logs | Shows actual offload reported by llama.cpp. |
 | `effective_parallel_slots`, `effective_n_parallel` | `n_slots` / `n_parallel` log lines | Explains vanilla/default runs that auto-parallelize differently from calibr's measured profile. |
 | `flash_attention_state` | Flash Attention scheduler log line, when present | Explains cache profiles that are syntactically accepted but fail because the backend disables Flash Attention. |
+
+### Conditional KV-rescue provenance
+
+`conditional_kind = kv_rescue` identifies a conditional capacity probe;
+`conditional_source_id` points to its primary config. The rescue keeps the same
+context target, offload, and runtime profile while changing only the K/V cache
+types. It runs only after the primary exhausts retries with direct `load_oom` or
+`cuda_kv_cache_oom` evidence. A successful rescue means the requested context
+fits with an explicit cache-quality compromise; it is not the primary/default
+profile.
 
 ## Timeline phases
 
@@ -351,11 +396,15 @@ VRAM run = system VRAM peak - pre-run VRAM baseline
 
 ### `shared_peak_mib`
 
-Growth in shared GPU memory above its pre-run baseline. calibr treats it as
-confirmed spill only after the configured confirmation threshold. For
-`moe-cpu` configs, shared allocation can be intentional CPU expert mapping;
-it remains diagnostic and affects fit only when llama.cpp explicitly reports
-a fit failure. Throughput degradation remains the empirical cost signal.
+Growth in shared GPU memory above its pre-run baseline. The controlling setting
+is `wddm_detection.shared_delta_confirm_mib`, which defaults to 500 MiB. Values
+at or below the floor are treated as background/counter noise. Crossing the
+floor establishes meaningful shared allocation, not confirmed spill by itself.
+For `moe-cpu` configs, shared allocation can be intentional CPU expert mapping;
+it remains diagnostic and does not by itself make the row `stretch` or
+`spill-confirmed`. Stronger pressure claims require paging/storage evidence,
+memory failure, measured degradation on the applicable sweep surface, or very
+low usability.
 
 ### `vram_available_for_run_mib`, `vram_pressure_ratio`, and headroom
 
@@ -375,6 +424,14 @@ vram_budget_mib = NVIDIA FB Memory Total - FB Memory Reserved
                   or detected physical VRAM when the driver field is unavailable
 ```
 
+`vram_budget_source` records the provenance:
+
+```text
+nvidia_fb_reserved      = driver total minus driver-reserved framebuffer
+physical_total_fallback = detected physical VRAM because driver-usable data was unavailable
+configured              = explicit configured/runtime budget
+```
+
 The ratio is descriptive. It tells how much of the configured run budget was
 used, but it is not proof of spill and does not by itself make a run `stretch`.
 Observed shared-memory growth and throughput behavior carry the stronger spill
@@ -390,6 +447,28 @@ vram_run_headroom_mib = vram_budget_mib - observed total VRAM peak
 A negative value means the run exceeded the configured/driver usable budget.
 Resource-fit decisions use this absolute MiB headroom plus observed
 shared-memory/degradation evidence, not a universal percentage threshold.
+
+`vram_flag_low_headroom` is the display/watchlist flag for rows whose observed
+total VRAM peak leaves only a small absolute MiB headroom inside the canonical
+VRAM budget. It is intentionally not based on a fixed `peak / total` percentage.
+`wddm_vram_saturation` can still be shown as a descriptive ratio, but it is not
+the decision rule.
+
+Current resource-fit headroom bands are derived from the canonical VRAM budget:
+
+```text
+loaded_headroom_threshold_mib      = round(vram_budget_mib / 8)
+comfortable_headroom_threshold_mib = loaded_headroom_threshold_mib * 2
+light_headroom_threshold_mib       = loaded_headroom_threshold_mib * 4
+
+examples:
+  4096 MiB  -> loaded 512 MiB
+  8192 MiB  -> loaded 1024 MiB
+  16384 MiB -> loaded 2048 MiB
+  24576 MiB -> loaded 3072 MiB
+  49152 MiB -> loaded 6144 MiB
+  98304 MiB -> loaded 12288 MiB
+```
 
 ### `decode_usability`, `response_usability`, and `usability`
 
@@ -426,6 +505,36 @@ Rows without latency data get `response_usability = unknown`; calibr does not
 invent a response-latency estimate. Normal winner eligibility rejects
 `crawl`/`unusable` decode bands unless a future explicit experimental mode asks
 for frontier curiosities.
+
+### `measurement_confidence`
+
+Confidence describes claim scope, not the raw metric value:
+
+```text
+reliable = complete row with no major spread/limitation detected
+noisy    = complete row, but eval spread > 15% or suspicious degradation
+limited  = useful row with constrained claim scope
+partial  = incomplete evidence; not winner-eligible
+failed   = no measured result for ranking
+```
+
+Normal winner eligibility accepts `reliable` and `noisy`. `limited` can win
+only as an explicitly marked fallback when no normal eligible candidate exists
+for the model/objective. `partial` and `failed` never become normal winners.
+
+KV pressure is also part of winner eligibility:
+
+```text
+kv_pressure in [paging-correlated, expected-oom, allocation-failed]
+  -> not winner-eligible
+
+kv_pressure = ram-pressure
+  -> still eligible, but loses a safety near-tie to kv_pressure = low
+```
+
+This keeps successful-but-pressured rows visible in diagnostics while preventing
+known paging-correlated, expected-OOM, or allocation-failed states from becoming
+launcher winners.
 
 ### `context_growth_mib_per_1k`
 
@@ -467,16 +576,45 @@ Values are `ok`, `imminent`, `unknown`, or `not-applicable`.
 - `not-applicable`: the run is already at the model's declared maximum context,
   so there is no next context step to predict.
 
+### Memory state and degradation fields
+
+`memory_state` describes the observed/predictive context-memory condition and
+`memory_state_reason` records the evidence used for the row:
+
+```text
+dedicated                    = allocation remained in dedicated VRAM
+saturated                    = dedicated VRAM has low absolute headroom
+shared_allocated             = shared allocation exists without correlated degradation
+spill_risk                   = corroborated shared pressure without a confirmed cliff
+spill_correlated_degradation = shared pressure and KV-fill degradation correlate
+moe_shared_ambiguous         = CPU expert mapping and GPU spill are not separable
+```
+
+`estimated_cliff_tokens` is available only when comparable clean context points
+support an allocation slope. `cliff_degradation_pct` compares measured KV-fill
+throughput beyond that estimate with the clean pre-cliff trend:
+
+```text
+cliff_degradation_pct = max(0, (expected_eval - measured_eval) / expected_eval) * 100
+```
+
+The emitted `degradation` band is `unknown`, `none` (<15%), `mild` (15-<30%),
+`severe` (30-<50%), or `critical` (>=50%). It describes relative collapse from
+the local clean trend, not absolute usability. `context_growth_confidence` is
+`measured` or `unavailable`; `context_growth_source` states which comparable
+profile supplied the slope. The next-step cost, headroom, risk, and reason fields
+carry the corresponding prediction provenance.
+
 ### `mmap_mode`
 
 How calibr loaded the model with respect to llama.cpp mmap behavior:
 
 ```text
-no-mmap                = calibr requested --no-mmap
-mmap-chosen           = calibr left mmap enabled before load
+mmap-disabled         = calibr requested --no-mmap
+mmap-default          = calibr left llama.cpp mmap enabled/default before load
 mmap-forced-after-oom = --no-mmap failed at load with host allocation OOM,
                          then calibr retried the same config with mmap
-unknown               = legacy/external result without provenance
+not-measured          = legacy/external result without provenance
 ```
 
 `mmap_mode` is provenance, not a speed metric. It changes how RAM and disk
@@ -488,7 +626,7 @@ generate slowly with mmap.
 Planning chooses mmap directly only when:
 
 ```text
-model_total_size_mib + mmproj_size_mib > ram_available_before_load_mib
+nommap_required_mib > ram_available_before_load_mib + vram_driver_usable_mib
 ```
 
 Otherwise calibr can try `--no-mmap`; if the observed load error is a host
@@ -501,9 +639,10 @@ Inputs used for mmap planning:
 ```text
 nommap_required_mib = model_total_size_mib + mmproj_size_mib
 ram_available_before_load_mib = available system RAM before planning/load
+vram_driver_usable_mib = driver-reported usable dedicated VRAM budget
 ```
 
-These are absolute MiB values, not percentages.
+These are absolute MiB values, not percentages. The pre-load comparison is a coarse guard for whether a no-mmap attempt is plausible; the observed load result remains the source of truth.
 
 ### `mmap_rescue_reason` and `mmap_rescue_alloc_bytes`
 
@@ -528,11 +667,16 @@ browser, file cache, and other applications active during the benchmark.
 Schema v7 adds per-`llama-server` process telemetry:
 
 ```text
-process_working_set_peak_mib     = peak physical RAM resident in llama-server
-process_private_bytes_peak_mib   = peak private/committed process memory
-process_virtual_bytes_peak_mib   = peak virtual address space
-process_disk_read_bytes_delta    = bytes read by llama-server during the run
-process_disk_read_peak_mb_s      = peak process-level disk read rate
+process_working_set_peak_mib       = peak physical RAM resident in llama-server
+process_private_bytes_peak_mib     = peak private/committed process memory
+process_virtual_bytes_peak_mib     = peak virtual address space
+process_disk_read_bytes_delta      = bytes read by llama-server during the run
+process_disk_read_peak_mb_s        = peak process-level disk read rate
+process_page_faults_delta          = process page-fault counter delta
+process_page_faults_peak_per_sec   = peak process page-fault rate
+system_page_reads_peak_per_sec     = peak system Page Reads/sec counter
+system_pages_input_peak_per_sec    = peak system Pages Input/sec counter
+pagefile_usage_peak_pct            = peak total pagefile usage percent
 ```
 
 Timeline points can also include:
@@ -540,18 +684,156 @@ Timeline points can also include:
 ```text
 process_working_set_mib
 process_private_bytes_mib
+process_virtual_bytes_mib
+process_disk_read_bytes
 process_disk_read_mb_s
+process_page_faults
+process_page_faults_per_sec
+system_page_reads_per_sec
+system_pages_input_per_sec
+pagefile_usage_pct
 ```
 
 These fields are numeric telemetry, not recommendation labels. Interpretation
-depends on `mmap_mode`:
+depends on `mmap_mode` and on whether the signal is process-level or
+system-level:
 
-- with `no-mmap`, working set/private bytes are closer to eager host-memory
-  load;
-- with `mmap`, low working set does not mean the model is small; pages can
-  remain file-backed and be faulted in on demand;
+- with `mmap-disabled`, working set/private bytes are closer to eager
+  host-memory load;
+- with `mmap-default` or `mmap-forced-after-oom`, low working set does not mean
+  the model is small; pages can remain file-backed and be faulted in on demand;
 - high process disk reads during load are expected for large models, while high
-  process disk reads during eval indicate possible storage-bound behavior.
+  process disk reads during eval indicate runtime storage involvement;
+- `process_page_faults_*` is a process counter. On Windows it includes soft and
+  hard faults, so it is not by itself proof of disk paging;
+- `system_page_reads_*` and `system_pages_input_*` are system-wide hard-fault
+  disk-read signals. They are closer to physical paging evidence, but they are
+  not process-specific;
+- `pagefile_usage_peak_pct` is system pagefile pressure, not model residency.
+
+`process_virtual_bytes_peak_mib` and
+`process_virtual_headroom_gap_mib` are mmap/file-backed diagnostics only. They
+must not be used as proof that runtime paging happened.
+
+### Model storage and paging diagnostics
+
+Schema v10 replaces the earlier `storage_residency` / `storage_pressure`
+prototype labels with two smaller fields derived from normal benchmark
+telemetry:
+
+```text
+mmap_mode     = mmap-default | mmap-disabled | mmap-forced-after-oom | not-measured
+model_storage = not-measured | memory-model | file-backed-model
+paging_state  = not-measured | not-observed | load-read | runtime-read
+process_virtual_headroom_gap_mib = process_virtual_bytes_peak_mib - process_working_set_peak_mib
+```
+
+`model_storage` answers how model files are backed:
+
+- `memory-model`: mmap disabled; model files were loaded through eager host
+  allocation;
+- `file-backed-model`: mmap/file-backed model files; this is not a negative
+  label;
+- `not-measured`: mmap provenance or required process telemetry is missing.
+
+`paging_state` answers where disk reads were observed:
+
+- `not-observed`: no material disk-read signal in available telemetry;
+- `load-read`: disk read around load/setup, without request-phase evidence;
+- `runtime-read`: disk read during request work such as prefill/eval/KV-fill;
+- `not-measured`: disk counters or phase attribution are missing.
+
+These fields are diagnostic. They do not by themselves make a winner claim and
+do not mark a model as unusable. A file-backed model with runtime reads and good
+decode/response usability remains usable. Storage only affects recommendation
+wording when paired with crawl/blocked usability, failure, unstable runs, or a
+future validated storage-degradation rule.
+
+Current diagnostic read thresholds are intentionally simple drilldown hints:
+
+```text
+large virtual/working-set gap >= 32768 MiB
+process disk read peak        >= 128 MB/s
+system disk read peak         >= 512 MB/s
+process disk read delta       >= 1 GiB
+slow mmap load                >= 30000 ms
+```
+
+The thresholds identify obvious storage involvement. They are not proof that
+storage caused a performance drop.
+
+### KV residence and pressure diagnostics
+
+Schema v12 adds KV-specific residence and pressure fields:
+
+```text
+kv_configured_residence = gpu-kv | cpu-kv
+kv_effective_residence  = gpu-kv | gpu-cpu-kv | cpu-kv | cpu-disk-kv | null
+kv_pressure             = low | ram-pressure | paging-correlated | expected-oom | allocation-failed | not-measured
+kv_eval_drop_pct        = eval drop versus same-config local baseline
+kv_allocation_failure_domain = gpu | host | unknown | null
+```
+
+`kv_configured_residence` is derived from launch args and current CUDA default
+semantics:
+
+```text
+-nkvo / --no-kv-offload present -> cpu-kv
+otherwise                       -> gpu-kv
+```
+
+`kv_effective_residence` is derived from observed pressure:
+
+```text
+gpu-kv + no corroborated shared pressure -> gpu-kv
+gpu-kv + shared pressure plus headroom/drop/request evidence -> gpu-cpu-kv
+cpu-kv + low pressure                   -> cpu-kv
+cpu-kv + RAM/pagefile pressure          -> cpu-disk-kv
+```
+
+`kv_pressure` is interpretive and uses local evidence:
+
+```text
+low               = no KV-specific pressure signal
+ram-pressure      = corroborated shared/RAM pressure without correlated failure/degradation
+paging-correlated = CPU-KV + request page/disk read + eval drop >= 15%
+expected-oom      = GPU-KV + corroborated shared pressure + eval drop >= 15%
+allocation-failed = GPU or host allocation failure
+not-measured      = pressure telemetry or local anchor missing
+```
+
+Winner policy interpretation:
+
+```text
+low               = clean KV state
+ram-pressure      = eligible, but lower priority than low inside the 5% safety near-tie band
+paging-correlated = not winner-eligible
+expected-oom      = not winner-eligible
+allocation-failed = not winner-eligible; row is failed/unusable, not stretch
+not-measured      = handled by the normal confidence/usability gates
+```
+
+In the safety-balanced profile, after the normal safety and eval near-tie checks,
+calibr prefers better KV cache quality, then cleaner KV pressure, then larger
+context, then lower shared/VRAM use. This lets a MoE run sacrifice a small amount
+of speed to retreat from shared/KV pressure when the result is otherwise a
+near-tie.
+
+Current diagnostic constants:
+
+```text
+shared memory material floor = 500 MiB
+shared-only pressure rule    = requires low VRAM headroom, request page/disk reads, shared >= 1024 MiB, or allocation evidence; eval drop alone is not enough
+KV eval drop threshold       = 15%
+request Page Reads/sec floor = 128
+request Pages Input/sec floor = 512
+RAM headroom pressure floor  = 2048 MiB
+private-working-set gap floor = 4096 MiB
+```
+
+These fields do not replace `model_storage`, `paging_state`, or
+`shared_memory_class`. They combine those source signals with KV configuration
+and local performance/failure evidence.
 
 ### CPU/GPU utilization
 
@@ -592,13 +874,70 @@ With an even number of samples calibr uses the lower middle value. This keeps a
 single optimistic spike from winning. Risk metrics such as peak power,
 temperature, RAM growth, and disk throughput use the maximum.
 
+### `eval_spread_pct`
+
+Relative decode variability across the repeated runs of one config:
+
+```text
+eval_spread_pct = (eval_max_tps - eval_min_tps) / median(eval_tps) * 100
+```
+
+Single-run configs store `0.0`; the value is measured, never estimated. The
+report claim noise gate consumes this spread before turning a delta into an
+improvement/regression claim:
+
+```text
+combined_noise_band_pct = max(candidate eval_spread_pct,
+                              baseline eval_spread_pct,
+                              5%)
+```
+
+When `abs(delta_pct) <= combined_noise_band_pct`, the report states parity
+within noise instead of an improvement/regression. Declared dimensions such as
+context and K/V profile are configuration facts and do not pass through this
+measurement-noise gate.
+
+## Structured runtime failures
+
+Failed attempts can carry a `failure` object:
+
+```text
+phase           = preflight | compatibility | spawn | load | context_init |
+                  readiness | warmup | workload_prepare | kv_fill |
+                  completion | persistence | unknown
+cause           = model_missing | unsupported_architecture |
+                  unsupported_argument | incompatible_cache_profile |
+                  engine_assert | cuda_kv_cache_oom | load_oom |
+                  load_process_exit | readiness_timeout | request_timeout |
+                  transport_error | invalid_completion | user_cancelled |
+                  engine_unavailable | persistence_error | unknown
+action          = retry_same_config | skip_config_continue |
+                  skip_larger_targets | abandon_profile | abandon_heavier |
+                  abandon_model | reduce_kv_cache_or_context |
+                  abort_benchmark
+retryable       = whether the same config may be attempted again
+attempts        = measured attempt count
+retry_exhausted = whether the configured retry budget was consumed
+evidence        = concise normalized source message
+```
+
+An `engine_assert` is a compatibility/profile failure, not OOM evidence.
+Ambiguous exits, readiness timeouts, transport errors, and invalid completions
+are not interpreted as capacity failures merely because the run did not finish.
+
 ## Compatibility
 
-Metric schema version 7 adds process RAM and process disk-I/O telemetry.
-Version 6 adds driver-derived VRAM budget and memory-policy fields. Version 5
-adds full run timestamps, duration, and integrated GPU energy. Version 4 makes
-one full streaming request the common source for throughput and latency.
-Version 3 introduced the server/client clock split.
+Metric schema version 12 adds KV residence/pressure diagnostics. Version 11 adds page-fault/page-read telemetry for paging
+analysis: process page faults, system page reads/pages input, and pagefile
+usage. Version 10 replaced the prototype `storage_residency` /
+`storage_pressure` labels with `model_storage` and the simplified
+`paging_state` taxonomy. Version 9 added the previous prototype paging state.
+Version 8 added normal benchmark storage diagnostics and replaced the old
+fixed-percentage high-VRAM decision flag with `vram_flag_low_headroom`.
+Version 7 adds process RAM and process disk-I/O telemetry. Version 6 adds driver-derived VRAM budget and memory-policy fields.
+Version 5 adds full run timestamps, duration, and integrated GPU energy.
+Version 4 makes one full streaming request the common source for throughput and
+latency. Version 3 introduced the server/client clock split.
 Legacy aliases remain:
 
 | Legacy field | Current meaning |

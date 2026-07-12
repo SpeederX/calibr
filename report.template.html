@@ -391,8 +391,8 @@
 
   <h2>Shared memory spillover watchlist</h2>
   <p class="meta">Configs where GPU-addressable system memory grew during the run
-    (WDDM shared memory on Windows, GTT on AMD/Linux) or where VRAM peak crossed
-    the saturation threshold (suspected). Confirming that spillover actually
+    (WDDM shared memory on Windows, GTT on AMD/Linux) or where the observed VRAM
+    peak left only a small absolute driver-budget headroom. Confirming that spillover actually
     drops eval speed at the cliff needs the prefill/KV-fill load curves from a
     <b>load-curve</b> or <b>exhaustive</b> run, so this list can be empty on a
     baseline-only campaign.</p>
@@ -596,6 +596,10 @@ function kvQualityValue(result) {
 }
 
 function isSafe(result, confirmMib = DEFAULT_CONFIRM_MIB) {
+    const kvPressure = String(result.kv_pressure ?? "").trim().toLowerCase();
+    if (kvPressure === "allocation-failed" || kvPressure === "expected-oom" || kvPressure === "paging-correlated") {
+        return false;
+    }
     if (result.sweep === "moe-cpu" && result.fit_status_source !== "llama.cpp")
         return true;
     if (result.fit_status === "failed_but_running")
@@ -650,17 +654,49 @@ function isUsabilityWinnerEligible(result) {
         || usability === "ultra-fast";
 }
 
+function isKvWinnerEligible(result) {
+    const pressure = String(result.kv_pressure ?? "").trim().toLowerCase();
+    return pressure !== "allocation-failed"
+        && pressure !== "expected-oom"
+        && pressure !== "paging-correlated";
+}
+
 function isNormalWinnerEligible(result) {
     if (!isWinnerEligible(result))
         return false;
     if (!isUsabilityWinnerEligible(result))
+        return false;
+    if (!isKvWinnerEligible(result))
         return false;
     const confidence = measurementConfidence(result);
     return confidence === "" || confidence === "reliable" || confidence === "noisy";
 }
 
 function isLimitedWinnerFallbackEligible(result) {
-    return isWinnerEligible(result) && isUsabilityWinnerEligible(result) && measurementConfidence(result) === "limited";
+    return isWinnerEligible(result)
+        && isUsabilityWinnerEligible(result)
+        && isKvWinnerEligible(result)
+        && measurementConfidence(result) === "limited";
+}
+
+function kvStabilityRank(result) {
+    const pressure = String(result.kv_pressure ?? "").trim().toLowerCase();
+    switch (pressure) {
+        case "":
+        case "low":
+            return 4;
+        case "not-measured":
+            return 3;
+        case "ram-pressure":
+            return 2;
+        case "paging-correlated":
+        case "expected-oom":
+            return 1;
+        case "allocation-failed":
+            return 0;
+        default:
+            return 3;
+    }
 }
 
 function computeAnchors(results) {
@@ -729,6 +765,10 @@ function isBetterWinner(candidate, current, profile, options = {}) {
     const currentKv = kvQualityValue(current);
     if (candidateKv !== currentKv)
         return candidateKv > currentKv;
+    const candidateKvStability = kvStabilityRank(candidate);
+    const currentKvStability = kvStabilityRank(current);
+    if (candidateKvStability !== currentKvStability)
+        return candidateKvStability > currentKvStability;
     const candidateCtx = ctxValue(candidate);
     const currentCtx = ctxValue(current);
     if (candidateCtx !== currentCtx)
@@ -794,7 +834,7 @@ const SCORERS = {
   },
   safety: {
     label: 'Safety-balanced',
-    desc: 'Safe configs first; within 5% eval speed, prefer better KV cache quality, then larger context, then lower shared/VRAM use.',
+    desc: 'Safe configs first; within 5% eval speed, prefer better KV cache quality, then cleaner KV pressure, then larger context, then lower shared/VRAM use.',
     score: d => winnerScore(d, 'safety', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
   },
   overall: {
@@ -1622,7 +1662,7 @@ function metricBars(configs, m, labelFn) {
     const pct = Math.min(100, (value / maxv) * 100);
     const fillStyle = 'width:' + pct + '%;' + (m.grad ? 'background:' + speedGradient(value, m.grad) + ';' : '');
     const badge = d.wddm_flag_shared_pos ? ' <span class="wddm">[WDDM +' + d.shared_peak_mib + 'MiB]</span>' :
-                  d.wddm_flag_high_vram  ? ' <span class="wddm">[VRAM ' + Math.round(d.wddm_vram_saturation * 100) + '%]</span>' : '';
+                  d.vram_flag_low_headroom ? ' <span class="wddm">[VRAM low headroom]</span>' : '';
     const annHtml = m.annotate ? '<div class="ann">' + m.annotate(d) + '</div>' : '';
     const winCls = isWinnerId(d.id) ? ' is-winner' : '';
     return '<div class="bar-row mode-' + m.key + (m.annotate ? ' bar-row-ann' : '') + winCls + '">' +
@@ -1948,7 +1988,7 @@ timelineRun.addEventListener('change', () => {
 // WDDM watchlist (scope-aware: recomputed per rerender from VIEW)
 // ===========================================================================
 function renderWddmWatchlist() {
-  const flagged = VIEW.filter(d => d.ok && (d.wddm_flag_shared_pos || d.wddm_flag_high_vram));
+  const flagged = VIEW.filter(d => d.ok && (d.wddm_flag_shared_pos || d.vram_flag_low_headroom));
   const wddmEl = document.getElementById('wddm-list');
   if (flagged.length === 0) {
     wddmEl.innerHTML = '<p class="meta">None. No shared-memory spillover detected in the visible scope.</p>';
@@ -1981,8 +2021,8 @@ function fitLabel(c) {
       case 'shared-allocated': return 'shared allocated';
       case 'spill-risk': return 'might spill at high context';
       case 'spill-confirmed': return 'spill confirmed';
-      case 'mixed-expected': return 'mixed expected';
-      case 'mixed-pressure': return 'mixed pressure';
+      case 'mixed-expected': return 'mixed by design';
+      case 'mixed-pressure': return 'mixed pressure (legacy)';
       case 'memory-failed': return 'memory failed';
     }
     if (c.memory_state === 'spill_correlated_degradation') return 'spill + degradation';
@@ -2131,7 +2171,7 @@ function layersLabel(d) {
 
 function workloadLabel(d) {
   if (rowRole(d) === 'raw_control' || d.control_kind === 'vanilla') return 'vanilla control';
-  if (isVanillaMatched(d)) return 'matched vanilla baseline';
+  if (isVanillaMatched(d)) return rowRole(d) === 'fair_control' ? 'fair control' : 'matched control diagnostic';
   const kind = d.workload_kind || 'baseline';
   if (kind === 'prefill') return 'prefill ' + (d.workload_prompt_tokens ?? d.prefill_target_tokens ?? '?') + ' tok';
   if (kind === 'kv-fill') {

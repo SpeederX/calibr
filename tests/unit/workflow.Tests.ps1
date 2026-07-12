@@ -135,6 +135,47 @@ Describe "Workflow empty local-folder handling" {
     }
 }
 
+Describe "Workflow dynamic diagnostic scope" {
+    It "runs the diagnostic pass only for newly added MoE workload ids" {
+        $origCatalog = $script:CALIBR_CATALOG
+        $origPlan = $script:CALIBR_PLAN
+        $origInclude = Get-Variable -Scope Script -Name CALIBR_BENCH_INCLUDE_IDS -ErrorAction SilentlyContinue
+        $tmpCatalog = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-diagnostic-catalog-{0}.json" -f [guid]::NewGuid().ToString('N'))
+        $tmpPlan = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-diagnostic-plan-{0}.json" -f [guid]::NewGuid().ToString('N'))
+        $script:CALIBR_CATALOG = $tmpCatalog
+        $script:CALIBR_PLAN = $tmpPlan
+        $script:benchScopes = @()
+        function Invoke-Discover { '[{"model":"M"}]' | Out-File -Encoding utf8 $script:CALIBR_CATALOG }
+        function Invoke-Plan { '[{"id":"base_a","model":"M"}]' | Out-File -Encoding utf8 $script:CALIBR_PLAN }
+        function Invoke-Bench {
+            $scope = @()
+            $include = Get-Variable -Scope Script -Name CALIBR_BENCH_INCLUDE_IDS -ErrorAction SilentlyContinue
+            if ($include) { $scope = @($include.Value) }
+            $script:benchScopes += ,@($scope)
+        }
+        function Add-MoeWorkloadDiagnostics { return @("diag_a", "diag_b") }
+        try {
+            $ran = Invoke-WorkflowBenchCycle -PlanningPolicy (New-PlanningPolicy)
+            Assert-Equal $true $ran
+            Assert-Equal 2 $script:benchScopes.Count
+            Assert-Equal 0 $script:benchScopes[0].Count
+            Assert-Equal 2 $script:benchScopes[1].Count
+            Assert-Equal "diag_a" $script:benchScopes[1][0]
+            Assert-Equal "diag_b" $script:benchScopes[1][1]
+            Assert-Equal $null (Get-Variable -Scope Script -Name CALIBR_BENCH_INCLUDE_IDS -ErrorAction SilentlyContinue)
+        } finally {
+            $script:CALIBR_CATALOG = $origCatalog
+            $script:CALIBR_PLAN = $origPlan
+            if ($origInclude) {
+                $script:CALIBR_BENCH_INCLUDE_IDS = $origInclude.Value
+            } else {
+                Remove-Variable -Scope Script -Name CALIBR_BENCH_INCLUDE_IDS -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $tmpCatalog,$tmpPlan -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Describe "Workflow state cleanup" {
     It "restores outer catalog filters when a catalog entry fails" {
         # Make the workflow proceed to the loop without spawning node for the pre-pass.

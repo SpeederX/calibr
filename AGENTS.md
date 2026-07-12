@@ -1,8 +1,8 @@
 # calibr — repository operating guide
 
-This is the source of truth for work in this repository. Historical material
-under `architecture/design`, `architecture/ux`, `spec`, `plans`, `memories`,
-and `ROADMAP.md` is useful context but does not override this file.
+This is the source of truth for work in this repository. Historical public
+material under `architecture/ux`, `spec`, and `ROADMAP.md` is useful context
+but does not override this file.
 
 ## Product state
 
@@ -95,25 +95,17 @@ For benchmark methodology, record:
 6. known limits across hardware, platform, backend, model architecture, or
    workload shape.
 
-Methodology records live under `architecture/methodology`. File placement is
-based on where the methodological decision originates:
+Methodology decision history, grounding cases, alternatives, validation
+attachments, and raw evidence do not live in the public repository. Public
+documentation retains only the active, reproducible contract needed to
+understand emitted results and shipped behavior. Do not link public files to
+internal paths or record names.
 
-- `plan/` for decisions that choose what will be measured before execution,
-  such as sweep generation, context anchors, mmap/no-mmap policy, rescue and
-  pruning behavior, and candidate eligibility before a run starts.
-- `benchmark/` for decisions that define how measurement is performed, such as
-  workload construction, prompts, warmup, clocks, telemetry sampling,
-  aggregation, and failure classification during execution.
-- `report/` for decisions that interpret measured data after execution, such
-  as taxonomies, resource fit, residency, confidence, noise gates, winner
-  eligibility, report claims, and result presentation semantics.
-
-Do not classify methodology records primarily by UI screen or implementation
-module. If a rule affects multiple surfaces, place it where the methodological
-decision originates and list impacted UX, code, metrics, and docs in the
-record. If origin is ambiguous, choose the earliest product phase whose output
-changes because of the decision: `plan` before `benchmark`, `benchmark` before
-`report`.
+When presenting a decision for approval, identify where it originates: planning
+chooses what will be measured, benchmarking defines how measurement is
+performed, and reporting interprets measured data. If origin is ambiguous, use
+the earliest product phase whose output changes: planning before benchmarking,
+benchmarking before reporting.
 
 A decision is methodological when two technically valid implementations could
 produce numbers with different meanings, or when a formula/rule changes how
@@ -132,6 +124,44 @@ Later phases are conditional, not scheduled:
 Do not scaffold NestJS or Angular ahead of those decisions. Continue moving
 PowerShell responsibilities only when there is a concrete product,
 cross-platform, testability, or performance reason.
+
+## Documentation coordination
+
+Public product contracts must stay in sync:
+
+- `architecture/domain.md` defines canonical terms and what they mean in the
+  product language.
+- `METRICS.md` defines emitted metrics, values, formulas, provenance, gates,
+  and interpretation limits.
+- `HOW-IT-WORKS.md` describes the shipped architecture and runtime behavior.
+- `README.md` describes the supported user journey and visible behavior.
+
+When a change adds, renames, removes, or changes the semantics of a metric,
+taxonomy value, classifier, recommendation, winner rule, or report claim, update
+all applicable public contracts in the same change or explicitly state why a
+layer is not applicable. Do not introduce a new emitted value only in code or
+report wording.
+
+A practical check before finishing such work:
+
+1. Does `domain.md` contain the product term if users or contributors will see
+   it?
+2. Does `METRICS.md` define the compact contract if code/report emits or
+   consumes a metric or label?
+3. Has the maintainer approved the supporting evidence and rationale if the
+   rule affects measurement, interpretation, or recommendation?
+4. Do `HOW-IT-WORKS.md` or `README.md` need user-facing updates?
+
+## Public repository boundary
+
+- Agents never push to a public remote. Public pushes are manual maintainer
+  actions.
+- Publish only distilled product contracts. Do not copy decision history,
+  grounding cases, raw validation data, or internal record indexes into this
+  repository.
+- Canonical public contracts have one copy: vocabulary in
+  `architecture/domain.md`, metric semantics in `METRICS.md`, runtime behavior
+  in `HOW-IT-WORKS.md`, and user behavior in `README.md`.
 
 ## Vocabulary
 

@@ -6,6 +6,7 @@ import { runFromPayload, type BenchRunnerDeps } from "./benchRunnerCli.js";
 import { collectMetricSample, type MetricSample } from "./metricsPoller.js";
 import {
   aggregateBenchResult,
+  deriveStorageDiagnostics,
   finalizeBenchRun,
   getFailureReason,
   type BenchConfig,
@@ -41,6 +42,7 @@ export interface BenchCoordinatorPayload {
   minimalPolling?: boolean;
   eventFile: string;
   logFile: string;
+  parentPid?: number;
   session?: ResultCoreSession;
 }
 
@@ -228,6 +230,61 @@ export function stopActiveBenchServers(): void {
   for (const child of [...activeChildren]) stopChild(child);
 }
 
+function parseTypeperfBytesPerSec(line: string): number | null {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.includes("PDH-CSV") || trimmed.toLowerCase().includes("exiting") || trimmed.toLowerCase().includes("success")) return null;
+  const match = trimmed.match(/,"?([0-9]+(?:[.,][0-9]+)?)"?\s*$/);
+  if (!match) return null;
+  const value = Number(match[1].replace(",", "."));
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function startWindowsDiskReadSampler(): { currentMbS: () => number; peakMbS: () => number; stop: () => void } {
+  let current = 0;
+  let peak = 0;
+  let stopped = false;
+  const children: ChildProcess[] = [];
+  if (process.platform === "win32") {
+    const counters = [
+      "\\Disco fisico(_Total)\\Byte letti da disco/sec",
+      "\\PhysicalDisk(_Total)\\Disk Read Bytes/sec",
+    ];
+    for (const counter of counters) {
+      try {
+        const child = spawn("typeperf", [counter, "-si", "1"], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+        children.push(child);
+        child.stdout?.setEncoding("utf8");
+        child.stdout?.on("data", (chunk: string) => {
+          for (const line of chunk.split(/\r?\n/)) {
+            const bytesPerSec = parseTypeperfBytesPerSec(line);
+            if (bytesPerSec === null) continue;
+            const mbS = bytesPerSec / 1024 / 1024;
+            current = mbS;
+            if (mbS > peak) peak = mbS;
+          }
+        });
+        child.on("exit", () => {
+          const index = children.indexOf(child);
+          if (index >= 0) children.splice(index, 1);
+        });
+      } catch {
+        // best-effort diagnostic sampler
+      }
+    }
+  }
+  return {
+    currentMbS: () => current,
+    peakMbS: () => peak,
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      for (const child of [...children]) {
+        try { child.kill(); } catch { }
+      }
+    },
+  };
+}
+
 function emptySample(now = new Date()): MetricSample {
   return {
     at: now.toISOString(),
@@ -242,9 +299,14 @@ function emptySample(now = new Date()): MetricSample {
     process_virtual_bytes_mib: -1,
     process_disk_read_bytes: -1,
     process_disk_read_mb_s: -1,
+    process_page_faults: -1,
+    process_page_faults_per_sec: -1,
     shared_mib: -1,
     ram_avail_mib: Math.trunc(os.freemem() / 1024 / 1024),
     disk_read_mb_s: 0,
+    system_page_reads_per_sec: -1,
+    system_pages_input_per_sec: -1,
+    pagefile_usage_pct: -1,
   };
 }
 
@@ -276,10 +338,22 @@ function mergeSample(run: BenchRun, sample: MetricSample, ramBaseline: number, s
   if (sample.process_disk_read_mb_s >= 0) {
     run.process_disk_read_peak_mb_s = round(Math.max(Number(run.process_disk_read_peak_mb_s ?? 0), sample.process_disk_read_mb_s), 1);
   }
+  if (sample.process_page_faults_per_sec >= 0) {
+    run.process_page_faults_peak_per_sec = round(Math.max(Number(run.process_page_faults_peak_per_sec ?? 0), sample.process_page_faults_per_sec), 1);
+  }
   if (sample.shared_mib >= 0 && sharedBaseline >= 0) {
     run.shared_peak_mib = Math.max(Number(run.shared_peak_mib ?? 0), sample.shared_mib - sharedBaseline);
   }
   run.disk_read_peak_mb_s = round(Math.max(Number(run.disk_read_peak_mb_s ?? 0), sample.disk_read_mb_s), 1);
+  if (sample.system_page_reads_per_sec >= 0) {
+    run.system_page_reads_peak_per_sec = round(Math.max(Number(run.system_page_reads_peak_per_sec ?? 0), sample.system_page_reads_per_sec), 1);
+  }
+  if (sample.system_pages_input_per_sec >= 0) {
+    run.system_pages_input_peak_per_sec = round(Math.max(Number(run.system_pages_input_peak_per_sec ?? 0), sample.system_pages_input_per_sec), 1);
+  }
+  if (sample.pagefile_usage_pct >= 0) {
+    run.pagefile_usage_peak_pct = round(Math.max(Number(run.pagefile_usage_peak_pct ?? 0), sample.pagefile_usage_pct), 1);
+  }
 }
 
 function failureResult(
@@ -299,6 +373,7 @@ function failureResult(
   };
   return {
     ...result,
+    ...deriveStorageDiagnostics(result),
     failure_reason: getFailureReason(
       result,
       cfg.wddm_detection?.shared_delta_confirm_mib ?? 500,
@@ -404,8 +479,13 @@ async function runOne(
     process_virtual_bytes_peak_mib: null,
     process_disk_read_bytes_delta: null,
     process_disk_read_peak_mb_s: null,
+    process_page_faults_delta: null,
+    process_page_faults_peak_per_sec: null,
     disk_read_peak_mb_s: 0,
-    mmap_mode: payload.item.mmap_mode ?? (hasArg(payload.item.extra_args, "--no-mmap") ? "no-mmap" : "unknown"),
+    system_page_reads_peak_per_sec: null,
+    system_pages_input_peak_per_sec: null,
+    pagefile_usage_peak_pct: null,
+    mmap_mode: payload.item.mmap_mode ?? (hasArg(payload.item.extra_args, "--no-mmap") ? "mmap-disabled" : "mmap-default"),
     mmap_policy_reason: payload.item.mmap_policy_reason ?? null,
     nommap_required_mib: payload.item.nommap_required_mib ?? null,
     ram_available_before_load_mib: payload.item.ram_available_before_load_mib ?? null,
@@ -416,6 +496,11 @@ async function runOne(
   };
 
   const loadStarted = clockMs();
+  const diskReadSampler = startWindowsDiskReadSampler();
+  const mergeDiskReadSamplerPeak = () => {
+    const peak = diskReadSampler.peakMbS();
+    if (peak > Number(run.disk_read_peak_mb_s ?? 0)) run.disk_read_peak_mb_s = round(peak, 1);
+  };
   let loadPollStopped = false;
   let utilTotal = 0;
   let utilCount = 0;
@@ -425,9 +510,16 @@ async function runOne(
   let processReadLastBytes: number | null = null;
   let processReadApproxBytes = 0;
   let processReadApproxAtMs: number | null = null;
+  let processFaultStart: number | null = null;
+  let processFaultLast: number | null = null;
   const mergeObservedSample = (sample: MetricSample) => {
     const sampleMs = Date.parse(sample.at);
     const atMs = Number.isFinite(sampleMs) ? sampleMs : clockMs();
+    if (sample.process_page_faults >= 0) {
+      if (processFaultStart === null) processFaultStart = sample.process_page_faults;
+      processFaultLast = Math.max(processFaultStart, sample.process_page_faults);
+      run.process_page_faults_delta = Math.max(0, processFaultLast - processFaultStart);
+    }
     if (sample.process_disk_read_bytes >= 0) {
       if (processReadStartBytes === null) processReadStartBytes = sample.process_disk_read_bytes;
       processReadLastBytes = Math.max(processReadStartBytes, sample.process_disk_read_bytes);
@@ -446,6 +538,7 @@ async function runOne(
       const sample = await collect(child.pid ?? 0).catch(() => emptySample(now()));
       recordPower(sample);
       mergeObservedSample(sample);
+      mergeDiskReadSamplerPeak();
       if (sample.gpu_util_pct >= 0) {
         utilTotal += sample.gpu_util_pct;
         utilCount++;
@@ -455,7 +548,8 @@ async function runOne(
         cpuUtilCount++;
       }
       if (!payload.minimalPolling) {
-        emit(payload.eventFile, `[poll] gpu_mem=${sample.gpu_mem_mib} gpu_pow=${sample.gpu_power_w} gpu_temp=${sample.gpu_temp_c} gpu_util=${sample.gpu_util_pct} cpu_util=${sample.cpu_util_pct} ram_used=${Math.max(0, ramBaseline - sample.ram_avail_mib)} disk_r=${round(sample.disk_read_mb_s, 1)}`);
+        const diskReadMbS = Math.max(sample.disk_read_mb_s, diskReadSampler.currentMbS());
+        emit(payload.eventFile, `[poll] gpu_mem=${sample.gpu_mem_mib} gpu_pow=${sample.gpu_power_w} gpu_temp=${sample.gpu_temp_c} gpu_util=${sample.gpu_util_pct} cpu_util=${sample.cpu_util_pct} ram_used=${Math.max(0, ramBaseline - sample.ram_avail_mib)} disk_r=${round(diskReadMbS, 1)}`);
       }
       await sleep(500);
     }
@@ -481,9 +575,10 @@ async function runOne(
       previousServerMs: null,
     };
     let lastInferenceSample = baseline;
-  const appendTelemetry = (sample: MetricSample, extra: Record<string, unknown> = {}) => {
+    const appendTelemetry = (sample: MetricSample, extra: Record<string, unknown> = {}) => {
       const elapsedMs = Math.max(0, clockMs() - inferenceStartedMs);
       const points = run.telemetry ?? (run.telemetry = []);
+      const diskReadMbS = Math.max(sample.disk_read_mb_s, diskReadSampler.currentMbS());
       points.push({
         elapsed_ms: elapsedMs,
         phase: streamState.inferencePhase,
@@ -493,7 +588,15 @@ async function runOne(
         ram_used_mib: Math.max(0, ramBaseline - sample.ram_avail_mib),
         process_working_set_mib: sample.process_working_set_mib >= 0 ? sample.process_working_set_mib : null,
         process_private_bytes_mib: sample.process_private_bytes_mib >= 0 ? sample.process_private_bytes_mib : null,
+        process_virtual_bytes_mib: sample.process_virtual_bytes_mib >= 0 ? sample.process_virtual_bytes_mib : null,
+        process_disk_read_bytes: sample.process_disk_read_bytes >= 0 ? sample.process_disk_read_bytes : null,
         process_disk_read_mb_s: sample.process_disk_read_mb_s >= 0 ? round(sample.process_disk_read_mb_s, 2) : null,
+        process_page_faults: sample.process_page_faults >= 0 ? sample.process_page_faults : null,
+        process_page_faults_per_sec: sample.process_page_faults_per_sec >= 0 ? round(sample.process_page_faults_per_sec, 2) : null,
+        disk_read_mb_s: round(diskReadMbS, 2),
+        system_page_reads_per_sec: sample.system_page_reads_per_sec >= 0 ? round(sample.system_page_reads_per_sec, 2) : null,
+        system_pages_input_per_sec: sample.system_pages_input_per_sec >= 0 ? round(sample.system_pages_input_per_sec, 2) : null,
+        pagefile_usage_pct: sample.pagefile_usage_pct >= 0 ? round(sample.pagefile_usage_pct, 2) : null,
         shared_mib: Math.max(0, sample.shared_mib - sharedBaseline),
         gpu_util_pct: sample.gpu_util_pct >= 0 ? sample.gpu_util_pct : null,
         cpu_util_pct: sample.cpu_util_pct >= 0 ? sample.cpu_util_pct : null,
@@ -506,6 +609,7 @@ async function runOne(
         recordPower(sample);
         lastInferenceSample = sample;
         mergeObservedSample(sample);
+      mergeDiskReadSamplerPeak();
         appendTelemetry(sample);
         if (sample.gpu_util_pct >= 0) {
           utilTotal += sample.gpu_util_pct;
@@ -592,6 +696,7 @@ async function runOne(
   const finalSample = await collect(child.pid ?? 0).catch(() => emptySample(now()));
   recordPower(finalSample);
   mergeObservedSample(finalSample);
+  mergeDiskReadSamplerPeak();
   if (finalSample.gpu_util_pct >= 0) {
     utilTotal += finalSample.gpu_util_pct;
     utilCount++;
@@ -602,6 +707,7 @@ async function runOne(
   }
   run.gpu_util_avg_pct = utilCount > 0 ? Math.trunc(utilTotal / utilCount) : 0;
   run.cpu_util_avg_pct = cpuUtilCount > 0 ? Math.trunc(cpuUtilTotal / cpuUtilCount) : 0;
+  diskReadSampler.stop();
   stopChild(child);
   await sleep(300);
   run.load_sec = run.load_sec ?? round((clockMs() - loadStarted) / 1000, 2);

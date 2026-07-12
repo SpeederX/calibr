@@ -150,6 +150,30 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Assert-NoUnexpectedPositionalArgs {
+    $commandsWithPositionals = @('config', 'help')
+    $unexpected = @()
+
+    if ($Command -and $commandsWithPositionals -notcontains $Command) {
+        if ($Action) { $unexpected += $Action }
+        if ($Key)    { $unexpected += $Key }
+        if ($Value)  { $unexpected += $Value }
+    } elseif ($Command -eq 'help') {
+        if ($Key)   { $unexpected += $Key }
+        if ($Value) { $unexpected += $Value }
+        if ($Action -and $Action.StartsWith('-')) { $unexpected += $Action }
+    } elseif ($Command -eq 'config') {
+        if ($Action -and $Action.StartsWith('-')) { $unexpected += $Action }
+        if ($Key -and $Key.StartsWith('-'))       { $unexpected += $Key }
+    }
+
+    if ($unexpected.Count -gt 0) {
+        $bad = ($unexpected | ForEach-Object { "'$_'" }) -join ', '
+        throw "Unexpected positional argument(s): $bad. If this was meant to be a flag, remove inline backticks before parameters. Use '.\calibr.ps1 all -ScanPath <path> ...' on one line, or put the backtick at the end of the previous line in a multiline command."
+    }
+}
+
+Assert-NoUnexpectedPositionalArgs
 
 # ============================================================================
 # PATHS

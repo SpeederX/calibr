@@ -65,7 +65,7 @@ catalog level: level chooses models, benchmark scope chooses campaign depth.
 
 ### Run
 
-One measured execution of one run config. In metric schema v5, a run uses one
+One measured execution of one run config. Current measured runs use one
 full-length streaming request after optional warm-up and KV reset.
 
 ### Workload profile
@@ -114,9 +114,21 @@ winners.
 
 ### Winner
 
-The run config selected for a model under the active policy. Balanced policy
-prefers configs without confirmed spill, then compares speed and tie-breakers.
-Speed policy chooses raw decode throughput.
+The run config selected for a model under the active policy. Only
+`row_role = candidate` baseline rows are winner-eligible. Controls,
+diagnostics, prefill rows, and KV-fill rows can explain a result but cannot
+replace the selected launcher config.
+
+Normal winner eligibility requires:
+
+- successful measured row;
+- practical decode usability (`slow` or better; not `crawl` / `unusable`);
+- measurement confidence `reliable` or `noisy`.
+
+Rows with `measurement_confidence = limited` can win only as an explicit
+fallback when no normal eligible candidate exists for the model/objective.
+`partial` and `failed` rows never become normal winners. Speed, safety,
+efficiency, and overall policies rank only after these eligibility gates.
 
 ### Backend
 
@@ -146,11 +158,20 @@ WDDM shared memory; on supported AMD/Linux setups it is GTT.
 ### Saturation
 
 `VRAM peak / installed VRAM`. High saturation is a risk signal, not direct
-proof of spill.
+proof of spill. It is kept as a display/diagnostic ratio, not as a classifier
+threshold.
 
 ### Headroom
 
-`installed VRAM - VRAM peak`.
+Signed remaining driver/runtime VRAM budget after the observed total peak:
+
+```text
+vram_run_headroom_mib = vram_budget_mib - observed_total_vram_peak_mib
+```
+
+`vram_flag_low_headroom` is the boolean alert derived from this absolute
+headroom band. It replaces the old fixed-percentage high-VRAM flag; do not use
+a universal saturation percentage to classify fit.
 
 ### VRAM budget
 
@@ -207,10 +228,14 @@ Current states:
   missing, so high-context spill is a warning, not a confirmed claim.
 - **spill-confirmed** — shared growth and KV-fill throughput degradation are
   correlated across the estimated cliff.
-- **mixed-expected** — MoE, CPU expert, or partial-offload run where RAM/shared
-  memory is part of the intended strategy.
-- **mixed-pressure** — mixed/offload run with significant shared-memory
-  pressure.
+- **mixed-expected** — MoE, CPU expert, or partial-offload run where host/RAM
+  participation is part of the intended strategy. This is a residency topology,
+  not a pressure claim. High WDDM shared memory on these rows is diagnostic
+  until paging/storage evidence or MoE-curve degradation proves a stronger
+  claim.
+- **mixed-pressure** — legacy value from earlier result files. New runs should
+  not emit it from shared memory alone; use storage/paging diagnostics for disk
+  pressure and MoE-surface degradation for MoE pressure.
 - **memory-failed** — load or execution failed with a memory-related cause.
 
 ### Resource fit
@@ -237,14 +262,16 @@ Initial tiered bands:
 | <= 24576 | >= 12288 MiB | >= 8192 MiB | >= 4096 MiB | >= 0 MiB |
 | > 24576 | >= 24576 MiB | >= 16384 MiB | >= 8192 MiB | >= 0 MiB |
 
-`stretch` is evidence-based rather than ratio-only. Shared-memory pressure,
-spill-risk/spill-confirmed residency, or mixed-pressure can raise the bucket to
-`stretch`. A high VRAM ratio alone describes a heavily loaded run, not
-confirmed spill.
+`stretch` is evidence-based rather than ratio-only. For dense/context-only
+runs, shared-memory pressure or spill-risk/spill-confirmed residency can raise
+the bucket to `stretch`. A high VRAM ratio alone describes a heavily loaded
+run, not confirmed spill.
 
 Shared-memory pressure can raise the bucket. MoE and explicit offload are
 classified as mixed residency first, then resource fit is interpreted as a
-mixed CPU/GPU regime rather than dense spill by default.
+mixed CPU/GPU regime rather than dense spill by default. Mixed shared pressure
+does not automatically become `stretch` without additional paging, degradation,
+failure, or usability evidence.
 
 Observed and predictive claims are separate:
 
@@ -259,14 +286,14 @@ Observed and predictive claims are separate:
 
 llama.cpp loading mode provenance for model files:
 
-- **no-mmap** — calibr requested `--no-mmap`; model data is loaded eagerly into
+- **mmap-disabled** - calibr requested `--no-mmap`; model data is loaded eagerly into
   host memory, which gives cleaner RAM attribution for models that fit.
-- **mmap-chosen** — calibr left mmap enabled before load because model files
-  plus projector exceeded available RAM before load, or the base/control
-  profile did not request `--no-mmap`.
-- **mmap-forced-after-oom** — calibr tried `--no-mmap`, observed a load-time
+- **mmap-default** - calibr left llama.cpp mmap enabled/default before load because model files
+  plus projector exceeded available system RAM plus driver-usable dedicated
+  VRAM before load, or the base/control profile did not request `--no-mmap`.
+- **mmap-forced-after-oom** - calibr tried `--no-mmap`, observed a load-time
   host-allocation OOM, then retried the same config with mmap.
-- **unknown** — legacy or external result without mmap provenance.
+- **not-measured** - legacy or external result without mmap provenance.
 
 mmap mode is not a performance metric. It defines how RAM, process residency,
 and disk-I/O telemetry should be interpreted. A `--no-mmap` failure is not a
@@ -292,6 +319,73 @@ These are observed counters, not fit labels. With `mmap`, a model can have a
 low working set because pages remain file-backed; with `no-mmap`, host memory
 is allocated eagerly and process RAM is closer to the loaded model footprint.
 
+### Storage diagnostics
+
+Storage diagnostics are derived, non-winner-gating fields. They explain how to
+read process memory and disk telemetry; they do not decide usability by
+themselves.
+
+- **mmap_mode**:
+  - `mmap-default` - llama.cpp default mmap/file-backed loading;
+  - `mmap-disabled` - `--no-mmap`, eager host allocation;
+  - `mmap-forced-after-oom` - no-mmap load failed with host allocation OOM and
+    the row was retried with mmap;
+  - `not-measured` - mmap provenance is missing.
+- **model_storage**:
+  - `memory-model` - model files were loaded eagerly rather than file-backed;
+  - `file-backed-model` - model files are mmap/file-backed;
+  - `not-measured` - missing telemetry or failed row.
+- **paging_state**:
+  - `not-observed` - no material disk-read signal observed;
+  - `load-read` - disk read observed during load/setup only;
+  - `runtime-read` - disk read observed during request/runtime work;
+  - `not-measured` - insufficient disk/phase telemetry.
+
+`model_storage` and `paging_state` are diagnostic context. A file-backed model
+with `runtime-read` and good decode/response usability remains usable. Storage
+must not become a universal negative rule across SATA SSD, NVMe, HDD, and
+unified-memory systems.
+
+### KV residence and pressure
+
+KV residence is separate from model storage and execution placement.
+
+- **kv_configured_residence**:
+  - `gpu-kv` - the run is configured for GPU KV cache. This is the default CUDA
+    path unless disabled by `-nkvo` / `--no-kv-offload`;
+  - `cpu-kv` - the run is configured for CPU/RAM KV cache because `-nkvo`
+    disabled KV offload.
+- **kv_effective_residence**:
+  - `gpu-kv` - configured GPU-KV stayed effectively GPU-only;
+  - `gpu-cpu-kv` - GPU-KV showed material WDDM/shared-memory pressure;
+  - `cpu-kv` - configured CPU-KV stayed effectively RAM-only;
+  - `cpu-disk-kv` - CPU-KV reached RAM/pagefile pressure.
+- **kv_pressure**:
+  - `low` - no KV-specific pressure signal observed;
+  - `ram-pressure` - KV residence is under memory pressure, but without the
+    full paging-correlated or allocation-failed condition;
+  - `paging-correlated` - CPU-KV plus request disk/page-read signal plus eval
+    drop versus a local anchor;
+  - `expected-oom` - GPU-KV is already in shared/pressure territory and context
+    growth is likely to end in allocation failure;
+  - `allocation-failed` - GPU or host allocation failed while allocating
+    context/KV memory;
+  - `not-measured` - pressure telemetry or local anchor is missing.
+
+The residence axes have no `unknown` value. Normal calibr CUDA rows should emit
+one configured value and, when telemetry is sufficient, one effective value.
+Unsupported/legacy rows should omit the residence field rather than inventing a
+fallback label.
+
+`-nkvo` is a strategy lever, not a universal improvement. It can avoid GPU KV
+allocation/shared-memory failures, but it can also move high-context pressure
+into system RAM and pagefile behavior.
+
+For launcher/winner policy, `ram-pressure` is still rankable but loses a
+safety near-tie to `low`; `paging-correlated`, `expected-oom`, and
+`allocation-failed` are not winner-eligible. Allocation failures are failed /
+unusable rows, not `stretch`.
+
 ### Usability
 
 Whether the measured decode speed is practical for the intended use. Top-level
@@ -315,10 +409,50 @@ Whether the measured decode speed is practical for the intended use. Top-level
 - `blocked`: > 30 s
 - `unknown`: legacy or external row without a latency signal
 
+### Degradation
+
+Relative loss from the clean, comparable pre-cliff throughput trend. It is
+separate from absolute `usability`: a row can remain fast in absolute terms
+while degrading sharply relative to its local baseline.
+
+- `unknown`: no comparable cliff measurement exists
+- `none`: less than 15% loss
+- `mild`: 15% to less than 30% loss
+- `severe`: 30% to less than 50% loss
+- `critical`: at least 50% loss
+
 ### Recommendation
 
 Derived verdict from status, usability, degradation, resource fit and
 confidence. `right-sized` is a recommendation, not a raw resource-fit bucket.
+
+Current recommendation labels:
+
+- `failed`
+- `unusable`
+- `experimental`
+- `stretch-compromise`
+- `edge-candidate`
+- `max-usage-candidate`
+- `right-sized-candidate`
+- `balanced-efficient-candidate`
+- `efficient-candidate`
+
+### Measurement confidence
+
+Claim eligibility and winner fallback state:
+
+- `reliable`: complete measured row, no major spread or limitation detected.
+- `noisy`: complete row, but repeated-run spread is high or degradation is
+  suspicious away from the resource edge.
+- `limited`: useful measured row with constrained claim scope, such as rescue
+  mode, spill-risk, shared-allocated, or aggressive KV compromise.
+- `partial`: some evidence exists, but the benchmark did not produce a normal
+  measured result.
+- `failed`: no measured result can be ranked.
+
+Confidence changes claim wording and winner eligibility. It does not change the
+raw metric values.
 
 ## Timing vocabulary
 

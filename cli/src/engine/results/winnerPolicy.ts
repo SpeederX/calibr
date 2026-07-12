@@ -19,6 +19,8 @@ export interface WinnerPolicyResult {
   fair_control_target_id?: string | null;
   measurement_confidence?: string | null;
   decode_usability?: string | null;
+  kv_pressure?: string | null;
+  kv_effective_residence?: string | null;
   [key: string]: unknown;
 }
 
@@ -68,9 +70,33 @@ export function kvQualityValue(result: WinnerPolicyResult): number {
 }
 
 export function isSafe(result: WinnerPolicyResult, confirmMib = DEFAULT_CONFIRM_MIB): boolean {
+  const kvPressure = String(result.kv_pressure ?? "").trim().toLowerCase();
+  if (kvPressure === "allocation-failed" || kvPressure === "expected-oom" || kvPressure === "paging-correlated") {
+    return false;
+  }
   if (result.sweep === "moe-cpu" && result.fit_status_source !== "llama.cpp") return true;
   if (result.fit_status === "failed_but_running") return false;
   return finiteNumber(result.shared_peak_mib) <= confirmMib;
+}
+
+export function kvStabilityRank(result: WinnerPolicyResult): number {
+  const pressure = String(result.kv_pressure ?? "").trim().toLowerCase();
+  switch (pressure) {
+    case "":
+    case "low":
+      return 4;
+    case "not-measured":
+      return 3;
+    case "ram-pressure":
+      return 2;
+    case "paging-correlated":
+    case "expected-oom":
+      return 1;
+    case "allocation-failed":
+      return 0;
+    default:
+      return 3;
+  }
 }
 
 export function rowRole(result: WinnerPolicyResult): "candidate" | "raw_control" | "fair_control" | "diagnostic" {
@@ -115,15 +141,26 @@ export function isUsabilityWinnerEligible(result: WinnerPolicyResult): boolean {
     || usability === "ultra-fast";
 }
 
+export function isKvWinnerEligible(result: WinnerPolicyResult): boolean {
+  const pressure = String(result.kv_pressure ?? "").trim().toLowerCase();
+  return pressure !== "allocation-failed"
+    && pressure !== "expected-oom"
+    && pressure !== "paging-correlated";
+}
+
 export function isNormalWinnerEligible(result: WinnerPolicyResult): boolean {
   if (!isWinnerEligible(result)) return false;
   if (!isUsabilityWinnerEligible(result)) return false;
+  if (!isKvWinnerEligible(result)) return false;
   const confidence = measurementConfidence(result);
   return confidence === "" || confidence === "reliable" || confidence === "noisy";
 }
 
 export function isLimitedWinnerFallbackEligible(result: WinnerPolicyResult): boolean {
-  return isWinnerEligible(result) && isUsabilityWinnerEligible(result) && measurementConfidence(result) === "limited";
+  return isWinnerEligible(result)
+    && isUsabilityWinnerEligible(result)
+    && isKvWinnerEligible(result)
+    && measurementConfidence(result) === "limited";
 }
 
 export function computeAnchors(results: WinnerPolicyResult[]): WinnerPolicyAnchors {
@@ -204,6 +241,10 @@ export function isBetterWinner(
   const currentKv = kvQualityValue(current);
   if (candidateKv !== currentKv) return candidateKv > currentKv;
 
+  const candidateKvStability = kvStabilityRank(candidate);
+  const currentKvStability = kvStabilityRank(current);
+  if (candidateKvStability !== currentKvStability) return candidateKvStability > currentKvStability;
+
   const candidateCtx = ctxValue(candidate);
   const currentCtx = ctxValue(current);
   if (candidateCtx !== currentCtx) return candidateCtx > currentCtx;
@@ -268,8 +309,10 @@ export function createReportWinnerPolicySource(): string {
     measurementConfidence,
     decodeUsability,
     isUsabilityWinnerEligible,
+    isKvWinnerEligible,
     isNormalWinnerEligible,
     isLimitedWinnerFallbackEligible,
+    kvStabilityRank,
     computeAnchors,
     winnerScore,
     lowerMemoryTieBreak,
@@ -298,7 +341,7 @@ const SCORERS = {
   },
   safety: {
     label: 'Safety-balanced',
-    desc: 'Safe configs first; within 5% eval speed, prefer better KV cache quality, then larger context, then lower shared/VRAM use.',
+    desc: 'Safe configs first; within 5% eval speed, prefer better KV cache quality, then cleaner KV pressure, then larger context, then lower shared/VRAM use.',
     score: d => winnerScore(d, 'safety', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
   },
   overall: {

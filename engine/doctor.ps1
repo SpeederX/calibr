@@ -9,9 +9,8 @@
 #   - JSON bundle       (calibr doctor -Json | -Export [path])
 # The JSON is what the CLI's DoctorView renders (navigable rows -> remediation)
 # and what users attach to "unable to start" GitHub issues. Remediation strings
-# are NOT generated at runtime: they are the known failure modes we already
-# catalogued (see open-points.md "GPU-readiness check"), with light dynamic
-# slot-ins (package manager, configured paths).
+# are NOT generated at runtime: they are the known failure modes encoded here,
+# with light dynamic slot-ins (package manager, configured paths).
 
 # ============================================================================
 # PURE PARSERS (unit-tested in tests/Helpers.Tests.ps1)

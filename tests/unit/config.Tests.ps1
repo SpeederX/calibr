@@ -84,7 +84,7 @@ Describe "Convert-ConfigValueString" {
         Assert-Equal 8192 (Convert-ConfigValueString -valueStr "8192" -type "int")
     }
     It "parses float" {
-        Assert-Equal 0.92 (Convert-ConfigValueString -valueStr "0.92" -type "float")
+        Assert-Equal 0.5 (Convert-ConfigValueString -valueStr "0.5" -type "float")
     }
     It "parses array as CSV with trim and empty-drop" {
         $r = Convert-ConfigValueString -valueStr "a, b,, c" -type "array"

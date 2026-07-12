@@ -3,8 +3,8 @@
 This file is the current milestone roadmap. It intentionally stays short and
 priority-oriented.
 
-Detailed operational notes live in [`open-points.md`](open-points.md). Stable
-methodology and domain decisions belong under `architecture/`.
+Stable public contracts live in `AGENTS.md`, `architecture/domain.md`,
+`METRICS.md`, and `HOW-IT-WORKS.md`.
 
 Historical note: the old v1/v2/v3 backlog was superseded by the Node + Ink CLI
 methodology pivot. It remains available from git history:
@@ -41,7 +41,7 @@ Focus:
 - process RAM telemetry: working set, private bytes, virtual bytes;
 - storage-bound / paging taxonomy for mmap frontier models;
 - MoE shared-memory interpretation as diagnostic until validated;
-- mmap/no-mmap policy and `mmap-chosen` / `mmap-forced-after-oom` provenance;
+- mmap/no-mmap policy and `mmap-default` / `mmap-forced-after-oom` provenance;
 - NVIDIA usable VRAM budget from driver `FB Reserved`;
 - confidence, noise, and claim-gating rules;
 - raw control vs fair/diagnostic rows, with clear row roles;

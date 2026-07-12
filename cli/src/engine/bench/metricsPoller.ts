@@ -18,9 +18,14 @@ export interface MetricSample {
   process_virtual_bytes_mib: number;
   process_disk_read_bytes: number;
   process_disk_read_mb_s: number;
+  process_page_faults: number;
+  process_page_faults_per_sec: number;
   shared_mib: number;
   ram_avail_mib: number;
   disk_read_mb_s: number;
+  system_page_reads_per_sec: number;
+  system_pages_input_per_sec: number;
+  pagefile_usage_pct: number;
 }
 
 export interface MetricPollerOptions {
@@ -50,7 +55,7 @@ async function runNvidiaSmi(args: string[], command = "nvidia-smi"): Promise<str
   try {
     const { stdout } = await execFileAsync(command, args, {
       windowsHide: true,
-      timeout: 5000,
+      timeout: 12000,
       maxBuffer: 1024 * 1024,
     });
     return stdout;
@@ -116,6 +121,8 @@ interface ProcessHostMetrics {
   process_virtual_bytes_mib: number;
   process_disk_read_bytes: number;
   process_disk_read_mb_s: number;
+  process_page_faults: number;
+  process_page_faults_per_sec: number;
 }
 
 function emptyProcessHostMetrics(): ProcessHostMetrics {
@@ -125,6 +132,8 @@ function emptyProcessHostMetrics(): ProcessHostMetrics {
     process_virtual_bytes_mib: -1,
     process_disk_read_bytes: -1,
     process_disk_read_mb_s: -1,
+    process_page_faults: -1,
+    process_page_faults_per_sec: -1,
   };
 }
 
@@ -133,7 +142,7 @@ function parseKbField(text: string, field: string): number {
   return match ? Number(match[1]) : -1;
 }
 
-async function sampleLinuxProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s">> {
+async function sampleLinuxProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s" | "process_page_faults_per_sec">> {
   try {
     const [status, io] = await Promise.all([
       readFile(`/proc/${pid}/status`, "utf8"),
@@ -149,6 +158,7 @@ async function sampleLinuxProcessHostMetrics(pid: number): Promise<Omit<ProcessH
       process_private_bytes_mib: privateKb >= 0 ? kbToMib(privateKb) : fallbackPrivateKb >= 0 ? kbToMib(fallbackPrivateKb) : -1,
       process_virtual_bytes_mib: virtual >= 0 ? kbToMib(virtual) : -1,
       process_disk_read_bytes: readMatch ? Number(readMatch[1]) : -1,
+      process_page_faults: -1,
     };
   } catch {
     return {
@@ -156,11 +166,12 @@ async function sampleLinuxProcessHostMetrics(pid: number): Promise<Omit<ProcessH
       process_private_bytes_mib: -1,
       process_virtual_bytes_mib: -1,
       process_disk_read_bytes: -1,
+      process_page_faults: -1,
     };
   }
 }
 
-async function sampleMacProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s">> {
+async function sampleMacProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s" | "process_page_faults_per_sec">> {
   try {
     const { stdout } = await execFileAsync("ps", ["-o", "rss=,vsz=", "-p", String(pid)], {
       windowsHide: true,
@@ -173,6 +184,7 @@ async function sampleMacProcessHostMetrics(pid: number): Promise<Omit<ProcessHos
       process_private_bytes_mib: -1,
       process_virtual_bytes_mib: Number.isFinite(parts[1]) ? kbToMib(parts[1]) : -1,
       process_disk_read_bytes: -1,
+      process_page_faults: -1,
     };
   } catch {
     return {
@@ -180,32 +192,34 @@ async function sampleMacProcessHostMetrics(pid: number): Promise<Omit<ProcessHos
       process_private_bytes_mib: -1,
       process_virtual_bytes_mib: -1,
       process_disk_read_bytes: -1,
+      process_page_faults: -1,
     };
   }
 }
 
-async function sampleWindowsProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s">> {
+async function sampleWindowsProcessHostMetrics(pid: number): Promise<Omit<ProcessHostMetrics, "process_disk_read_mb_s" | "process_page_faults_per_sec">> {
   const script = [
-    `$p=Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=${pid}" -ErrorAction Stop | Select-Object -First 1`,
-    "if ($null -eq $p) { throw 'missing process' }",
-    "$ws=[math]::Floor([double]$p.WorkingSet/1MB)",
-    "$priv=[math]::Floor([double]$p.WorkingSetPrivate/1MB)",
-    "$virt=[math]::Floor([double]$p.VirtualBytes/1MB)",
-    "$read=[int64]$p.IOReadBytesPersec",
-    "Write-Output (('{0},{1},{2},{3}' -f $ws,$priv,$virt,$read))",
+    `$proc=Get-Process -Id ${pid} -ErrorAction Stop`,
+    "$ws=[math]::Floor([double]$proc.WorkingSet64/1MB)",
+    "$priv=[math]::Floor([double]$proc.PrivateMemorySize64/1MB)",
+    "$virt=[math]::Floor([double]$proc.VirtualMemorySize64/1MB)",
+    "$read=-1; $faults=-1",
+    `try { $p=Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=${pid}" -ErrorAction Stop | Select-Object -First 1; if ($null -ne $p) { $read=[int64]$p.IOReadBytesPersec; $faults=[int64]$p.PageFaultsPersec } } catch { }`,
+    "Write-Output ((\'{0},{1},{2},{3},{4}\' -f $ws,$priv,$virt,$read,$faults))",
   ].join("; ");
   try {
     const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script], {
       windowsHide: true,
-      timeout: 5000,
+      timeout: 12000,
       maxBuffer: 1024 * 1024,
     });
-    const [ws, privateBytes, virtualBytes, readBytes] = stdout.trim().split(",");
+    const [ws, privateBytes, virtualBytes, readBytes, pageFaults] = stdout.trim().split(",");
     return {
       process_working_set_mib: Math.trunc(num(ws, -1)),
       process_private_bytes_mib: Math.trunc(num(privateBytes, -1)),
       process_virtual_bytes_mib: Math.trunc(num(virtualBytes, -1)),
       process_disk_read_bytes: Math.trunc(num(readBytes, -1)),
+      process_page_faults: Math.trunc(num(pageFaults, -1)),
     };
   } catch {
     return {
@@ -213,11 +227,13 @@ async function sampleWindowsProcessHostMetrics(pid: number): Promise<Omit<Proces
       process_private_bytes_mib: -1,
       process_virtual_bytes_mib: -1,
       process_disk_read_bytes: -1,
+      process_page_faults: -1,
     };
   }
 }
 
 const processReadState = new Map<number, { atMs: number; bytes: number }>();
+const processPageFaultState = new Map<number, { atMs: number; faults: number }>();
 const processHostMetricsCache = new Map<number, { atMs: number; value: ProcessHostMetrics }>();
 const processHostMetricsPending = new Map<number, Promise<ProcessHostMetrics>>();
 
@@ -227,6 +243,14 @@ function processReadRate(pid: number, bytes: number, nowMs: number): number {
   processReadState.set(pid, { atMs: nowMs, bytes });
   if (!previous || nowMs <= previous.atMs || bytes < previous.bytes) return 0;
   return ((bytes - previous.bytes) / 1024 / 1024) / ((nowMs - previous.atMs) / 1000);
+}
+
+function processPageFaultRate(pid: number, faults: number, nowMs: number): number {
+  if (faults < 0) return -1;
+  const previous = processPageFaultState.get(pid);
+  processPageFaultState.set(pid, { atMs: nowMs, faults });
+  if (!previous || nowMs <= previous.atMs || faults < previous.faults) return 0;
+  return (faults - previous.faults) / ((nowMs - previous.atMs) / 1000);
 }
 
 async function sampleProcessHostMetrics(pid: number, nowMs: number): Promise<ProcessHostMetrics> {
@@ -247,10 +271,12 @@ async function sampleProcessHostMetrics(pid: number, nowMs: number): Promise<Pro
               process_private_bytes_mib: -1,
               process_virtual_bytes_mib: -1,
               process_disk_read_bytes: -1,
+              process_page_faults: -1,
             };
     const value = {
       ...raw,
       process_disk_read_mb_s: processReadRate(pid, raw.process_disk_read_bytes, nowMs),
+      process_page_faults_per_sec: processPageFaultRate(pid, raw.process_page_faults, nowMs),
     };
     processHostMetricsCache.set(pid, { atMs: nowMs, value });
     processHostMetricsPending.delete(pid);
@@ -263,27 +289,37 @@ async function sampleProcessHostMetrics(pid: number, nowMs: number): Promise<Pro
   return promise;
 }
 
-async function sampleWindowsSystemMetrics(): Promise<{ shared_mib: number; disk_read_mb_s: number }> {
-  if (process.platform !== "win32") return { shared_mib: -1, disk_read_mb_s: 0 };
+async function sampleWindowsSystemMetrics(): Promise<{ shared_mib: number; disk_read_mb_s: number; system_page_reads_per_sec: number; system_pages_input_per_sec: number; pagefile_usage_pct: number }> {
+  if (process.platform !== "win32") return { shared_mib: -1, disk_read_mb_s: 0, system_page_reads_per_sec: -1, system_pages_input_per_sec: -1, pagefile_usage_pct: -1 };
   const script = [
-    "$s=-1; $d=0",
+    "$s=-1; $d=0; $pageReads=-1; $pagesInput=-1; $pagefile=-1; $ci=[System.Globalization.CultureInfo]::InvariantCulture",
     "try { $c=Get-Counter '\\GPU Adapter Memory(*)\\Shared Usage' -MaxSamples 1 -ErrorAction Stop; $s=[int](($c.CounterSamples | Measure-Object CookedValue -Sum).Sum/1MB) } catch {}",
-    "try { $c=Get-Counter '\\PhysicalDisk(_Total)\\Disk Read Bytes/sec' -MaxSamples 1 -ErrorAction Stop; $d=[double](($c.CounterSamples | Select-Object -First 1).CookedValue/1MB) } catch {}",
-    "Write-Output (('{0},{1}' -f $s,$d))",
+    "$diskCounters = @('\\PhysicalDisk(_Total)\\Disk Read Bytes/sec', '\\Disco fisico(_Total)\\Byte letti da disco/sec')",
+    "foreach ($counter in $diskCounters) { try { $c=Get-Counter $counter -MaxSamples 1 -ErrorAction Stop; $d=[double](($c.CounterSamples | Select-Object -First 1).CookedValue/1MB); break } catch {} }",
+    "$pageReadCounters = @('\\Memory\\Page Reads/sec', '\\Memoria\\Letture pagine/sec')",
+    "foreach ($counter in $pageReadCounters) { try { $c=Get-Counter $counter -MaxSamples 1 -ErrorAction Stop; $pageReads=[double](($c.CounterSamples | Select-Object -First 1).CookedValue); break } catch {} }",
+    "$pagesInputCounters = @('\\Memory\\Pages Input/sec', '\\Memoria\\Input pagine/sec')",
+    "foreach ($counter in $pagesInputCounters) { try { $c=Get-Counter $counter -MaxSamples 1 -ErrorAction Stop; $pagesInput=[double](($c.CounterSamples | Select-Object -First 1).CookedValue); break } catch {} }",
+    "$pagefileCounters = @('\\Paging File(_Total)\\% Usage', '\\File di paging(_Total)\\% In uso')",
+    "foreach ($counter in $pagefileCounters) { try { $c=Get-Counter $counter -MaxSamples 1 -ErrorAction Stop; $pagefile=[double](($c.CounterSamples | Select-Object -First 1).CookedValue); break } catch {} }",
+    "Write-Output ([string]::Format($ci, '{0},{1},{2},{3},{4}', $s,$d,$pageReads,$pagesInput,$pagefile))",
   ].join("; ");
   try {
     const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script], {
       windowsHide: true,
-      timeout: 5000,
+      timeout: 12000,
       maxBuffer: 1024 * 1024,
     });
-    const [shared, disk] = stdout.trim().split(",");
+    const [shared, disk, pageReads, pagesInput, pagefile] = stdout.trim().split(",");
     return {
       shared_mib: Math.trunc(num(shared, -1)),
       disk_read_mb_s: num(disk, 0),
+      system_page_reads_per_sec: num(pageReads, -1),
+      system_pages_input_per_sec: num(pagesInput, -1),
+      pagefile_usage_pct: num(pagefile, -1),
     };
   } catch {
-    return { shared_mib: -1, disk_read_mb_s: 0 };
+    return { shared_mib: -1, disk_read_mb_s: 0, system_page_reads_per_sec: -1, system_pages_input_per_sec: -1, pagefile_usage_pct: -1 };
   }
 }
 
@@ -305,10 +341,10 @@ function sampleCpuUtilization(): number {
   return Math.max(0, Math.min(100, Math.round((1 - idleDelta / totalDelta) * 100)));
 }
 
-let systemMetricsCache = { atMs: 0, value: { shared_mib: -1, disk_read_mb_s: 0 } };
-let systemMetricsPending: Promise<{ shared_mib: number; disk_read_mb_s: number }> | null = null;
+let systemMetricsCache = { atMs: 0, value: { shared_mib: -1, disk_read_mb_s: 0, system_page_reads_per_sec: -1, system_pages_input_per_sec: -1, pagefile_usage_pct: -1 } };
+let systemMetricsPending: Promise<{ shared_mib: number; disk_read_mb_s: number; system_page_reads_per_sec: number; system_pages_input_per_sec: number; pagefile_usage_pct: number }> | null = null;
 
-async function sampleWindowsSystemMetricsCached(nowMs: number): Promise<{ shared_mib: number; disk_read_mb_s: number }> {
+async function sampleWindowsSystemMetricsCached(nowMs: number): Promise<{ shared_mib: number; disk_read_mb_s: number; system_page_reads_per_sec: number; system_pages_input_per_sec: number; pagefile_usage_pct: number }> {
   if (nowMs - systemMetricsCache.atMs < 1000) return systemMetricsCache.value;
   if (!systemMetricsPending) {
     systemMetricsPending = sampleWindowsSystemMetrics().then((value) => {
@@ -333,7 +369,7 @@ export async function collectMetricSample(
   const at = now();
   const system = includeSystemMetrics
     ? await sampleWindowsSystemMetricsCached(at.getTime())
-    : { shared_mib: -1, disk_read_mb_s: 0 };
+    : { shared_mib: -1, disk_read_mb_s: 0, system_page_reads_per_sec: -1, system_pages_input_per_sec: -1, pagefile_usage_pct: -1 };
   const processHost = await sampleProcessHostMetrics(pid, at.getTime()).catch(() => emptyProcessHostMetrics());
   return {
     at: at.toISOString(),
@@ -344,6 +380,9 @@ export async function collectMetricSample(
     shared_mib: system.shared_mib,
     ram_avail_mib: Math.trunc(os.freemem() / 1024 / 1024),
     disk_read_mb_s: system.disk_read_mb_s,
+    system_page_reads_per_sec: system.system_page_reads_per_sec,
+    system_pages_input_per_sec: system.system_pages_input_per_sec,
+    pagefile_usage_pct: system.pagefile_usage_pct,
   };
 }
 
@@ -358,7 +397,7 @@ export function startMetricPoller(options: MetricPollerOptions): () => void {
     if (stopped || running) return;
     running = true;
     try {
-      const sample = await collectMetricSample(options.pid, options.command, options.now);
+      const sample = await collectMetricSample(options.pid, options.command, options.now, true);
       await append(`${JSON.stringify(sample)}\n`);
     } finally {
       running = false;

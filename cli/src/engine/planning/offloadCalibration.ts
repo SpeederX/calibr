@@ -17,6 +17,7 @@ export interface OffloadCalibrationPayload {
   vramTotalMib: number;
   vramBudgetMib: number;
   sharedConfirmMib?: number;
+  parentPid?: number;
   metadata: GgufWeightMetadata;
   planning?: {
     runtimeReserveMib?: number;

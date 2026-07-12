@@ -60,10 +60,11 @@ headless experiments, diagnostics, and resuming a specific artifact boundary.
      llama.cpp defaults that may choose the model's full context;
    - for MoE models, estimate expert tensor placement from GGUF metadata and
      load-probe an initial `--n-cpu-moe` allocation anchor;
-   - choose mmap/no-mmap empirically from absolute RAM, not from model class:
-     if model files plus projector exceed available RAM before load, keep mmap
-     enabled; otherwise `--no-mmap` may be tried, and a host-allocation load
-     OOM is rescued by retrying the same config with mmap;
+   - choose mmap/no-mmap empirically from absolute memory evidence, not from
+     model class: if model files plus projector exceed available system RAM
+     plus driver-usable dedicated VRAM before load, keep mmap enabled;
+     otherwise `--no-mmap` may be tried, and a host-allocation load OOM is
+     rescued by retrying the same config with mmap;
    - for dense models, estimate an initial GPU-layer position from GGUF tensor
      storage, then run bounded load-only probes against the detected VRAM
      budget;
@@ -84,9 +85,8 @@ sets can spend substantial time here before token generation begins.
    - after a successful raw vanilla context-primary run, inspect the effective
      context and slot count reported by llama-server. If vanilla already loads
      the model's declared max context, baseline mode skips lower regular
-     context anchors, keeps only max-context comparisons, adds a `q5_1` KV
-     comparison when the llama.cpp build supports it, and keeps `parallel=1`
-     controls only when vanilla actually auto-parallelized above one slot;
+     context anchors and keeps `parallel=1` controls only when vanilla actually
+     auto-parallelized above one slot;
    - optionally warm up, then reset the KV slot;
    - issue one full-length streaming request;
    - use llama-server timings for official prefill/decode throughput;
@@ -128,10 +128,9 @@ Baseline context planning is vanilla-anchored at runtime. The static plan keeps
 safe anchors, but the benchmark loop may prune them after the vanilla probe. If
 vanilla already loads the declared max context without failure, lower context
 anchors are not useful evidence for "can it run?" and are skipped in baseline
-mode. The remaining comparison focuses on max-context KV precision and
-auto-parallelism. `q5_1` KV comparisons are launched with `--flash-attn on`,
-matching llama.cpp's usual requirement for quantized V-cache profiles.
-If vanilla fails with direct capacity evidence, rescue becomes a fit search:
+mode. Additional KV ablations belong to explicit advanced/exhaustive scopes, not
+to hidden dynamic baseline expansion. If vanilla fails with direct capacity
+evidence, rescue becomes a fit search:
 calibr keeps the simple q8 context anchors and appends q4 fallbacks at the
 declared max context and at half context when those profiles are not already in
 the plan. This is intentionally not a RAM/VRAM-derived next-step formula; it is
@@ -274,15 +273,21 @@ describes whole-machine available-RAM movement; process working set/private
 bytes and process disk-read counters describe the `llama-server` PID and must
 be interpreted with `mmap_mode`.
 
-The balanced winner policy prefers configurations without confirmed spill.
-Speed mode ignores that preference. High saturation remains a warning rather
-than proof of paging.
+The balanced winner policy prefers configurations without confirmed spill or
+blocking KV pressure. Inside its 5% near-tie band, it prefers better KV cache
+quality and then cleaner `kv_pressure` before using context and memory as
+tie-breakers. Speed mode still optimizes measured throughput, but
+`paging-correlated`, `expected-oom`, and `allocation-failed` KV states are not
+launcher winners. High saturation remains a warning rather than proof of
+paging.
 
 ## Configuration
 
-`config.default.json` contains committed defaults and schema. Gitignored
-`config.json` contains local overrides only. CLI session choices override both
-without requiring users to edit JSON.
+`config.default.json` contains the committed schema and complete defaults.
+Gitignored `config.json` stores only explicit local overrides. At runtime the
+engine deep-merges local values over the defaults; CLI and guided-session
+choices override the merged view without being persisted. Unsetting a local
+key removes that override and restores the default.
 
 ## Main files
 

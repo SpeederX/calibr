@@ -559,6 +559,8 @@ export interface Result {
   vram_peak_mib?: number;
   shared_peak_mib?: number;
   wddm_vram_saturation?: number;
+  vram_flag_low_headroom?: boolean;
+  wddm_flag_shared_pos?: boolean;
   capability_params_b?: number | null;
   capability_class?: string | null;
   residency?: string | null;
@@ -584,6 +586,12 @@ export interface Result {
   measurement_confidence?: string | null;
   recommendation?: string | null;
   recommendation_reason?: string | null;
+  kv_configured_residence?: "gpu-kv" | "cpu-kv" | string | null;
+  kv_effective_residence?: "gpu-kv" | "gpu-cpu-kv" | "cpu-kv" | "cpu-disk-kv" | string | null;
+  kv_pressure?: "low" | "ram-pressure" | "paging-correlated" | "expected-oom" | "allocation-failed" | "not-measured" | string | null;
+  kv_pressure_reason?: string | null;
+  kv_eval_drop_pct?: number | null;
+  kv_allocation_failure_domain?: "gpu" | "host" | "unknown" | null;
   fit_status?: string;
   failure_reason?: string | null;
   failure?: {
@@ -597,7 +605,7 @@ export interface Result {
   } | null;
   unsupported_architecture?: string | null;
   extra_args?: string;
-  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown" | string | null;
+  mmap_mode?: "mmap-disabled" | "mmap-default" | "mmap-forced-after-oom" | "not-measured" | string | null;
   mmap_policy_reason?: string | null;
   nommap_required_mib?: number | null;
   ram_available_before_load_mib?: number | null;
@@ -664,6 +672,10 @@ export interface Result {
   process_virtual_bytes_peak_mib?: number | null;
   process_disk_read_bytes_delta?: number | null;
   process_disk_read_peak_mb_s?: number | null;
+  model_storage?: string | null;
+  paging_state?: string | null;
+  storage_diagnostic_reason?: string | null;
+  process_virtual_headroom_gap_mib?: number | null;
   disk_read_peak_mb_s?: number;
   [k: string]: any;
 }
@@ -716,8 +728,10 @@ export type ResultStatus = "safe" | "wddm" | "high" | "fail" | "noload" | "na";
 
 export function classifyResult(r: Result, threshold: number): ResultStatus {
   if (r.ok) {
-    if ((r.shared_peak_mib ?? 0) > threshold) return "wddm";
-    if ((r.wddm_vram_saturation ?? 0) > 0.92) return "high";
+    if ((r.shared_peak_mib ?? 0) > threshold
+      && r.residency !== "mixed-expected"
+      && r.residency !== "mixed-pressure") return "wddm";
+    if (r.residency === "vram-pressure" || r.resource_fit === "max-usage") return "high";
     return "safe";
   }
   if (r.unsupported_architecture) return "na";

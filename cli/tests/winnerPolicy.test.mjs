@@ -8,6 +8,7 @@ import {
   isSafe,
   winnerScore,
   kvQualityValue,
+  kvStabilityRank,
 } from "../dist/engine/results/winnerPolicy.js";
 
 test("KV quality ranks mixed q8/q5 above the q4 rescue profile", () => {
@@ -66,6 +67,45 @@ test("winnerScore disqualifies efficiency when power is unavailable", () => {
 
 test("isBetterWinner accepts the first candidate", () => {
   assert.equal(isBetterWinner({ id: "a", eval_tps: 1 }, null, "speed"), true);
+});
+
+test("safety winner prefers clean KV pressure inside the near-tie band", () => {
+  const winners = groupWinners([
+    {
+      id: "ncpumoe24",
+      model: "gemma",
+      ok: true,
+      eval_tps: 12.69,
+      shared_peak_mib: 576,
+      kv_pressure: "ram-pressure",
+      extra_args: "--ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0 --n-cpu-moe 24",
+    },
+    {
+      id: "ncpumoe25",
+      model: "gemma",
+      ok: true,
+      eval_tps: 12.60,
+      shared_peak_mib: 219,
+      kv_pressure: "low",
+      extra_args: "--ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0 --n-cpu-moe 25",
+    },
+  ], "safety");
+  assert.equal(winners.gemma.id, "ncpumoe25");
+});
+
+test("unsafe KV pressure cannot become a normal or fallback winner", () => {
+  const winners = groupWinners([
+    { id: "expected", model: "m", ok: true, eval_tps: 200, kv_pressure: "expected-oom", measurement_confidence: "reliable" },
+    { id: "paging", model: "m", ok: true, eval_tps: 180, kv_pressure: "paging-correlated", measurement_confidence: "limited" },
+    { id: "safe", model: "m", ok: true, eval_tps: 20, kv_pressure: "low", measurement_confidence: "reliable" },
+  ], "speed");
+  assert.equal(winners.m.id, "safe");
+});
+
+test("kvStabilityRank orders clean KV above pressure and failures", () => {
+  assert.ok(kvStabilityRank({ kv_pressure: "low" }) > kvStabilityRank({ kv_pressure: "ram-pressure" }));
+  assert.ok(kvStabilityRank({ kv_pressure: "ram-pressure" }) > kvStabilityRank({ kv_pressure: "expected-oom" }));
+  assert.ok(kvStabilityRank({ kv_pressure: "expected-oom" }) > kvStabilityRank({ kv_pressure: "allocation-failed" }));
 });
 
 test("diagnostic workloads never replace a baseline winner", () => {

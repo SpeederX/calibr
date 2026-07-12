@@ -53,6 +53,11 @@ export interface LoadProbeDeps {
 }
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const activeLoadProbeChildren = new Set<ChildProcess>();
+
+export function stopActiveLoadProbeServers(): void {
+  for (const child of [...activeLoadProbeChildren]) stopProcessTree(child);
+}
 
 function finite(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
@@ -68,8 +73,13 @@ function fallbackSample(): MetricSample {
     process_virtual_bytes_mib: -1,
     process_disk_read_bytes: -1,
     process_disk_read_mb_s: -1,
+    process_page_faults: -1,
+    process_page_faults_per_sec: -1,
     shared_mib: -1,
     ram_avail_mib: Math.trunc(os.freemem() / 1024 / 1024), disk_read_mb_s: 0,
+    system_page_reads_per_sec: -1,
+    system_pages_input_per_sec: -1,
+    pagefile_usage_pct: -1,
   };
 }
 
@@ -110,6 +120,7 @@ export async function runLoadProbe(payload: LoadProbePayload, deps: LoadProbeDep
     child = (deps.spawnServer ?? ((executable, args) => spawn(executable, args, {
       windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
     })))(payload.executable, payload.args);
+    activeLoadProbeChildren.add(child);
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
     const readiness = await waitReady(payload.baseUrl, payload.timeoutMs, 250, {
@@ -133,7 +144,11 @@ export async function runLoadProbe(payload: LoadProbePayload, deps: LoadProbeDep
     error = probeError instanceof Error ? probeError.message : String(probeError);
   } finally {
     if (child) {
-      stopServer(child);
+      try {
+        stopServer(child);
+      } finally {
+        activeLoadProbeChildren.delete(child);
+      }
       await sleep(50);
     }
   }

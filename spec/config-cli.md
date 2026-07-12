@@ -9,7 +9,7 @@ mirrors `init`. No JSON editing required.
 ## Background
 
 `config.json` is gitignored and contains the user's overrides on top of
-`config.default.json` (see `architecture/design/override-only-config.md`).
+`config.default.json` (see [`HOW-IT-WORKS.md`](../HOW-IT-WORKS.md#configuration)).
 Editing it by hand is fine but error-prone (typos, wrong types, leftover
 empty objects after partial deletes). A CLI wrapper makes scripted
 configuration possible (CI, dotfiles, troubleshooting docs).

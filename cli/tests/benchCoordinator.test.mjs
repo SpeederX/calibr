@@ -86,7 +86,7 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
       cfg: {
         llama_server_exe: "llama-server",
         hardware: { vram_total_mib: 8192 },
-        wddm_detection: { vram_saturation_threshold: 0.92, shared_delta_confirm_mib: 500 },
+        wddm_detection: { shared_delta_confirm_mib: 500 },
         bench: { prompt: "hi", n_predict: 8, port: 18080, wait_sec_ready: 1, warmup: true },
       },
       runs: 2,
@@ -140,6 +140,8 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
     assert.equal(out.result.process_virtual_bytes_peak_mib, 8192);
     assert.equal(out.result.process_disk_read_peak_mb_s, 12);
     assert.equal(out.runs[0].telemetry[0].process_working_set_mib, 2048);
+    assert.equal(out.runs[0].telemetry[0].process_virtual_bytes_mib, 8192);
+    assert.equal(out.runs[0].telemetry[0].process_disk_read_bytes, 1048576);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -223,6 +225,8 @@ test("runBenchCoordinator rejects unsupported sweep arguments before spawning ll
     assert.equal(out.ok, false);
     assert.equal(spawned, false);
     assert.equal(out.result.failure_reason, "unsupported_argument");
+    assert.equal(out.result.model_storage, "not-measured");
+    assert.equal(out.result.paging_state, "not-measured");
     assert.match(out.error, /--n-cpu-moe/);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -240,7 +244,7 @@ test("runBenchCoordinator rescues no-mmap host allocation OOM by retrying with m
         model: "X",
         model_path: "x.gguf",
         extra_args: "--ctx-size 16 --no-mmap",
-        mmap_mode: "no-mmap",
+        mmap_mode: "mmap-disabled",
       },
       cfg: {
         llama_server_exe: "llama-server",

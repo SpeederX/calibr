@@ -260,7 +260,7 @@ Describe "Invoke-Report end-to-end on canned data" {
         kv_cache_mib=50; ctx_size=16384
         extra_args="--ctx-size 16384 --gpu-layers 99 --cache-type-k q8_0 --cache-type-v q8_0"
         ok=$true; fit_status="success"; layers_offloaded="32/32"
-        wddm_vram_saturation=0.25; wddm_flag_shared_pos=$false; wddm_flag_high_vram=$false
+        wddm_vram_saturation=0.25; wddm_flag_shared_pos=$false; vram_flag_low_headroom=$false
         timestamp="2026-04-26T12:00:00"
         # Phase F additions: extended metrics + paths for client-side bat generation
         ttft_sec=0.42; gpu_power_peak_w=120.0; gpu_temp_peak_c=65; gpu_util_avg_pct=92
@@ -355,9 +355,9 @@ Describe "Invoke-Report end-to-end on canned data" {
             Assert-True ($html -match '"unsupported_architecture"')   "DATA missing unsupported_architecture"
             Assert-True ($html -match '"ready"')                      "DATA missing ready"
         }
-        It "computes headroom = vram_total - vram_peak for the canned record" {
-            # vram_total=8192, vram_peak=2000 -> headroom=6192
-            Assert-True ($html -match '"headroom_mib":6192') "expected headroom 6192 for canned record"
+        It "computes headroom from the canonical VRAM budget for the canned record" {
+            # vram_budget=8006, observed total peak=2000 -> headroom=6006
+            Assert-True ($html -match '"headroom_mib":6006') "expected headroom 6006 for canned record"
         }
         It "preserves the scatter chart elements after substitution" {
             Assert-True ($html -match 'id="scatter"')

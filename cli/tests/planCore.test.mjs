@@ -171,10 +171,10 @@ test("plan chooses mmap only when model files exceed the plausible RAM+VRAM enve
   const ordinary = plan.find((item) => item.model === "Qwen3.6-35B-A3B" && item.label.includes("ncpumoe_28"));
   const sharded = plan.find((item) => item.model === "gpt-oss-120b" && item.label.includes("ncpumoe_28"));
   assert.ok(ordinary?.extra_args.includes("--no-mmap"));
-  assert.equal(ordinary?.mmap_mode, "no-mmap");
+  assert.equal(ordinary?.mmap_mode, "mmap-disabled");
   assert.equal(ordinary?.mmap_policy_reason, "model_size_within_plausible_ram_vram_before_load");
   assert.ok(!sharded?.extra_args.includes("--no-mmap"));
-  assert.equal(sharded?.mmap_mode, "mmap-chosen");
+  assert.equal(sharded?.mmap_mode, "mmap-default");
   assert.equal(sharded?.mmap_policy_reason, "model_size_exceeds_plausible_ram_vram_before_load");
   assert.ok(sharded?.extra_args.includes("--gpu-layers 99 --n-cpu-moe 28"));
 });
@@ -358,4 +358,34 @@ test("workload profiles respect context reserve and expand only the largest cont
   assert.ok(diagnostics.every((item) => item.extra_args.includes("--ctx-size 131072")));
   assert.ok(plan.filter((item) => item.workload_kind === "baseline").some((item) =>
     item.extra_args.includes("--ctx-size 16384")));
+});
+
+test("MoE planning honors explicit context overrides", () => {
+  const plan = invokePlan([catalog[1]], cfg, modelsCatalog, presets, {
+    contextSizes: [65536, 131072],
+  });
+  const candidates = plan.filter((item) => !item.control_kind);
+  assert.deepEqual(candidates.map((item) => item.label), [
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=65536_ncpumoe_28",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=65536_ncpumoe_30",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=131072_ncpumoe_28",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=131072_ncpumoe_30",
+  ]);
+  assert.ok(candidates.every((item) => !item.extra_args.includes("--ctx-size 16384")));
+  assert.ok(candidates.some((item) => item.extra_args.includes("--ctx-size 131072 --gpu-layers 99 --n-cpu-moe 30")));
+});
+
+test("offload planning honors explicit context overrides", () => {
+  const plan = invokePlan([catalog[2]], cfg, modelsCatalog, presets, {
+    contextSizes: [32768, 65536],
+  });
+  const candidates = plan.filter((item) => !item.control_kind);
+  assert.deepEqual(candidates.map((item) => item.label), [
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=32768_ngl_20",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=32768_ngl_24",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=65536_ngl_20",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=65536_ngl_24",
+  ]);
+  assert.ok(candidates.every((item) => !item.extra_args.includes("--ctx-size 16384")));
+  assert.ok(candidates.some((item) => item.extra_args.includes("--ctx-size 65536 --gpu-layers 24")));
 });

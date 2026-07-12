@@ -9,6 +9,5 @@ Useful technical references:
 - [METRICS.md](METRICS.md) — metric clocks, formulas, and compatibility
 - [architecture/domain.md](architecture/domain.md) — authoritative vocabulary
 
-Do not treat `architecture/design`, `architecture/ux`, `spec`, `plans`,
-`memories`, or `ROADMAP.md` as current instructions unless the maintainer
-explicitly asks to revive a historical decision.
+Do not treat `architecture/ux`, `spec`, or `ROADMAP.md` as current instructions
+unless the maintainer explicitly asks to revive a historical decision.

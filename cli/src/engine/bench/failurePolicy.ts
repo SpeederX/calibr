@@ -3,6 +3,7 @@ export type FailurePhase =
   | "compatibility"
   | "spawn"
   | "load"
+  | "context_init"
   | "readiness"
   | "warmup"
   | "workload_prepare"
@@ -17,6 +18,7 @@ export type FailureCause =
   | "unsupported_argument"
   | "incompatible_cache_profile"
   | "engine_assert"
+  | "cuda_kv_cache_oom"
   | "load_oom"
   | "load_process_exit"
   | "readiness_timeout"
@@ -35,6 +37,7 @@ export type FailureAction =
   | "abandon_profile"
   | "abandon_heavier"
   | "abandon_model"
+  | "reduce_kv_cache_or_context"
   | "abort_benchmark";
 
 export interface RuntimeFailure {
@@ -88,6 +91,8 @@ function actionFor(
     case "incompatible_cache_profile":
     case "engine_assert":
       return { action: "abandon_profile", exhaustedAction: "abandon_profile", retryable: false };
+    case "cuda_kv_cache_oom":
+      return { action: "reduce_kv_cache_or_context", exhaustedAction: "reduce_kv_cache_or_context", retryable: false };
     case "load_oom":
       return { action: "abandon_heavier", exhaustedAction: "abandon_heavier", retryable: false };
     case "request_timeout":
@@ -142,6 +147,9 @@ export function classifyRuntimeFailure(input: FailureClassificationInput): Runti
   } else if (/GGML_ASSERT|ggml assertion|assertion.*failed/i.test(combined)) {
     cause = "engine_assert";
     phase = "load";
+  } else if (/failed to initialize the context: failed to allocate buffer for kv cache|failed to allocate buffer for kv cache|cudaMalloc failed: out of memory[\s\S]{0,300}kv cache|kv cache[\s\S]{0,300}cudaMalloc failed/i.test(combined)) {
+    cause = "cuda_kv_cache_oom";
+    phase = "context_init";
   } else if (input.fitStatus === "failed_but_running" || includesAny(combined, [
     /out of memory/i,
     /cuda.*alloc.*fail/i,

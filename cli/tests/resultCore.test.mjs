@@ -8,6 +8,8 @@ import {
   aggregateBenchResult,
   buildReportRows,
   deriveResultFields,
+  deriveKvDiagnostics,
+  deriveStorageDiagnostics,
   finalizeBenchRun,
   getFailureReason,
   inferFitStatus,
@@ -56,7 +58,6 @@ function cfg() {
     llama_server_exe: "C:\\llama\\llama-server.exe",
     hardware: { vram_total_mib: 8192 },
     wddm_detection: {
-      vram_saturation_threshold: 0.92,
       shared_delta_confirm_mib: 500,
     },
   };
@@ -276,7 +277,7 @@ test("parseLlamaServerStderr extracts buffers, offload, architecture, and fit", 
   assert.equal(unsupported.fit_status, "failed_but_running");
 });
 
-test("finalizeBenchRun derives WDDM flags and infers fit when stderr is silent", () => {
+test("finalizeBenchRun derives memory flags and infers fit when stderr is silent", () => {
   const finalized = finalizeBenchRun({
     run: { ok: true, vram_peak_mib: 7600, shared_peak_mib: 800 },
     stderr: "CUDA0 model buffer size = 5200.00",
@@ -285,7 +286,7 @@ test("finalizeBenchRun derives WDDM flags and infers fit when stderr is silent",
   assert.equal(finalized.cuda_model_mib, 5200);
   assert.equal(finalized.fit_status, "failed_but_running");
   assert.equal(finalized.wddm_vram_saturation, 0.928);
-  assert.equal(finalized.wddm_flag_high_vram, true);
+  assert.equal(finalized.vram_flag_low_headroom, true);
   assert.equal(finalized.wddm_flag_shared_pos, true);
 });
 
@@ -330,6 +331,181 @@ test("derived fields and run stats can be reconstructed from existing result JSO
   });
 });
 
+test("deriveResultFields uses driver budget headroom when provided", () => {
+  const result = {
+    prompt_n: 80,
+    prompt_tps: 100,
+    eval_n: 128,
+    eval_tps: 50,
+    vram_peak_mib: 2000,
+    vram_total_peak_mib: 7600,
+    extra_args: "--ctx-size 16384 --gpu-layers 99",
+  };
+  assert.deepEqual(deriveResultFields(result, 8192, { vramBudgetMib: 8006 }), {
+    time_total_sec: 3.36,
+    headroom_mib: 406,
+    ctx_size: 16384,
+  });
+});
+
+test("deriveStorageDiagnostics marks file-backed storage as diagnostic", () => {
+  const diag = deriveStorageDiagnostics({
+    ok: true,
+    mmap_mode: "mmap-default",
+    mmap_policy_reason: "model_size_exceeds_plausible_ram_vram_before_load",
+    nommap_required_mib: 61688,
+    ram_available_before_load_mib: 14000,
+    process_working_set_peak_mib: 19000,
+    process_private_bytes_peak_mib: 6600,
+    process_virtual_bytes_peak_mib: 145000,
+    process_disk_read_peak_mb_s: 3500,
+    load_ms: 35000,
+  });
+  assert.equal(diag.model_storage, "file-backed-model");
+  assert.equal(diag.paging_state, "load-read");
+  assert.equal(diag.process_virtual_headroom_gap_mib, 126000);
+});
+
+test("deriveStorageDiagnostics marks request-phase file-backed disk reads as runtime-read", () => {
+  const diag = deriveStorageDiagnostics({
+    ok: true,
+    mmap_mode: "mmap-default",
+    mmap_policy_reason: "model_size_exceeds_plausible_ram_vram_before_load",
+    nommap_required_mib: 61688,
+    ram_available_before_load_mib: 14000,
+    process_working_set_peak_mib: 19000,
+    process_private_bytes_peak_mib: 6600,
+    process_virtual_bytes_peak_mib: 145000,
+    process_disk_read_peak_mb_s: 3500,
+    load_ms: 35000,
+    telemetry: [
+      { elapsed_ms: 1000, phase: "throughput", vram_total_mib: 7000, vram_run_mib: 6000, ram_used_mib: 10000, shared_mib: 0, gpu_util_pct: 0, cpu_util_pct: 0, process_disk_read_mb_s: 350, process_disk_read_bytes: 1000 },
+      { elapsed_ms: 2000, phase: "throughput", vram_total_mib: 7000, vram_run_mib: 6000, ram_used_mib: 10000, shared_mib: 0, gpu_util_pct: 0, cpu_util_pct: 0, process_disk_read_mb_s: 420, process_disk_read_bytes: 900000000 },
+    ],
+  });
+  assert.equal(diag.model_storage, "file-backed-model");
+  assert.equal(diag.paging_state, "runtime-read");
+});
+test("deriveStorageDiagnostics accepts repeated request-phase system disk reads for file-backed model", () => {
+  const diag = deriveStorageDiagnostics({
+    ok: true,
+    mmap_mode: "mmap-default",
+    mmap_policy_reason: "model_size_exceeds_available_ram_before_load",
+    nommap_required_mib: 61688,
+    ram_available_before_load_mib: 14000,
+    process_working_set_peak_mib: 17677,
+    process_private_bytes_peak_mib: 7074,
+    process_virtual_bytes_peak_mib: 146017,
+    process_disk_read_peak_mb_s: 27,
+    disk_read_peak_mb_s: 556,
+    load_ms: 115637,
+    telemetry: [
+      { elapsed_ms: 1000, phase: "latency_prompt", vram_total_mib: 6853, vram_run_mib: 6100, ram_used_mib: 8000, shared_mib: 0, gpu_util_pct: 10, cpu_util_pct: 20, disk_read_mb_s: 351.3, process_disk_read_mb_s: 4.7, process_disk_read_bytes: 1000 },
+      { elapsed_ms: 2000, phase: "latency_reasoning", vram_total_mib: 6853, vram_run_mib: 6100, ram_used_mib: 8000, shared_mib: 0, gpu_util_pct: 10, cpu_util_pct: 20, disk_read_mb_s: 352.5, process_disk_read_mb_s: 0.9, process_disk_read_bytes: 2000 },
+    ],
+  });
+  assert.equal(diag.model_storage, "file-backed-model");
+  assert.equal(diag.paging_state, "runtime-read");
+});
+
+test("deriveStorageDiagnostics treats request-phase hard page reads as runtime-read", () => {
+  const diag = deriveStorageDiagnostics({
+    ok: true,
+    mmap_mode: "mmap-disabled",
+    process_working_set_peak_mib: 19000,
+    process_private_bytes_peak_mib: 26000,
+    process_virtual_bytes_peak_mib: 104000,
+    process_disk_read_peak_mb_s: 420,
+    disk_read_peak_mb_s: 480,
+    load_ms: 74000,
+    telemetry: [
+      { elapsed_ms: 1000, phase: "latency_prompt", system_page_reads_per_sec: 179.18, system_pages_input_per_sec: 3578.79, process_disk_read_mb_s: 20, process_disk_read_bytes: 1000 },
+    ],
+  });
+  assert.equal(diag.model_storage, "memory-model");
+  assert.equal(diag.paging_state, "runtime-read");
+});
+
+
+test("deriveKvDiagnostics separates configured and effective CPU-KV paging pressure", () => {
+  const diag = deriveKvDiagnostics({
+    ok: true,
+    extra_args: "--ctx-size 131072 -nkvo --mlock --no-mmap",
+    eval_tps: 2.85,
+    shared_peak_mib: 233,
+    model_storage: "memory-model",
+    ram_used_peak_mib: 19096,
+    process_working_set_peak_mib: 19160,
+    process_private_bytes_peak_mib: 26140,
+    pagefile_usage_peak_pct: 7.5,
+    telemetry: [
+      { elapsed_ms: 1000, phase: "throughput", vram_total_mib: 6811, vram_run_mib: 6811, ram_used_mib: 19096, shared_mib: 233, gpu_util_pct: 0, cpu_util_pct: 50, process_disk_read_mb_s: 78.05, process_disk_read_bytes: 1_000, system_page_reads_per_sec: 2269.07, system_pages_input_per_sec: 2497.89 },
+    ],
+  }, { anchorEvalTps: 9.79, sharedThresholdMib: 500 });
+  assert.equal(diag.kv_configured_residence, "cpu-kv");
+  assert.equal(diag.kv_effective_residence, "cpu-disk-kv");
+  assert.equal(diag.kv_pressure, "paging-correlated");
+  assert.equal(diag.kv_eval_drop_pct, 70.9);
+  assert.equal(diag.kv_allocation_failure_domain, null);
+});
+
+test("deriveKvDiagnostics keeps shared-only GPU-KV as low pressure until corroborated", () => {
+  const sharedOnly = deriveKvDiagnostics({
+    ok: true,
+    extra_args: "--ctx-size 262144",
+    eval_tps: 62,
+    shared_peak_mib: 541,
+    vram_flag_low_headroom: false,
+  }, { anchorEvalTps: 62, sharedThresholdMib: 500 });
+  assert.equal(sharedOnly.kv_configured_residence, "gpu-kv");
+  assert.equal(sharedOnly.kv_effective_residence, "gpu-kv");
+  assert.equal(sharedOnly.kv_pressure, "low");
+
+  const dropOnly = deriveKvDiagnostics({
+    ok: true,
+    extra_args: "--ctx-size 262144 --cache-type-k q4_0 --cache-type-v q4_0",
+    eval_tps: 44,
+    shared_peak_mib: 600,
+    vram_flag_low_headroom: false,
+  }, { anchorEvalTps: 90, sharedThresholdMib: 500 });
+  assert.equal(dropOnly.kv_effective_residence, "gpu-kv");
+  assert.equal(dropOnly.kv_pressure, "low");
+
+  const pressure = deriveKvDiagnostics({
+    ok: true,
+    extra_args: "--ctx-size 131072",
+    eval_tps: 49,
+    shared_peak_mib: 1200,
+    vram_flag_low_headroom: true,
+  }, { anchorEvalTps: 50, sharedThresholdMib: 500 });
+  assert.equal(pressure.kv_configured_residence, "gpu-kv");
+  assert.equal(pressure.kv_effective_residence, "gpu-cpu-kv");
+  assert.equal(pressure.kv_pressure, "ram-pressure");
+
+  const expected = deriveKvDiagnostics({
+    ok: true,
+    extra_args: "--ctx-size 131072",
+    eval_tps: 35,
+    shared_peak_mib: 1200,
+  }, { anchorEvalTps: 50, sharedThresholdMib: 500 });
+  assert.equal(expected.kv_effective_residence, "gpu-cpu-kv");
+  assert.equal(expected.kv_pressure, "expected-oom");
+});
+
+test("deriveKvDiagnostics classifies CUDA KV allocation failure as allocation-failed", () => {
+  const diag = deriveKvDiagnostics({
+    ok: false,
+    extra_args: "--ctx-size 262144 --cache-type-k q8_0 --cache-type-v q8_0",
+    error: "cudaMalloc failed: out of memory; failed to allocate buffer for kv cache",
+    failure_reason: "load_oom",
+    shared_peak_mib: 1800,
+    vram_flag_low_headroom: true,
+  }, { anchorEvalTps: null, sharedThresholdMib: 500 });
+  assert.equal(diag.kv_configured_residence, "gpu-kv");
+  assert.equal(diag.kv_effective_residence, "gpu-cpu-kv");
+  assert.equal(diag.kv_pressure, "allocation-failed");
+  assert.equal(diag.kv_allocation_failure_domain, "gpu");
+});
 test("buildReportRows assigns cold load and disk once per model", () => {
   const rows = buildReportRows([
     { model: "A", timestamp: "2026-01-02", load_sec: 2, disk_read_peak_mb_s: 0, eval_tps: 20 },
@@ -338,7 +514,50 @@ test("buildReportRows assigns cold load and disk once per model", () => {
   assert.equal(rows[0].model_cold_load_ms, 1500);
   assert.equal(rows[0].model_cold_disk_read_peak_mb_s, 400);
   assert.equal(rows[1].model_cold_load_ms, 1500);
-  assert.equal(rows[1].metric_schema_version, 7);
+  assert.equal(rows[1].metric_schema_version, 12);
+});
+
+
+test("buildReportRows derives KV pressure from local baseline anchor", () => {
+  const extra_args = "--ctx-size 131072 -nkvo --mlock --no-mmap";
+  const rows = buildReportRows([
+    {
+      id: "base",
+      model: "Qwen3.6-35B-A3B",
+      variant: "UD-Q4_K_M",
+      workload_kind: "baseline",
+      ok: true,
+      extra_args,
+      eval_tps: 9.79,
+      shared_peak_mib: 247,
+      vram_peak_mib: 6801,
+      process_working_set_peak_mib: 18684,
+      process_private_bytes_peak_mib: 26039,
+      pagefile_usage_peak_pct: 5.2,
+    },
+    {
+      id: "prefill",
+      model: "Qwen3.6-35B-A3B",
+      variant: "UD-Q4_K_M",
+      workload_kind: "prefill",
+      ok: true,
+      extra_args,
+      eval_tps: 2.85,
+      shared_peak_mib: 233,
+      vram_peak_mib: 6811,
+      process_working_set_peak_mib: 19160,
+      process_private_bytes_peak_mib: 26140,
+      pagefile_usage_peak_pct: 7.5,
+      telemetry: [
+        { elapsed_ms: 1000, phase: "throughput", vram_total_mib: 6811, vram_run_mib: 6811, ram_used_mib: 19096, shared_mib: 233, gpu_util_pct: 0, cpu_util_pct: 50, system_page_reads_per_sec: 2269.07, system_pages_input_per_sec: 2497.89 },
+      ],
+    },
+  ], 8192, { sharedThresholdMib: 500 });
+  const prefill = rows.find((row) => row.id === "prefill");
+  assert.equal(prefill?.kv_configured_residence, "cpu-kv");
+  assert.equal(prefill?.kv_effective_residence, "cpu-disk-kv");
+  assert.equal(prefill?.kv_pressure, "paging-correlated");
+  assert.equal(prefill?.kv_eval_drop_pct, 70.9);
 });
 
 test("buildReportRows derives capability class from model size labels", () => {

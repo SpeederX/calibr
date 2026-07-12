@@ -46,18 +46,13 @@ example invocations use `calibr <cmd>` form.
 
 ### Documentation
 
-- `README.md`, `architecture/README.md`, `architecture/design/*.md`,
-  `architecture/ux/*.md`, `architecture/domain.md`,
-  `memories/memory-N.md`, `ROADMAP.md`, `plans/README.md`,
-  `spec/README.md`, `tests/README.md` — all updated.
+- `README.md`, the public architecture/reference documentation, `ROADMAP.md`,
+  `spec/README.md`, and `tests/README.md` — all updated.
 - Tagline kept: *"measure, don't guess: benchmark llama.cpp on
   consumer GPUs"*. The repository description on GitHub will use the
   same tagline.
-- Historical plans (`plans/2026-04-25-bench-ux-hardening.md`,
-  `plans/2026-04-25-chart-improvements.md`,
-  `plans/2026-04-26-pipeline-polish.md`) are *not* edited — they
-  documented the past and the past was named `llm-lab`. Touching them
-  would rewrite history pointlessly.
+- Historical planning records are not edited: they document the past under the
+  old project name, and rewriting them would change their provenance.
 
 ### Tests
 
@@ -81,11 +76,9 @@ example invocations use `calibr <cmd>` form.
       release notes tell them to uninstall the old shim and reinstall
       after the upgrade. (We accept this break.)
 - [ ] `tests/run-tests.ps1` returns 76+/76+ pass.
-- [ ] `grep -r 'llm-lab' .` after the rename returns matches only
-      under `plans/2026-04-25-*.md`, `plans/2026-04-26-*.md` (historical),
-      `memories/memory-1.md` (also historical), and possibly inside CI
-      workflow or `.git/`. Code, config, current docs, and current
-      tests are clean.
+- [ ] `grep -r 'llm-lab' .` after the rename returns matches only in archived
+      history, CI compatibility text, or `.git/`. Code, config, current docs,
+      and current tests are clean.
 
 ## Out of scope
 

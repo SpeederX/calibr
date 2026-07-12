@@ -70,6 +70,10 @@ Describe "Test-KvRescueEligibility" {
             ok = $false
             failure = @{ cause = "load_oom"; phase = "load"; evidence = "OOM"; action = "abandon_heavier" }
         })
+        Assert-True (Test-KvRescueEligibility -Result @{
+            ok = $false
+            failure = @{ cause = "cuda_kv_cache_oom"; phase = "context_init"; evidence = "failed to allocate buffer for kv cache"; action = "reduce_kv_cache_or_context" }
+        })
         Assert-False (Test-KvRescueEligibility -Result @{
             ok = $false
             failure = @{ cause = "request_timeout"; phase = "completion"; evidence = "timeout"; action = "skip_larger_targets" }
@@ -77,7 +81,6 @@ Describe "Test-KvRescueEligibility" {
         Assert-False (Test-KvRescueEligibility -Result @{ ok = $true })
     }
 }
-
 Describe "Dynamic vanilla-anchored bench planning" {
     It "builds q5_1 max-context comparisons with flash-attn on" {
         $source = [pscustomobject]@{
@@ -324,7 +327,6 @@ Describe "New-AggregatedBenchResult" {
         return @{
             hardware = @{ vram_total_mib = 8192 }
             wddm_detection = @{
-                vram_saturation_threshold = 0.92
                 shared_delta_confirm_mib  = 500
             }
         }
@@ -405,13 +407,14 @@ Describe "New-AggregatedBenchResult" {
         Assert-Equal "success" $r.fit_status
         Assert-Equal 5200 $r.cuda_model_mib  # buffer fields are deterministic
     }
-    It "recomputes WDDM-derived flags from the median vram_peak and shared_peak" {
-        # Median vram_peak = 7100; 7100/8192 = 0.867 -> below 0.92 threshold
+    It "recomputes memory flags from the median vram_peak and shared_peak" {
+        # Median vram_peak = 7100; 8192 - 7100 = 1092 MiB headroom, above the
+        # 1024 MiB low-headroom band for an 8 GiB card.
         # Median shared_peak = 40 -> below 500 mib confirm threshold
         $runs = @((_run 0 7000 30 410.0 40.0), (_run 1 7200 50 430.0 42.0), (_run 2 7100 40 420.0 41.0))
         $r = New-AggregatedBenchResult -item (_item) -cfg (_cfg) -runs $runs
         Assert-Equal 0.867 $r.wddm_vram_saturation
-        Assert-False $r.wddm_flag_high_vram
+        Assert-False $r.vram_flag_low_headroom
         Assert-False $r.wddm_flag_shared_pos
     }
     It "flags WDDM paging when the median shared_peak exceeds the confirm threshold" {
@@ -549,6 +552,11 @@ Describe "Get-FailureReason" {
         $r = Get-FailureReason -result @{ ok = $false; fit_status = "failed_but_running"; shared_peak_mib = 12000; ready = $false; unsupported_architecture = $null }
         Assert-Equal "load_oom" $r
     }
+    It "returns 'cuda_kv_cache_oom' for CUDA KV cache allocation failures" {
+        $errorText = "server did not become ready (exited)`nfailed to initialize the context: failed to allocate buffer for kv cache"
+        $r = Get-FailureReason -result @{ ok = $false; error = $errorText; fit_status = "unknown"; shared_peak_mib = 0; ready = $false; unsupported_architecture = $null }
+        Assert-Equal "cuda_kv_cache_oom" $r
+    }
     It "does not infer overflow from shared allocation alone" {
         $r = Get-FailureReason -result @{ ok = $false; fit_status = "unknown"; shared_peak_mib = 900; ready = $true; unsupported_architecture = $null } -sharedConfirmMib 500
         Assert-Equal "unknown" $r
@@ -635,6 +643,18 @@ Describe "Select-PlanForBench" {
         # in Select-PlanForBench filters those nulls back out.
         $r = @(Select-PlanForBench -plan @($null))
         Assert-Equal 0 $r.Count
+    }
+
+    It "can restrict selection to explicit dynamic diagnostic ids" {
+        $plan = @(
+            @{ model = "M"; level = "middle"; id = "base_a"; label = "base a" }
+            @{ model = "M"; level = "middle"; id = "diag_a"; label = "diag a" }
+            @{ model = "M"; level = "middle"; id = "diag_b"; label = "diag b" }
+        )
+        $r = @(Select-PlanForBench -plan $plan -IncludeIds @("diag_b", "diag_a"))
+        Assert-Equal 2 $r.Count
+        Assert-Equal "diag_a" $r[0].id
+        Assert-Equal "diag_b" $r[1].id
     }
 }
 
@@ -879,7 +899,7 @@ Describe "Invoke-OneBench model-file pre-flight" {
         return @{
             llama_server_exe = "llama-server"
             hardware = @{ vram_total_mib = 8192 }
-            wddm_detection = @{ vram_saturation_threshold = 0.92; shared_delta_confirm_mib = 500 }
+            wddm_detection = @{ shared_delta_confirm_mib = 500 }
             bench = @{ runs_per_config = 1 }
         }
     }
@@ -904,4 +924,3 @@ Describe "Invoke-OneBench model-file pre-flight" {
 }
 
 Exit-WithResults
-

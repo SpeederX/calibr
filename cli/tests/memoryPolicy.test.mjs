@@ -12,7 +12,7 @@ test("shared growth without KV-fill is risk, not confirmed degradation", () => {
   const policy = deriveMemoryPolicies(base, 8192).get("c");
   assert.equal(policy.memory_state, "spill_risk");
   assert.equal(policy.residency, "spill-risk");
-  assert.match(policy.memory_state_reason, /Might spill/);
+  assert.match(policy.memory_state_reason, /low VRAM headroom/);
   assert.ok(policy.estimated_cliff_tokens > 65536);
 });
 
@@ -90,7 +90,9 @@ test("keeps MoE shared allocation ambiguous", () => {
     ok: true, vram_peak_mib: 7000, shared_peak_mib: 2000,
   }], 8192).get("m");
   assert.equal(policy.memory_state, "moe_shared_ambiguous");
-  assert.equal(policy.residency, "mixed-pressure");
+  assert.equal(policy.residency, "mixed-expected");
+  assert.match(policy.residency_reason, /diagnostic/);
+  assert.notEqual(policy.resource_fit, "stretch");
 });
 
 test("uses canonical budget minus baseline for VRAM pressure", () => {
@@ -150,6 +152,36 @@ test("decode usability stays primary while response usability reports interactiv
   assert.equal(policy.response_usability_ms, 12_000);
 });
 
+test("minor shared below threshold stays dedicated and limited rows are not right-sized", () => {
+  const rows = [
+    { id: "minor", model: "Q", variant: "0.8B", ok: true, vram_peak_mib: 4100, vram_baseline_mib: 0, shared_peak_mib: 346, eval_tps: 83 },
+    { id: "limited", model: "Q", variant: "0.8B", ok: true, vram_peak_mib: 2900, vram_baseline_mib: 0, shared_peak_mib: 541, eval_tps: 62, extra_args: "--cache-type-k q5_1 --cache-type-v q5_1" },
+    {
+      id: "q51-noisy",
+      model: "Q",
+      variant: "0.8B",
+      ok: true,
+      vram_peak_mib: 3500,
+      vram_baseline_mib: 0,
+      shared_peak_mib: 0,
+      eval_tps: 62,
+      eval_spread_pct: 20,
+      extra_args: "--cache-type-k q5_1 --cache-type-v q5_1",
+    },
+  ];
+  const policies = deriveMemoryPolicies(rows, 8192, { vramBudgetMib: 8006 });
+  assert.equal(policies.get("minor").memory_state, "dedicated");
+  assert.equal(policies.get("minor").residency, "vram-only");
+  assert.equal(policies.get("minor").measurement_confidence, "reliable");
+  assert.equal(policies.get("limited").memory_state, "dedicated");
+  assert.equal(policies.get("limited").residency, "vram-only");
+  assert.equal(policies.get("limited").resource_fit, "light-fit");
+  assert.equal(policies.get("limited").measurement_confidence, "limited");
+  assert.equal(policies.get("limited").recommendation, "edge-candidate");
+  assert.equal(policies.get("q51-noisy").measurement_confidence, "limited");
+  assert.equal(policies.get("q51-noisy").recommendation, "edge-candidate");
+});
+
 test("derives recommendation axes from resource fit and usability", () => {
   const rows = [
     { id: "light", model: "R", variant: "1B", ok: true, vram_peak_mib: 1000, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 80 },
@@ -163,4 +195,23 @@ test("derives recommendation axes from resource fit and usability", () => {
   assert.equal(policies.get("loaded").recommendation, "right-sized-candidate");
   assert.equal(policies.get("crawl").usability, "crawl");
   assert.equal(policies.get("crawl").recommendation, "experimental");
+});
+
+test("CUDA allocation failures are failed and unusable, not stretch", () => {
+  const policy = deriveMemoryPolicies([{
+    id: "cuda-oom",
+    model: "O",
+    variant: "35B",
+    ok: false,
+    ready: false,
+    error: "cudaMalloc failed: out of memory; failed to allocate buffer for kv cache",
+    vram_peak_mib: 7900,
+    shared_peak_mib: 1800,
+    eval_tps: null,
+  }], 8192, { vramBudgetMib: 8006 }).get("cuda-oom");
+  assert.equal(policy.residency, "memory-failed");
+  assert.equal(policy.resource_fit, "unknown");
+  assert.equal(policy.usability, "unusable");
+  assert.equal(policy.measurement_confidence, "failed");
+  assert.equal(policy.recommendation, "failed");
 });

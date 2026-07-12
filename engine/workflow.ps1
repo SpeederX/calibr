@@ -85,10 +85,30 @@ function Invoke-WorkflowBenchCycle {
         return $false
     }
     Invoke-Bench
-    if ((Add-MoeWorkloadDiagnostics -PlanningPolicy $PlanningPolicy) -gt 0) {
-        Invoke-Bench
+    $diagnosticIds = @(Add-MoeWorkloadDiagnostics -PlanningPolicy $PlanningPolicy)
+    if ($diagnosticIds.Count -gt 0) {
+        Invoke-BenchScopedToPlanIds -PlanIds $diagnosticIds
     }
     return $true
+}
+
+function Invoke-BenchScopedToPlanIds {
+    param([string[]]$PlanIds)
+    $ids = @($PlanIds | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    if ($ids.Count -eq 0) { return }
+
+    $previous = Get-Variable -Scope Script -Name CALIBR_BENCH_INCLUDE_IDS -ErrorAction SilentlyContinue
+    $previousValue = if ($previous) { @($previous.Value) } else { $null }
+    $script:CALIBR_BENCH_INCLUDE_IDS = $ids
+    try {
+        Invoke-Bench
+    } finally {
+        if ($previous) {
+            $script:CALIBR_BENCH_INCLUDE_IDS = $previousValue
+        } else {
+            Remove-Variable -Scope Script -Name CALIBR_BENCH_INCLUDE_IDS -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Get-WorkflowJsonArrayCount {
@@ -109,7 +129,7 @@ function Add-MoeWorkloadDiagnostics {
     param([hashtable]$PlanningPolicy)
 
     $mode = if ($PlanningPolicy.workload_sweep) { [string]$PlanningPolicy.workload_sweep } else { 'baseline' }
-    if ($mode -eq 'baseline' -or -not (Test-Path $CALIBR_PLAN)) { return 0 }
+    if ($mode -eq 'baseline' -or -not (Test-Path $CALIBR_PLAN)) { return @() }
 
     $cfg = Get-Config
     $plan = @(Get-Content $CALIBR_PLAN -Raw | ConvertFrom-Json | ForEach-Object { $_ })
@@ -174,11 +194,11 @@ function Add-MoeWorkloadDiagnostics {
         }
     }
 
-    if ($added.Count -eq 0) { return 0 }
+    if ($added.Count -eq 0) { return @() }
     $combinedPlan = @($plan) + @($added)
     ConvertTo-Json -InputObject @($combinedPlan) -Depth 10 | Out-File -Encoding utf8 $CALIBR_PLAN
     Write-Host ("[plan] added {0} MoE workload diagnostics from empirical speed winner(s)" -f $added.Count) -ForegroundColor Cyan
-    return $added.Count
+    return @($added | ForEach-Object { [string]$_.id })
 }
 
 function Resolve-WorkflowCatalogScope {
@@ -318,8 +338,9 @@ function Invoke-CatalogEntry {
     Invoke-Plan -PlanningPolicy $PlanningPolicy
     $script:Model = $Entry.model
     Invoke-Bench
-    if ((Add-MoeWorkloadDiagnostics -PlanningPolicy $PlanningPolicy) -gt 0) {
-        Invoke-Bench
+    $diagnosticIds = @(Add-MoeWorkloadDiagnostics -PlanningPolicy $PlanningPolicy)
+    if ($diagnosticIds.Count -gt 0) {
+        Invoke-BenchScopedToPlanIds -PlanIds $diagnosticIds
     }
 
     $script:CatalogId = $outerCatalogId

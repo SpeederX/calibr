@@ -112,7 +112,7 @@ export interface PlanItem {
   kv_fill_target_tokens: number;
   label: string;
   extra_args: string;
-  mmap_mode?: "no-mmap" | "mmap-chosen" | "mmap-forced-after-oom" | "unknown";
+  mmap_mode?: "mmap-disabled" | "mmap-default" | "mmap-forced-after-oom" | "not-measured";
   mmap_policy_reason?: string | null;
   nommap_required_mib?: number | null;
   ram_available_before_load_mib?: number | null;
@@ -153,7 +153,7 @@ function modelBaseArgs(
   if (!hasFlag(base, "--no-mmap")) {
     return {
       baseArgs: base.trim(),
-      mode: "mmap-chosen",
+      mode: "mmap-default",
       reason: "base_args_allow_mmap",
       nommapRequiredMib,
       ramAvailableBeforeLoadMib,
@@ -162,7 +162,7 @@ function modelBaseArgs(
   if (nommapRequiredMib > 0 && plausibleSplitMemoryMib > 0 && nommapRequiredMib > plausibleSplitMemoryMib) {
     return {
       baseArgs: removeFlag(base, "--no-mmap"),
-      mode: "mmap-chosen",
+      mode: "mmap-default",
       reason: "model_size_exceeds_plausible_ram_vram_before_load",
       nommapRequiredMib,
       ramAvailableBeforeLoadMib,
@@ -170,7 +170,7 @@ function modelBaseArgs(
   }
   return {
     baseArgs: base.trim(),
-    mode: "no-mmap",
+    mode: "mmap-disabled",
     reason: "model_size_within_plausible_ram_vram_before_load",
     nommapRequiredMib,
     ramAvailableBeforeLoadMib,
@@ -227,6 +227,16 @@ export function testCtxAllowedForModel(ctx: number, globalCap: number, perModelC
   if (globalCap > 0 && ctx > globalCap) return false;
   if (perModelCap > 0 && ctx > perModelCap) return false;
   return true;
+}
+function strategyContextCandidates(
+  ctxCandidates: ContextCandidate[],
+  ctxOverride: number[] | null,
+  perModelCap: number,
+  globalCtxCap: number,
+  fallbackCtx = 16384,
+): ContextCandidate[] {
+  const source = ctxOverride ? ctxCandidates : [{ ctx: fallbackCtx, kv: "q8_0" }];
+  return source.filter((candidate) => testCtxAllowedForModel(candidate.ctx, globalCtxCap, perModelCap));
 }
 
 export interface PlanWorkload {
@@ -324,7 +334,7 @@ export function newPlanItem(
     kv_fill_target_tokens: asInt(workload.kvFillTokens),
     label: `${meta.model} ${meta.variant} @ ${identityLabel}`,
     extra_args: extraArgs,
-    mmap_mode: mmapPolicy?.mode ?? (hasFlag(extraArgs, "--no-mmap") ? "no-mmap" : "unknown"),
+    mmap_mode: mmapPolicy?.mode ?? (hasFlag(extraArgs, "--no-mmap") ? "mmap-disabled" : "mmap-default"),
     mmap_policy_reason: mmapPolicy?.reason ?? null,
     nommap_required_mib: mmapPolicy?.nommapRequiredMib ?? null,
     ram_available_before_load_mib: mmapPolicy?.ramAvailableBeforeLoadMib ?? null,
@@ -487,14 +497,26 @@ export function invokePlan(
         }
       }
     } else if (sweep === "moe-cpu") {
-      for (const n of cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]) {
-        const args = `--ctx-size 16384 --gpu-layers 99 --n-cpu-moe ${n} --cache-type-k q8_0 --cache-type-v q8_0${suffix}`;
-        plan.push(newPlanItem(meta, sweep, level, args, `ncpumoe_${n}`, {}, null, mmapPolicy));
+      const strategyContexts = strategyContextCandidates(ctxCandidates, ctxOverride, perModelCap, globalCtxCap);
+      const includeCtxInLabel = Boolean(ctxOverride) || strategyContexts.length > 1;
+      for (const candidate of strategyContexts) {
+        const kv = contextCandidateKv(candidate);
+        for (const n of cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]) {
+          const label = `${includeCtxInLabel ? `ctx=${candidate.ctx}_` : ""}ncpumoe_${n}`;
+          const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --n-cpu-moe ${n} --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
+          plan.push(newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy));
+        }
       }
     } else {
-      for (const n of cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]) {
-        const args = `--ctx-size 16384 --gpu-layers ${n} --cache-type-k q8_0 --cache-type-v q8_0${suffix}`;
-        plan.push(newPlanItem(meta, sweep, level, args, `ngl_${n}`, {}, null, mmapPolicy));
+      const strategyContexts = strategyContextCandidates(ctxCandidates, ctxOverride, perModelCap, globalCtxCap);
+      const includeCtxInLabel = Boolean(ctxOverride) || strategyContexts.length > 1;
+      for (const candidate of strategyContexts) {
+        const kv = contextCandidateKv(candidate);
+        for (const n of cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]) {
+          const label = `${includeCtxInLabel ? `ctx=${candidate.ctx}_` : ""}ngl_${n}`;
+          const args = `--ctx-size ${candidate.ctx} --gpu-layers ${n} --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
+          plan.push(newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy));
+        }
       }
     }
   }

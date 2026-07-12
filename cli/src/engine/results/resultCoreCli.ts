@@ -90,7 +90,9 @@ function handle(payload: ResultCorePayload): Record<string, unknown> {
     if (!payload.result) return failure("derive requires result");
     return {
       ok: true,
-      result: deriveResultFields(payload.result, payload.vramTotalMib ?? 0),
+      result: deriveResultFields(payload.result, payload.vramTotalMib ?? 0, {
+        vramBudgetMib: positiveNumber(payload.vramBudgetMib) ?? positiveNumber(payload.vramDriverUsableMib),
+      }),
     };
   }
   if (payload.action === "failure") {

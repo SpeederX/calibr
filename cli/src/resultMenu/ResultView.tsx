@@ -288,11 +288,35 @@ function DetailView({
               mmap: {sel.mmap_mode}
               {sel.mmap_policy_reason ? ` Â· ${sel.mmap_policy_reason}` : ""}
               {typeof sel.nommap_required_mib === "number" && typeof sel.ram_available_before_load_mib === "number"
-                ? ` Â· no-mmap need ${sel.nommap_required_mib} MiB / RAM avail ${sel.ram_available_before_load_mib} MiB`
+                ? ` Â· no-mmap need ${sel.nommap_required_mib} MiB / preload RAM ${sel.ram_available_before_load_mib} MiB`
                 : ""}
               {sel.mmap_rescue_reason ? ` Â· rescue ${sel.mmap_rescue_reason}` : ""}
             </Text>
           )}
+          {(sel.model_storage || sel.paging_state) && (
+            <Text dimColor>
+              storage: {sel.model_storage ?? "not-measured"}
+              {sel.paging_state ? ` | paging ${sel.paging_state}` : ""}
+              {sel.process_virtual_headroom_gap_mib != null ? ` ? virtual gap ${sel.process_virtual_headroom_gap_mib} MiB` : ""}
+            </Text>
+          )}
+          {(sel.process_disk_read_peak_mb_s != null || sel.disk_read_peak_mb_s != null || sel.process_disk_read_bytes_delta != null) && (
+            <Text dimColor>
+              disk read: process peak {sel.process_disk_read_peak_mb_s ?? "—"} MB/s
+              {sel.disk_read_peak_mb_s != null ? ` | system peak ${sel.disk_read_peak_mb_s} MB/s` : ""}
+              {sel.process_disk_read_bytes_delta != null ? ` | process delta ${(sel.process_disk_read_bytes_delta / 1024 / 1024).toFixed(1)} MiB` : ""}
+            </Text>
+          )}
+          {sel.storage_diagnostic_reason && <Text dimColor>{sel.storage_diagnostic_reason}</Text>}
+          {(sel.kv_configured_residence || sel.kv_effective_residence || sel.kv_pressure) && (
+            <Text dimColor>
+              KV: configured {sel.kv_configured_residence ?? "n/a"}
+              {sel.kv_effective_residence ? ` | effective ${sel.kv_effective_residence}` : ""}
+              {sel.kv_pressure ? ` | pressure ${sel.kv_pressure}` : ""}
+              {sel.kv_eval_drop_pct != null ? ` | drop ${sel.kv_eval_drop_pct}%` : ""}
+            </Text>
+          )}
+          {sel.kv_pressure_reason && <Text dimColor>{sel.kv_pressure_reason}</Text>}
           {sel.error && <Text color="red">error: {sel.error}</Text>}
           {sel.failure && (
             <Text color="yellow">

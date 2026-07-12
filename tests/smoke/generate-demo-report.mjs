@@ -65,7 +65,7 @@ for (const md of MODELS) {
       layers_offloaded: "32/32",
       fit_status: fit,
       wddm_vram_saturation: vram / 8192,
-      wddm_flag_high_vram: vram > 7800 && !pages,
+      vram_flag_low_headroom: vram > 7800 && !pages,
       wddm_flag_shared_pos: pages,
       extra_args: args,
       ok: true,

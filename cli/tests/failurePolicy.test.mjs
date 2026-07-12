@@ -87,3 +87,17 @@ test("classifies llama.cpp assertions as profile-specific engine assertions", ()
   assert.equal(failure?.action, "abandon_profile");
   assert.equal(failure?.retryable, false);
 });
+
+test("classifies CUDA KV cache OOM as context initialization memory failure", () => {
+  const failure = classifyRuntimeFailure({
+    ok: false,
+    ready: false,
+    readinessReason: "exited",
+    error: "server did not become ready (exited)",
+    stderr: "E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 2720.00 MiB on device 0: cudaMalloc failed: out of memory\nE llama_init_from_model: failed to initialize the context: failed to allocate buffer for kv cache",
+  });
+  assert.equal(failure?.cause, "cuda_kv_cache_oom");
+  assert.equal(failure?.phase, "context_init");
+  assert.equal(failure?.action, "reduce_kv_cache_or_context");
+  assert.equal(failure?.retryable, false);
+});

@@ -76,6 +76,38 @@ function Resolve-FitStatus {
     return "success"
 }
 
+function Get-BenchVramBudgetMib {
+    param($cfg)
+    if ($cfg.hardware -and $null -ne $cfg.hardware.vram_budget_mib -and [double]$cfg.hardware.vram_budget_mib -gt 0) {
+        return [int]$cfg.hardware.vram_budget_mib
+    }
+    if ($cfg.hardware -and $null -ne $cfg.hardware.vram_driver_usable_mib -and [double]$cfg.hardware.vram_driver_usable_mib -gt 0) {
+        return [int]$cfg.hardware.vram_driver_usable_mib
+    }
+    if ($cfg.hardware -and $null -ne $cfg.hardware.vram_total_mib -and [double]$cfg.hardware.vram_total_mib -gt 0) {
+        return [int]$cfg.hardware.vram_total_mib
+    }
+    return 0
+}
+
+function Get-BenchLoadedHeadroomThresholdMib {
+    param([int]$BudgetMib)
+    if ($BudgetMib -le 0) { return 0 }
+    if ($BudgetMib -le 4096) { return 512 }
+    if ($BudgetMib -le 8192) { return 1024 }
+    if ($BudgetMib -le 16384) { return 2048 }
+    if ($BudgetMib -le 24576) { return 4096 }
+    return 8192
+}
+
+function Test-BenchHighVramPressure {
+    param($cfg, [double]$ObservedTotalPeakMib)
+    $budget = Get-BenchVramBudgetMib -cfg $cfg
+    if ($budget -le 0 -or $ObservedTotalPeakMib -le 0) { return $false }
+    $headroom = [double]$budget - [double]$ObservedTotalPeakMib
+    return ($headroom -lt (Get-BenchLoadedHeadroomThresholdMib -BudgetMib $budget))
+}
+
 function Get-BenchArgValue {
     param([string]$Args, [string[]]$Names)
     if (-not $Args) { return $null }
@@ -178,7 +210,7 @@ function Test-KvRescueEligibility {
     param($Result)
     if ($null -eq $Result -or $Result.ok) { return $false }
     $failure = Get-RuntimeFailureFromResult -result $Result
-    return ($failure -and $failure.cause -eq 'load_oom')
+    return ($failure -and ($failure.cause -eq 'load_oom' -or $failure.cause -eq 'cuda_kv_cache_oom'))
 }
 
 function Resolve-TsResultCoreScript {
@@ -271,7 +303,6 @@ function New-AggregatedBenchResult {
     $first = $runs[0]
     $vramTotal = if ($null -ne $cfg.hardware.vram_total_mib) { [int]$cfg.hardware.vram_total_mib } else { 0 }
     $confirmThresh = if ($null -ne $cfg.wddm_detection.shared_delta_confirm_mib) { [int]$cfg.wddm_detection.shared_delta_confirm_mib } else { 500 }
-    $satThresh = if ($null -ne $cfg.wddm_detection.vram_saturation_threshold) { [double]$cfg.wddm_detection.vram_saturation_threshold } else { 0.92 }
 
     $vramPeakMed   = [int](Get-Median -values @($runs | ForEach-Object { $_.vram_peak_mib }))
     $vramTotalPeakMed = [int](Get-Median -values @($runs | ForEach-Object { if ($null -ne $_.vram_total_peak_mib) { $_.vram_total_peak_mib } else { $_.vram_peak_mib } }))
@@ -322,9 +353,14 @@ function New-AggregatedBenchResult {
     $tempPeakMax   = [int]((@($runs | ForEach-Object { $_.gpu_temp_peak_c })  | Measure-Object -Maximum).Maximum)
     $ramPeakMax    = [int]((@($runs | ForEach-Object { $_.ram_used_peak_mib }) | Measure-Object -Maximum).Maximum)
     $diskPeakMax   = [math]::Round((@($runs | ForEach-Object { $_.disk_read_peak_mb_s }) | Measure-Object -Maximum).Maximum, 1)
+    $processWorkingSetPeakMed = Get-Median -values @($runs | ForEach-Object { $_.process_working_set_peak_mib })
+    $processPrivateBytesPeakMed = Get-Median -values @($runs | ForEach-Object { $_.process_private_bytes_peak_mib })
+    $processVirtualBytesPeakMed = Get-Median -values @($runs | ForEach-Object { $_.process_virtual_bytes_peak_mib })
+    $processDiskReadDeltaMax = (@($runs | ForEach-Object { $_.process_disk_read_bytes_delta } | Where-Object { $null -ne $_ }) | Measure-Object -Maximum).Maximum
+    $processDiskReadPeakMax = (@($runs | ForEach-Object { $_.process_disk_read_peak_mb_s } | Where-Object { $null -ne $_ }) | Measure-Object -Maximum).Maximum
 
     $satRatio = if ($vramTotal -gt 0) { [math]::Round($vramPeakMed / $vramTotal, 3) } else { 0 }
-    $flagHighVram  = ($satRatio -gt $satThresh)
+    $flagHighVram  = Test-BenchHighVramPressure -cfg $cfg -ObservedTotalPeakMib $vramTotalPeakMed
     $flagSharedPos = ($sharedPeakMed -gt $confirmThresh)
 
     $result = [ordered]@{
@@ -449,10 +485,15 @@ function New-AggregatedBenchResult {
         ram_baseline_mib     = $first.ram_baseline_mib
         ram_used_peak_mib    = $ramPeakMax
         disk_read_peak_mb_s  = $diskPeakMax
+        process_working_set_peak_mib = if ($null -ne $processWorkingSetPeakMed) { [int]$processWorkingSetPeakMed } else { $null }
+        process_private_bytes_peak_mib = if ($null -ne $processPrivateBytesPeakMed) { [int]$processPrivateBytesPeakMed } else { $null }
+        process_virtual_bytes_peak_mib = if ($null -ne $processVirtualBytesPeakMed) { [int]$processVirtualBytesPeakMed } else { $null }
+        process_disk_read_bytes_delta = if ($null -ne $processDiskReadDeltaMax) { [int64]$processDiskReadDeltaMax } else { $null }
+        process_disk_read_peak_mb_s = if ($null -ne $processDiskReadPeakMax) { [math]::Round([double]$processDiskReadPeakMax, 1) } else { $null }
 
         # WDDM-derived recomputed from the medians (not the raw runs)
         wddm_vram_saturation = $satRatio
-        wddm_flag_high_vram  = $flagHighVram
+        vram_flag_low_headroom = $flagHighVram
         wddm_flag_shared_pos = $flagSharedPos
 
         ok    = $true
@@ -616,6 +657,21 @@ function Start-BenchMetricPoller {
                         }
                     } catch { }
                 }
+                $procWs = -1; $procPrivate = -1; $procVirtual = -1
+                try {
+                    $proc = [System.Diagnostics.Process]::GetProcessById($targetPid)
+                    $procWs = [int]($proc.WorkingSet64 / 1MB)
+                    $procPrivate = [int]($proc.PrivateMemorySize64 / 1MB)
+                    $procVirtual = [int]($proc.VirtualMemorySize64 / 1MB)
+                    $proc.Dispose()
+                } catch { }
+                $diskReadMbS = 0.0
+                if ($isWin) {
+                    try {
+                        $dc = Get-Counter "\PhysicalDisk(_Total)\Disk Read Bytes/sec" -ErrorAction SilentlyContinue -MaxSamples 1
+                        if ($dc) { $diskReadMbS = [math]::Round([double]$dc.CounterSamples[0].CookedValue / 1MB, 2) }
+                    } catch { }
+                }
                 $sample = [ordered]@{
                     at = (Get-Date).ToUniversalTime().ToString('o')
                     gpu_mem_mib = $mem
@@ -625,6 +681,12 @@ function Start-BenchMetricPoller {
                     process_vram_mib = $procMem
                     shared_mib = $shared
                     ram_avail_mib = (_ramAvailMib)
+                    process_working_set_mib = $procWs
+                    process_private_bytes_mib = $procPrivate
+                    process_virtual_bytes_mib = $procVirtual
+                    process_disk_read_bytes = -1
+                    process_disk_read_mb_s = -1
+                    disk_read_mb_s = $diskReadMbS
                 }
                 try {
                     [System.IO.File]::AppendAllText($outPath, (($sample | ConvertTo-Json -Compress) + "`n"), [System.Text.Encoding]::UTF8)
@@ -854,6 +916,7 @@ function Invoke-TsBenchCoordinator {
         cfg = $cfg
         runs = $RunCount
         minimalPolling = [bool]$MinimalPolling
+        parentPid = $PID
         eventFile = $eventPath
         logFile = $logFile
         session = @{
@@ -862,6 +925,7 @@ function Invoke-TsBenchCoordinator {
             llama_server_version     = if ($script:LLAMA_SERVER_VERSION)     { $script:LLAMA_SERVER_VERSION }     else { 'unknown' }
         }
     } | ConvertTo-Json -Compress -Depth 30
+    $p = $null
     try {
         [System.IO.File]::WriteAllText($payloadPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -896,6 +960,12 @@ function Invoke-TsBenchCoordinator {
     } catch {
         return $null
     } finally {
+        if ($p -and -not $p.HasExited) {
+            if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+                try { & taskkill /PID $p.Id /T /F | Out-Null } catch { }
+            }
+            try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+        }
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
@@ -1286,10 +1356,15 @@ function Invoke-OneBenchRun {
         ram_baseline_mib     = $ramBaseline
         ram_used_peak_mib    = if ($ramBaseline -ge 0 -and $minRam -ge 0) { [int]($ramBaseline - $minRam) } else { 0 }
         disk_read_peak_mb_s  = [math]::Round($peakDiskRead / 1MB, 1)
+        process_working_set_peak_mib = $null
+        process_private_bytes_peak_mib = $null
+        process_virtual_bytes_peak_mib = $null
+        process_disk_read_bytes_delta = $null
+        process_disk_read_peak_mb_s = $null
     }
 
     if ($ready) {
-        # We talk to /v1/chat/completions instead of /completion so llama-server
+        # Use /v1/chat/completions instead of /completion so llama-server
         # applies the chat template baked into the GGUF (Jinja). /completion
         # tokenizes the prompt raw - fine for Llama/Qwen which are forgiving,
         # but Granite ships a structured system prompt and Gemma 4 uses
@@ -1402,6 +1477,8 @@ function Invoke-OneBenchRun {
             $run.error = $_.Exception.Message
         } finally {
             $pollSamples = @(Stop-BenchMetricPoller -Poller $inferencePoller)
+            $processDiskReadStart = $null
+            $processDiskReadEnd = $null
             foreach ($sample in $pollSamples) {
                 $mem = if ($null -ne $sample.gpu_mem_mib) { [int]$sample.gpu_mem_mib } else { 0 }
                 if ($mem -gt $run.vram_peak_mib)       { $run.vram_peak_mib = $mem }
@@ -1434,6 +1511,33 @@ function Invoke-OneBenchRun {
                 if ($ramBaseline -ge 0 -and $ramNow -ge 0) {
                     $usedNow = $ramBaseline - $ramNow
                     if ($usedNow -gt $run.ram_used_peak_mib) { $run.ram_used_peak_mib = [int]$usedNow }
+                }
+
+                $procWs = if ($null -ne $sample.process_working_set_mib) { [double]$sample.process_working_set_mib } else { -1 }
+                if ($procWs -ge 0 -and ($null -eq $run.process_working_set_peak_mib -or $procWs -gt [double]$run.process_working_set_peak_mib)) {
+                    $run.process_working_set_peak_mib = [int]$procWs
+                }
+                $procPrivate = if ($null -ne $sample.process_private_bytes_mib) { [double]$sample.process_private_bytes_mib } else { -1 }
+                if ($procPrivate -ge 0 -and ($null -eq $run.process_private_bytes_peak_mib -or $procPrivate -gt [double]$run.process_private_bytes_peak_mib)) {
+                    $run.process_private_bytes_peak_mib = [int]$procPrivate
+                }
+                $procVirtual = if ($null -ne $sample.process_virtual_bytes_mib) { [double]$sample.process_virtual_bytes_mib } else { -1 }
+                if ($procVirtual -ge 0 -and ($null -eq $run.process_virtual_bytes_peak_mib -or $procVirtual -gt [double]$run.process_virtual_bytes_peak_mib)) {
+                    $run.process_virtual_bytes_peak_mib = [int]$procVirtual
+                }
+                $procReadBytes = if ($null -ne $sample.process_disk_read_bytes) { [int64]$sample.process_disk_read_bytes } else { -1 }
+                if ($procReadBytes -ge 0) {
+                    if ($null -eq $processDiskReadStart) { $processDiskReadStart = $procReadBytes }
+                    if ($null -eq $processDiskReadEnd -or $procReadBytes -gt $processDiskReadEnd) { $processDiskReadEnd = $procReadBytes }
+                    $run.process_disk_read_bytes_delta = [int64][Math]::Max(0, $processDiskReadEnd - $processDiskReadStart)
+                }
+                $procReadRate = if ($null -ne $sample.process_disk_read_mb_s) { [double]$sample.process_disk_read_mb_s } else { -1 }
+                if ($procReadRate -ge 0 -and ($null -eq $run.process_disk_read_peak_mb_s -or $procReadRate -gt [double]$run.process_disk_read_peak_mb_s)) {
+                    $run.process_disk_read_peak_mb_s = [math]::Round($procReadRate, 1)
+                }
+                $diskReadRate = if ($null -ne $sample.disk_read_mb_s) { [double]$sample.disk_read_mb_s } else { -1 }
+                if ($diskReadRate -ge 0 -and $diskReadRate -gt [double]$run.disk_read_peak_mb_s) {
+                    $run.disk_read_peak_mb_s = [math]::Round($diskReadRate, 1)
                 }
             }
             if ($utilCount -gt 0) { $run.gpu_util_avg_pct = [int]($utilSum / $utilCount) }
@@ -1518,7 +1622,8 @@ function Invoke-OneBenchRun {
         $vramTotal = if ($null -ne $cfg.hardware.vram_total_mib) { [int]$cfg.hardware.vram_total_mib } else { 0 }
         $satRatio = if ($vramTotal -gt 0) { $run.vram_peak_mib / $vramTotal } else { 0 }
         $run.wddm_vram_saturation = [math]::Round($satRatio, 3)
-        $run.wddm_flag_high_vram  = ($satRatio -gt $cfg.wddm_detection.vram_saturation_threshold)
+        $observedTotalPeak = if ($null -ne $run.vram_total_peak_mib) { [double]$run.vram_total_peak_mib } else { [double]$run.vram_peak_mib }
+        $run.vram_flag_low_headroom = (Test-BenchHighVramPressure -cfg $cfg -ObservedTotalPeakMib $observedTotalPeak)
         $confirmThresh = if ($cfg.wddm_detection.shared_delta_confirm_mib) { [int]$cfg.wddm_detection.shared_delta_confirm_mib } else { 500 }
         $run.wddm_flag_shared_pos = ($run.shared_peak_mib -gt $confirmThresh)
         $run.fit_status = Resolve-FitStatus -Status $run.fit_status -Ok $run.ok -SharedPeakMib $run.shared_peak_mib -SharedConfirmMib $confirmThresh
@@ -1734,7 +1839,7 @@ function Invoke-OneBench {
                 fit_status      = $r.fit_status
                 unsupported_architecture = $r.unsupported_architecture
                 wddm_vram_saturation = $r.wddm_vram_saturation
-                wddm_flag_high_vram  = $r.wddm_flag_high_vram
+                vram_flag_low_headroom = $r.vram_flag_low_headroom
                 wddm_flag_shared_pos = $r.wddm_flag_shared_pos
                 # Extended metrics carry through to the failure record too
                 # so the report can render the same columns uniformly
@@ -1766,6 +1871,11 @@ function Invoke-OneBench {
                 ram_baseline_mib     = $r.ram_baseline_mib
                 ram_used_peak_mib    = $r.ram_used_peak_mib
                 disk_read_peak_mb_s  = $r.disk_read_peak_mb_s
+                process_working_set_peak_mib = $r.process_working_set_peak_mib
+                process_private_bytes_peak_mib = $r.process_private_bytes_peak_mib
+                process_virtual_bytes_peak_mib = $r.process_virtual_bytes_peak_mib
+                process_disk_read_bytes_delta = $r.process_disk_read_bytes_delta
+                process_disk_read_peak_mb_s = $r.process_disk_read_peak_mb_s
                 # Session + llama-server identity (matches the success record
                 # in New-AggregatedBenchResult). Drives the report's
                 # latest-session filter and the cache's version-aware retry.
@@ -1806,7 +1916,7 @@ function Write-BenchStatusLine {
     if ($result.ok) {
         $detail = "prompt={0,6}t/s   eval={1,5}t/s   peak={2} MiB" -f $result.prompt_tps, $result.eval_tps, $result.vram_peak_mib
         if ($result.wddm_flag_shared_pos)    { $detail += "   [WDDM: shared=+$($result.shared_peak_mib)MiB]" }
-        elseif ($result.wddm_flag_high_vram) { $detail += "   [WDDM: VRAM $([int]($result.wddm_vram_saturation*100))%]" }
+        elseif ($result.vram_flag_low_headroom) { $detail += "   [VRAM: low headroom]" }
     } else {
         $failure = Get-RuntimeFailureFromResult -result $result
         if ($failure) {
@@ -1850,6 +1960,8 @@ function Get-RuntimeFailureFromResult {
         $cause = 'incompatible_cache_profile'; $phase = 'load'; $action = 'abandon_profile'; $retryable = $false
     } elseif ($errorText -match 'GGML_ASSERT|ggml assertion|assertion.*failed') {
         $cause = 'engine_assert'; $phase = 'load'; $action = 'abandon_profile'; $retryable = $false
+    } elseif ($errorText -match 'failed to initialize the context: failed to allocate buffer for kv cache|failed to allocate buffer for kv cache|cudaMalloc failed: out of memory[\s\S]{0,300}kv cache|kv cache[\s\S]{0,300}cudaMalloc failed') {
+        $cause = 'cuda_kv_cache_oom'; $phase = 'context_init'; $action = 'reduce_kv_cache_or_context'; $retryable = $false
     } elseif ($result.fit_status -eq 'failed_but_running' -or $errorText -match 'out of memory|failed to allocate|not enough memory') {
         $cause = 'load_oom'; $phase = 'load'; $action = 'abandon_heavier'; $retryable = $false
     } elseif ($errorText -match 'timed? ?out|operation was aborted|AbortError') {
@@ -1908,13 +2020,20 @@ function Select-PlanForBench {
         $plan,
         [string]$ModelFilter = "",
         [string]$LevelFilter = "",
-        [string]$IdFilter = ""
+        [string]$IdFilter = "",
+        [string[]]$IncludeIds = @()
     )
+    $includeSet = @{}
+    foreach ($includeId in @($IncludeIds)) {
+        if ($includeId) { $includeSet[[string]$includeId] = $true }
+    }
+    $hasIncludeFilter = ($includeSet.Count -gt 0)
     $plan | Where-Object {
         $_ -and
         (-not $ModelFilter -or $_.model -match $ModelFilter) -and
         (-not $LevelFilter -or $_.level -eq $LevelFilter) -and
-        (-not $IdFilter    -or $_.id    -like $IdFilter)
+        (-not $IdFilter    -or $_.id    -like $IdFilter) -and
+        (-not $hasIncludeFilter -or $includeSet.ContainsKey([string]$_.id))
     }
 }
 
@@ -2364,18 +2483,22 @@ function Invoke-Bench {
         Write-Host "WARNING: $w" -ForegroundColor Yellow
     }
     $llamaCapabilities = Get-LlamaArgumentCapabilities -Config $cfg
-    $supportsQ51Kv = (
-        $llamaCapabilities -and
-        @($llamaCapabilities.cacheTypesK) -contains 'q5_1' -and
-        @($llamaCapabilities.cacheTypesV) -contains 'q5_1'
-    )
     $supportsQ40Kv = (
         $llamaCapabilities -and
         @($llamaCapabilities.cacheTypesK) -contains 'q4_0' -and
         @($llamaCapabilities.cacheTypesV) -contains 'q4_0'
     )
 
-    $selectedPlan = @(Select-PlanForBench -plan $plan -ModelFilter $Model -LevelFilter $Level -IdFilter $Id)
+    $includeIds = @()
+    $includeIdsVar = Get-Variable -Scope Script -Name CALIBR_BENCH_INCLUDE_IDS -ErrorAction SilentlyContinue
+    if ($includeIdsVar) {
+        $includeIds = @($includeIdsVar.Value | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    }
+    if ($includeIds.Count -gt 0) {
+        Write-Host ("[bench] scoped to {0} dynamic diagnostic config(s)" -f $includeIds.Count) -ForegroundColor DarkCyan
+    }
+
+    $selectedPlan = @(Select-PlanForBench -plan $plan -ModelFilter $Model -LevelFilter $Level -IdFilter $Id -IncludeIds $includeIds)
     $filtered = [System.Collections.ArrayList]::new()
     foreach ($selectedItem in $selectedPlan) { [void]$filtered.Add($selectedItem) }
     Write-Host ("{0} configs to run (filtered from {1})" -f $filtered.Count, $planCount)
@@ -2601,25 +2724,6 @@ function Invoke-Bench {
                         Write-Host ("  -> dynamic baseline: vanilla loaded max context {0}; skipping {1} lower context anchor(s)" -f $modelMaxCtx, $lowerSkipped) -ForegroundColor DarkCyan
                     }
 
-                    if ($supportsQ51Kv) {
-                        $q8Source = @($filtered | Where-Object {
-                            $_.model_path -eq $mp -and
-                            -not $_.control_kind -and
-                            $_.sweep -eq 'context' -and
-                            (Get-PlanItemContextSize -Item $_) -eq $modelMaxCtx -and
-                            (Test-PlanItemCacheType -Item $_ -KvType 'q8_0')
-                        } | Select-Object -First 1)
-                        if ($q8Source.Count -gt 0) {
-                            $q51 = Copy-PlanItemForDynamicContext `
-                                -Source $q8Source[0] `
-                                -ContextSize $modelMaxCtx `
-                                -KvType 'q5_1' `
-                                -Reason 'vanilla_max_context_compare_kv'
-                            if (Add-DynamicPlanItem -Filtered $filtered -ModelStatus $modelStatus -KnownIds $knownPlanIds -Item $q51) {
-                                Write-Host ("  -> dynamic baseline: added q5_1 KV comparison at ctx {0} (--flash-attn on)" -f $modelMaxCtx) -ForegroundColor DarkCyan
-                            }
-                        }
-                    }
                 }
             }
             $workloadKind = if ($item.workload_kind) { [string]$item.workload_kind } else { 'baseline' }
@@ -2739,6 +2843,11 @@ function Invoke-Bench {
                             $abandoned[$sweepAbandonmentKey] = $message
                         }
                     }
+                    'reduce_kv_cache_or_context' {
+                        if ($item.sweep -eq 'context') {
+                            $abandoned[$sweepAbandonmentKey] = $message
+                        }
+                    }
                     'skip_larger_targets' {
                         $abandoned[$workloadAbandonmentKey] = $message
                     }
@@ -2790,5 +2899,3 @@ function Invoke-Bench {
     }
     Write-Host $bar -ForegroundColor Cyan
 }
-
-

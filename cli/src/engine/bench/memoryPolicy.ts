@@ -9,6 +9,9 @@ export type ResidencyState =
   | "spill-risk"
   | "spill-confirmed"
   | "mixed-expected"
+  // Legacy result value. New runs keep mixed/offload strategies as
+  // mixed-expected until paging/storage or MoE-surface degradation evidence
+  // proves a separate pressure state.
   | "mixed-pressure"
   | "memory-failed";
 
@@ -165,11 +168,13 @@ function maxFit(a: ResourceFit, b: ResourceFit): ResourceFit {
 
 function headroomThresholds(vramBudgetMib: number | null): { light: number; comfortable: number; loaded: number } {
   const budget = Math.max(0, Math.trunc(vramBudgetMib ?? 0));
-  if (budget <= 4096) return { light: 2048, comfortable: 1024, loaded: 512 };
-  if (budget <= 8192) return { light: 4096, comfortable: 2048, loaded: 1024 };
-  if (budget <= 16384) return { light: 6144, comfortable: 4096, loaded: 2048 };
-  if (budget <= 24576) return { light: 12288, comfortable: 8192, loaded: 4096 };
-  return { light: 24576, comfortable: 16384, loaded: 8192 };
+  if (budget <= 0) return { light: 0, comfortable: 0, loaded: 0 };
+  const loaded = Math.max(256, Math.round(budget / 8));
+  return {
+    light: Math.min(budget, loaded * 4),
+    comfortable: Math.min(budget, loaded * 2),
+    loaded,
+  };
 }
 
 function resourceFitFromHeadroom(
@@ -192,11 +197,12 @@ function resourceFitFromHeadroom(
     else fit = "light-fit";
   }
   const s = sharedClass(shared, threshold, minorUpperMib, pressureUpperMib);
-  if (s === "minor") fit = maxFit(fit, "loaded");
-  else if (s === "pressure") fit = maxFit(fit, "stretch");
-  else if (s === "high") fit = maxFit(fit, "stretch");
+  const mixedResidency = residency === "mixed-expected" || residency === "mixed-pressure";
+  if (!mixedResidency) {
+    if (s === "pressure") fit = maxFit(fit, "stretch");
+    else if (s === "high") fit = maxFit(fit, "stretch");
+  }
   if (residency === "spill-confirmed" || residency === "spill-risk") fit = maxFit(fit, "stretch");
-  if (residency === "mixed-pressure") fit = maxFit(fit, "stretch");
   return fit;
 }
 
@@ -256,13 +262,14 @@ function isLimitedRow(row: Record<string, unknown>, residency: ResidencyState): 
     || residency === "shared-allocated"
     || row.conditional_kind === "kv_rescue"
     || /rescue/i.test(label)
-    || /(?:^|\s)--cache-type-[kv]\s+q4_0(?:\s|$)/.test(args);
+    || /(?:^|\s)--cache-type-[kv]\s+q4_0(?:\s|$)/.test(args)
+    || /(?:^|\s)--cache-type-[kv]\s+q5_1(?:\s|$)/.test(args);
 }
 
 function confidenceForRow(row: Record<string, unknown>, residency: ResidencyState): MeasurementConfidence {
   if (row.ok !== true) return isMemoryFailure(row) ? "failed" : "partial";
-  if (evalSpreadPct(row) > 15) return "noisy";
   if (isLimitedRow(row, residency)) return "limited";
+  if (evalSpreadPct(row) > 15) return "noisy";
   return "reliable";
 }
 
@@ -347,6 +354,7 @@ function recommendationFor(
   resourceFit: ResourceFit,
   usability: DecodeUsabilityBand,
   degradation: DegradationBand,
+  confidence: MeasurementConfidence,
 ): { recommendation: RecommendationLabel; reason: string } {
   if (row.ok !== true) return { recommendation: "failed", reason: "The benchmark did not produce a successful measured result." };
   if (usability === "unusable") return { recommendation: "unusable", reason: "The measured decode speed is not practical for the configured use." };
@@ -355,6 +363,7 @@ function recommendationFor(
   if (degradation === "severe") {
     return { recommendation: "stretch-compromise", reason: "The run shows severe throughput degradation relative to the local plateau." };
   }
+  if (confidence === "limited") return { recommendation: "edge-candidate", reason: "The run is usable, but the claim is limited by rescue/spill/shared-memory evidence." };
   if (resourceFit === "stretch") return { recommendation: "edge-candidate", reason: "The run works, but sits at the practical resource edge." };
   if (resourceFit === "max-usage") return { recommendation: "max-usage-candidate", reason: "The run uses most of the machine while remaining measurable." };
   if (resourceFit === "loaded") return { recommendation: "right-sized-candidate", reason: "The run meaningfully uses the hardware while keeping a sane margin." };
@@ -464,7 +473,8 @@ export function deriveMemoryPolicies(
           : nextContextRisk === "imminent"
             ? "The measured context-growth slope predicts significant shared-memory pressure at the next context step."
             : "The measured context-growth slope does not predict significant shared-memory pressure at the next context step.";
-      let state: MemoryState = headroomToRunBudget !== null && headroomToRunBudget < headroomThresholds(budgetMib).loaded
+      const lowVramHeadroom = headroomToRunBudget !== null && headroomToRunBudget < headroomThresholds(budgetMib).loaded;
+      let state: MemoryState = lowVramHeadroom
         ? "saturated"
         : "dedicated";
       let reason = state === "saturated"
@@ -472,20 +482,22 @@ export function deriveMemoryPolicies(
         : "The measured allocation remained in dedicated VRAM.";
       const rowDegradation = degradationById.get(String(row.id ?? "")) ?? null;
       const correlated = rowDegradation?.correlated === true;
-      if (shared > 0 && shared <= sharedThresholdMib) {
-        state = "shared_allocated";
-        reason = "Shared allocation increased, but stayed below the configured significance threshold.";
-      } else if (shared > sharedThresholdMib && isMoe) {
+      const sharedPressureObserved = shared > sharedThresholdMib && (lowVramHeadroom || correlated);
+      if (shared > sharedThresholdMib && isMoe) {
         state = "moe_shared_ambiguous";
         reason = "MoE CPU expert mapping and GPU spill cannot yet be separated reliably.";
-      } else if (shared > sharedThresholdMib && correlated) {
+      } else if (shared > 0 && !sharedPressureObserved) {
+        reason = state === "saturated"
+          ? "Dedicated VRAM is near capacity; shared allocation did not have corroborating pressure evidence."
+          : "Shared allocation did not have corroborating pressure evidence.";
+      } else if (sharedPressureObserved && correlated) {
         state = "spill_correlated_degradation";
         reason = "KV-fill crossed the estimated memory boundary and throughput degraded beyond the clean trend.";
-      } else if (shared > sharedThresholdMib) {
+      } else if (sharedPressureObserved) {
         state = "spill_risk";
         reason = fills.length
-          ? "Shared allocation increased, but KV-fill did not confirm correlated degradation."
-          : "Might spill with high context usage; KV-fill validation was not collected.";
+          ? "Shared allocation and low VRAM headroom indicate spill risk, but KV-fill did not confirm correlated degradation."
+          : "Shared allocation and low VRAM headroom indicate spill risk; KV-fill validation was not collected.";
       }
       let residency: ResidencyState;
       let residencyReason: string;
@@ -493,19 +505,19 @@ export function deriveMemoryPolicies(
         residency = "memory-failed";
         residencyReason = "The configuration failed during load or execution with a memory-related error.";
       } else if (isMixedExpected(row)) {
-        residency = shared > sharedThresholdMib ? "mixed-pressure" : "mixed-expected";
-        residencyReason = residency === "mixed-pressure"
-          ? "The run intentionally mixes GPU and host/offloaded memory, with significant shared-memory pressure observed."
+        residency = "mixed-expected";
+        residencyReason = shared > sharedThresholdMib
+          ? "The run intentionally mixes GPU and host/offloaded memory. Shared memory is diagnostic for this strategy, not spill evidence without paging/storage or MoE-curve degradation."
           : "The run intentionally mixes GPU and host/offloaded memory; shared/RAM use is expected for this strategy.";
-      } else if (shared <= 0 && headroomToRunBudget !== null && headroomToRunBudget < headroomThresholds(budgetMib).loaded) {
+      } else if (shared <= 0 && lowVramHeadroom) {
         residency = "vram-pressure";
         residencyReason = "The run stayed in dedicated VRAM, but has low absolute VRAM headroom.";
       } else if (shared <= 0) {
         residency = "vram-only";
         residencyReason = "The run stayed within dedicated VRAM with no significant shared allocation.";
-      } else if (shared <= sharedThresholdMib) {
-        residency = headroomToRunBudget !== null && headroomToRunBudget < headroomThresholds(budgetMib).loaded ? "vram-pressure" : "vram-only";
-        residencyReason = "Shared allocation stayed below the configured significance threshold.";
+      } else if (!sharedPressureObserved) {
+        residency = lowVramHeadroom ? "vram-pressure" : "vram-only";
+        residencyReason = "Shared allocation did not have corroborating pressure evidence.";
       } else if (correlated) {
         residency = "spill-confirmed";
         residencyReason = "KV-fill crossed the estimated memory boundary and throughput degraded beyond the clean trend.";
@@ -527,7 +539,7 @@ export function deriveMemoryPolicies(
         resourceFit,
         degradationLabel,
       );
-      const recommendation = recommendationFor(row, resourceFit, usability, degradationLabel);
+      const recommendation = recommendationFor(row, resourceFit, usability, degradationLabel, confidence);
       out.set(String(row.id ?? ""), {
         memory_state: state,
         memory_state_reason: reason,
