@@ -38,18 +38,21 @@ headless experiments, diagnostics, and resuming a specific artifact boundary.
    - for targeted `optimize-model` and `compare-models` scopes, also choose a
      recommendation category and explicit eval floor;
    - for `optimize-model` and `compare-models`, target setup defaults to
-     `Recommended`: select context capacity and validation depth while calibr
-     fixes `kv-fill`, parallelism `1`, and primary KV `f16`, and derives the
-     explicit minimum cached evidence as
+     `Recommended`: select context capacity while calibr fixes `kv-fill`,
+     parallelism `1`, and primary KV `f16`; validation depth is derived as
+     `min(32000, context capacity - context reserve - generated tokens)`, and
+     the explicit minimum cached evidence is
      `max(1, validation depth - 1024)` tokens;
    - switch target setup to `Custom` to edit workload kind, parallelism,
      primary KV, and minimum observed tokens independently;
    - when a custom model selection contains exactly one context, use it as the
      initial target context while keeping that field editable; when it contains
      multiple contexts, require one selected context or another explicit value;
-   - keep validation depth explicit; under `Recommended`, derive only the fixed
-     workload, parallelism, primary KV, and minimum cached evidence listed
-     above;
+   - use the configured context reserve and generated-token budget when deriving
+     validation depth (512 and 128 tokens by default), scaling below 32,000 for
+     smaller contexts; keep the result editable and record a manual override as
+     explicit provenance; reject a context that leaves no positive validation
+     depth after those two budgets;
    - for `optimize-model`, select exactly one model path/variant; for
      `compare-models`, select a multi-model scope and an optional
      capability-class filter; local custom scope preserves the applied exact
@@ -62,7 +65,7 @@ headless experiments, diagnostics, and resuming a specific artifact boundary.
      stays close to one active model; `keep-all` accumulates the selected set;
    - a catalog-backed `optimize-model` run forces `keep-all` for its selected
      model so a canonical launcher remains usable;
-   - `compare-models` keeps every shallow survivor through its deep curve so
+   - `compare-models` keeps every screened model through its full validation so
      later stages never depend on a model file that rotation already removed.
 3. **Index candidates**
    - scan GGUF files;
@@ -81,13 +84,13 @@ headless experiments, diagnostics, and resuming a specific artifact boundary.
      preferred apples-to-apples uplift reference;
    - quality-first context/KV sweep for models expected to fit: every primary
      context target uses `q8_0/q8_0`; `q4_0/q4_0` is a conditional fallback at
-     the same placement after a uniquely linked higher-quality primary fails
+     the same run config after a uniquely linked higher-quality primary fails
      with direct load/KV-allocation capacity evidence;
    - when a preset caps the regular context sweep below the model's declared
      maximum context, keep one max-context anchor if it is allowed by the
      global config cap. This keeps the calibrated profile comparable with
      llama.cpp defaults that may choose the model's full context;
-   - for MoE models, estimate expert tensor placement from GGUF metadata and
+   - for MoE models, estimate expert tensor allocation from GGUF metadata and
      load-probe an initial `--n-cpu-moe` allocation anchor;
    - choose mmap/no-mmap empirically from absolute memory evidence, not from
      model class: if model files plus projector exceed available system RAM
@@ -103,14 +106,14 @@ headless experiments, diagnostics, and resuming a specific artifact boundary.
    - attach an explicit workload profile and token targets to every config;
    - inspect the selected `llama-server --help`, adapt cache types to the
      values exposed by that build, and omit unsupported optional harness flags;
-   - in `optimize-model`, expand every structurally eligible placement into
-     exactly one baseline row and one selected-target row. `P` placements
-     therefore produce `2P` primary rows under one target contract, before any
+   - in `optimize-model`, expand every structurally eligible run config into
+     exactly one baseline row and one selected-target row. `R` run configs
+     therefore produce `2R` primary rows under one target contract, before any
      conditional Q4 rescue rows;
    - in the shallow `compare-models` phase, preserve the normal adaptive
-     baseline placement sweep but force target context, parallelism, and primary
-     KV on every candidate. This phase adds no target workload and performs no
-     model ranking.
+     baseline GPU/CPU allocation sweep but force target context, parallelism,
+     and primary KV on every candidate. This phase adds no target workload and
+     performs no model ranking.
 
 The CLI labels this phase `planning & load calibration`. It reports the
 current model and each bounded load probe, including the tested GPU-layer or
@@ -129,12 +132,13 @@ sets can spend substantial time here before token generation begins.
    - use llama-server timings for official prefill/decode throughput;
    - collect TTFT, TPOT, ITL, delivery, VRAM/RAM, process RAM, disk I/O, power,
      temperature, and utilization from the same measured run;
-   - force fresh execution, full telemetry, and the complete placement curve
-     for `optimize-model`; minimal polling and adaptive placement pruning are
+   - force fresh execution, full telemetry, and the complete planned GPU/CPU
+     allocation curve
+     for `optimize-model`; minimal polling and adaptive run-config pruning are
      rejected for this scope;
    - for `compare-models`, build the shallow shortlist independently inside
      each capability group from target-aligned baselines at the selected eval
-     floor, then run a fresh `optimize-model` curve for each shortlisted model;
+     floor, then run a fresh full target validation for each shortlisted model;
    - integrate sampled GPU-board power over the complete run and retain full
      UTC start/end timestamps plus elapsed duration;
    - repeat and aggregate according to metric policy.
@@ -151,7 +155,7 @@ sets can spend substantial time here before token generation begins.
      explicit Layer 2 input, then compare the union of local frontiers inside
      each capability class;
    - preserve `no-winner` when constraints, target evidence, or full
-     placement coverage are missing;
+     run-config coverage are missing;
    - render the established diagnostics surface at `data/report.html` and the
      decision-first V2 surface at `data/report-v2.html` from the same rows,
      config, launchers, and precomputed policy decision;
@@ -160,15 +164,23 @@ sets can spend substantial time here before token generation begins.
      Best-balanced alternatives and all V1 capability-class model decisions
      produce no global launcher;
    - persist the same decision in `data/recommendation.json` for Ink;
+   - during `compare-models`, write each deep model's local decision to a
+     stage-specific internal JSON file without publishing an intermediate
+     report, launcher, archive, or canonical recommendation; only the final
+     capability-class comparison publishes those artifacts;
    - retain raw result JSON, per-run telemetry, and one command/stderr log per
      run config under `data/logs`;
+   - keep one composite `compare-models-*.log` for the whole campaign. The Ink
+     campaign view shows compact progress, elapsed time, measured telemetry, and
+     an evidence-based ETA when enough completed configs exist; the full raw log
+     remains available for diagnosis;
    - expose both the benchmark leaderboard and retained run logs under the
      CLI's `results` menu.
 
 The raw vanilla control receives only the model/support assets plus unavoidable
 benchmark harness arguments for localhost networking and temporary state. It
 does not receive calibr's base arguments, context size, cache types, GPU-layer
-count, MoE placement, batch/thread tuning, or `--fit off`. It uses the same
+count, MoE CPU/GPU setting, batch/thread tuning, or `--fit off`. It uses the same
 prompt, generation length, request policy, warmup policy, and repeat count as
 the optimized configs. This is a product-value control against real llama.cpp
 defaults, not an isolated single-flag microbenchmark; the report therefore
@@ -253,7 +265,7 @@ For MoE, llama.cpp keeps expert weights from the first `N` layers on CPU.
 calibr maps that inverse axis to the same monotonic load-time estimator used
 for dense GPU layers, then maps the result back to `--n-cpu-moe`. Unlike dense
 offload, this load-fit point is not assumed to be the speed optimum: MoE
-throughput can be non-monotonic because runtime routing, CPU expert placement,
+throughput can be non-monotonic because runtime routing, CPU expert allocation,
 and WDDM shared memory interact after load. The actual benchmark therefore
 samples both the verified load-fit anchor and the structural CPU-offload anchor,
 plus proportional CPU-offload points and the CPU-heavy tail. Winner selection
@@ -261,7 +273,7 @@ remains empirical and can prefer a larger `--n-cpu-moe` than the load-fit
 minimum.
 When diagnostic workloads are enabled, calibr completes the baseline MoE
 sweep first, selects its empirical speed winner, then runs the configured
-prefill and KV-fill targets only on that placement. This preserves diagnostic
+prefill and KV-fill targets only on that run config. This preserves diagnostic
 coverage without multiplying every MoE allocation candidate by every workload.
 Large WDDM shared allocations remain visible for MoE, but are not called
 confirmed spill from that counter or from llama.cpp's fit projection: CPU
@@ -285,7 +297,7 @@ policy assigns the pair to its most conservative quality bucket and orders
 the same model.
 Winner eligibility resolves `conditional_source_id` globally against a unique
 baseline ID and requires identical model, exact total parameters, model path,
-context, parallelism, GPU-layer placement, and `n-cpu-moe` placement when
+context, parallelism, GPU-layer setting, and `n-cpu-moe` setting when
 present. An observed `load_oom`/`cuda_kv_cache_oom` on either the primary
 baseline or its identity-matched target row authorizes the lower-quality
 rescue. A successful eligible f16/bf16 or q8 primary suppresses Q4 from
@@ -333,30 +345,32 @@ leaves the KV-fill unconfirmed; V1 does not invent an implicit
 target-versus-cache tolerance. Diagnostic workloads are never launcher
 winners.
 
-Recommendation evidence is stricter than a diagnostic anchor. Every placement
+Recommendation evidence is stricter than a diagnostic anchor. Every run config
 that remains structurally eligible under the selected target must have the
 required workload measurement. An anchor-only curve cannot establish that
 coverage; the policy returns `no-winner` with
-`incomplete_candidate_coverage` instead of treating an unmeasured placement
+`incomplete_candidate_coverage` instead of treating an unmeasured run config
 as inferior.
 
 Guided run exposes this as `benchmark scope`. `baseline` keeps the fast path.
 `baseline + load curves` maps to the prefill/KV diagnostic workload sweep.
 `exhaustive` also passes `-FullSpeedCurve`, preserving the complete baseline
-offload/MoE placement curve instead of stopping after the measured speed peak
-starts descending. It does not yet run the selected target workload at every
-placement. These three diagnostic scopes publish measurements and reports with
+GPU/CPU allocation curve instead of stopping after the measured speed peak
+starts descending. It still measures only the baseline on those run configs;
+it does not run the selected target workload for each one. These three
+diagnostic scopes publish measurements and reports with
 `not-evaluated / recommendation_not_requested`; they do not ask the user for a
 recommendation category or eval floor and do not turn the absence of a target
 contract into `invalid_constraints`.
 
 `optimize-model` is the recommendation-complete scope. It selects one exact
-model path/variant and one explicit target, then runs the full placement curve
-with a baseline plus that target workload at every placement. The target is
+model path/variant and one explicit target, then runs the complete planned
+GPU/CPU allocation curve with a baseline plus that target workload for every
+run config. The target is
 either `prefill:<tokens>` or `kv-fill:<tokens>` and carries an absolute minimum
 observed-token constraint. The run is fresh and requires full telemetry because
 the policy consumes target-row RAM, VRAM, shared allocation, and preparation
-metrics. `data/optimize-model-inventory.json` records the planned `2P` surface,
+metrics. `data/optimize-model-inventory.json` records the planned `2R` surface,
 status of every row, session/build provenance, and the target fingerprint used
 to reject stale or mixed evidence.
 
@@ -396,10 +410,12 @@ eval-floor profiles reuse the decode-usability boundaries: `crawl > 0`,
 `slow >= 3`, `chat >= 7`, `fast-chat >= 15`, `coding-agent >= 40`,
 and `ultra-fast >= 100` eval tokens/s. `unusable` is not an eligible floor.
 Guided Run preselects `chat` for a new targeted session and records it
-explicitly. `fastest-usable-eval` ranks target-eligible candidates by
+explicitly. New `optimize-model` sessions also preselect experimental
+`best-balanced-config`; users can switch the category before launch.
+`fastest-usable-eval` ranks target-eligible candidates by
 measured target eval. Experimental
 `right-sized` first maximizes capability using total GGUF parameters, then
-prefers the better KV profile and measured target eval only between placements
+prefers the better KV profile and measured target eval only between run configs
 of the same model. If different models have the same exact total parameter
 count, the policy returns `ambiguous_top_candidates` instead of applying those
 tie-breaks across models. Experimental `best-balanced-config` first applies the
@@ -413,6 +429,12 @@ Multiple non-dominated alternatives return
 `no-winner / ambiguous_balanced_tradeoff`, remain visible with their absolute
 tradeoffs, and generate no launcher. Missing axes or mismatched baseline/target
 identity return `no-winner / incomplete_balanced_evidence`.
+
+The Guided `optimize-model` scope accepts one exact model, so its
+`right-sized` option uses only the within-model KV and target-eval tie-breaks.
+The cross-model capability ordering implemented by that policy is not exposed
+as a Guided comparison mode in V1. `compare-models` instead uses
+`best-balanced-model`.
 
 Experimental `best-balanced-model` groups by exact GGUF total-parameter class.
 For each exact model path/variant it first keeps the local

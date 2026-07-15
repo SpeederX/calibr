@@ -22,6 +22,7 @@ Describe "Get-ResetTargets" {
             OptimizeModelInventoryFile = Join-Path $root 'optimize-model-inventory.json'
             Layer2CampaignInventoryFile = Join-Path $root 'layer2-campaign-inventory.json'
             Layer2PolicyInputFile = Join-Path $root 'layer2-policy-input.json'
+            CampaignDecisionsDir = Join-Path $root 'campaign-decisions'
             ReportFile      = Join-Path $root 'report.html'
             ReportV2File    = Join-Path $root 'report-v2.html'
             RecommendationFile = Join-Path $root 'recommendation.json'
@@ -120,12 +121,32 @@ Describe "Get-ResetTargets" {
         Assert-False ($kinds -contains 'layer2_policy_input')
         Remove-Item -Recurse -Force $root
     }
+    It "removes internal campaign decisions recursively with results, plan, or all" {
+        foreach ($toggle in @('Results', 'Plan', 'All')) {
+            $root = _newTempRoot
+            $p = _pathsUnder $root
+            $nested = Join-Path (Join-Path $p.CampaignDecisionsDir 'campaign-one') 'nested'
+            New-Item -ItemType Directory -Path $nested -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $nested 'decision.json') -Value '{}'
+            Set-Content -LiteralPath (Join-Path $p.CampaignDecisionsDir '.calibr-guided-decision.tmp') -Value '{}'
+
+            $r = Get-ResetTargets -Toggles @{ $toggle = $true } -Paths $p -ManagedFiles @()
+            $target = @($r | Where-Object { $_.kind -eq 'campaign_decisions' })
+            Assert-Equal 1 $target.Count $toggle
+            Assert-True ($target[0].description -match '^2 internal campaign decision artifact')
+
+            Remove-ResetTarget -Target $target[0]
+            Assert-False (Test-Path -LiteralPath $p.CampaignDecisionsDir) $toggle
+            Remove-Item -Recurse -Force $root
+        }
+    }
     It "accepts callers that do not provide the new optional reset paths" {
         $root = _newTempRoot
         $p = _pathsUnder $root
         $p.Remove('ReportV2File')
         $p.Remove('Layer2CampaignInventoryFile')
         $p.Remove('Layer2PolicyInputFile')
+        $p.Remove('CampaignDecisionsDir')
         Set-Content -LiteralPath $p.ReportFile -Value '<html></html>'
         $r = Get-ResetTargets -Toggles @{ Results = $true; Plan = $true; Report = $true } -Paths $p -ManagedFiles @()
         Assert-True (@($r | ForEach-Object { $_.kind }) -contains 'report')

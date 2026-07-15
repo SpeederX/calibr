@@ -435,6 +435,30 @@ Describe "Workflow optimize-model report handoff" {
         Assert-Equal 'session-1|2026-07-14T10:00:00.000Z' $script:capturedReportSession
     }
 
+    It "passes an explicit decision-only output to the optimize-model report stage" {
+        $script:capturedDecisionOutput = $null
+        function Get-OptimizeModelGuidedWinnerPolicyInput {
+            return @{ category = 'best-balanced-config' }
+        }
+        function Invoke-Report {
+            param(
+                $GuidedWinnerPolicyInput,
+                $ExpectedBenchSessionId,
+                $ExpectedBenchSessionStartedAt,
+                $GuidedDecisionOutputPath
+            )
+            $script:capturedDecisionOutput = $GuidedDecisionOutputPath
+        }
+
+        Invoke-WorkflowReport `
+            -PlanningPolicy @{ benchmark_scope = 'optimize-model' } `
+            -BenchSessionId 'session-1' `
+            -BenchSessionStartedAt '2026-07-14T10:00:00.000Z' `
+            -GuidedDecisionOutputPath 'C:\temp\qwen-local-decision.json'
+
+        Assert-Equal 'C:\temp\qwen-local-decision.json' $script:capturedDecisionOutput
+    }
+
     It "pins ordinary workflow reports without guided policy input" {
         $script:capturedGuidedInput = 'unset'
         $script:capturedReportSession = $null
@@ -451,6 +475,34 @@ Describe "Workflow optimize-model report handoff" {
 
         Assert-Equal $null $script:capturedGuidedInput
         Assert-Equal 'diagnostic-session|2026-07-15T12:00:00.000Z' $script:capturedReportSession
+    }
+}
+
+Describe "Workflow decision-only publication boundary" {
+    It "skips canonical invalidation for an internal decision-only stage" {
+        $script:clearCalled = $false
+        $script:allCalled = $false
+        function Clear-CanonicalRecommendation { $script:clearCalled = $true }
+        function Invoke-All { $script:allCalled = $true }
+        $script:GuidedDecisionOutputPath = 'C:\temp\local-decision.json'
+
+        Invoke-AllCommand
+
+        Assert-Equal $false $script:clearCalled
+        Assert-Equal $true $script:allCalled
+    }
+
+    It "invalidates the previous recommendation for a normal all workflow" {
+        $script:clearCalled = $false
+        $script:allCalled = $false
+        function Clear-CanonicalRecommendation { $script:clearCalled = $true }
+        function Invoke-All { $script:allCalled = $true }
+        $script:GuidedDecisionOutputPath = ''
+
+        Invoke-AllCommand
+
+        Assert-Equal $true $script:clearCalled
+        Assert-Equal $true $script:allCalled
     }
 }
 

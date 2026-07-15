@@ -118,8 +118,12 @@ param(
 
     # Report-only handoff for the explicit multi-session Layer 2 campaign.
     # Guided Run writes this JSON after every surviving model has completed its
-    # optimize-model target curve.
+    # optimize-model validation sweep.
     [string]$GuidedLayer2PolicyInputPath = "",
+
+    # Internal Guided Run handoff. An optimize-model stage writes only its
+    # canonical policy decision here, without publishing reports or launchers.
+    [string]$GuidedDecisionOutputPath,
 
     # Run the complete ordered offload/MoE performance curve instead of
     # stopping after the measured peak has two confirmed descending points.
@@ -280,6 +284,10 @@ foreach ($m in $script:CALIBR_ENGINE_MODULES) {
 # banner (or worse, run an actual subcommand).
 if ($MyInvocation.InvocationName -eq '.') { return }
 
+if ($GuidedDecisionOutputPath -and $Command -ne 'all') {
+    throw '-GuidedDecisionOutputPath is an internal handoff valid only with the all command.'
+}
+
 switch ($Command) {
     "init"               { Invoke-Init }
     "discover"           { Invoke-Discover }
@@ -294,7 +302,7 @@ switch ($Command) {
     "reset"              { Invoke-Reset }
     "get-models"         { Invoke-FetchModels }
     "doctor"             { Invoke-Doctor }
-    "all"                { Clear-CanonicalRecommendation; Invoke-All }
+    "all"                { Invoke-AllCommand }
     default              { Invoke-Help }
 }
 

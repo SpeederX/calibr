@@ -109,6 +109,28 @@ test("diagnostic setup does not ask for recommendation controls", async () => {
   }
 });
 
+test("Optimize model preselects the experimental best-balanced config policy", async () => {
+  const { lastFrame, unmount } = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        benchmarkScope: "optimize-model",
+        currentPreset: "all",
+        targetContextTokens: 65536,
+      },
+      onRun: () => { throw new Error("rendering the Optimize default should not launch a run"); },
+      onCancel: () => {},
+    }),
+  );
+  try {
+    await tick();
+    const frame = lastFrame();
+    assert.match(frame, /optimize model - configure/);
+    assert.match(frame, /recommendation:\s+best-balanced-config \(experimental\)/);
+  } finally {
+    unmount();
+  }
+});
+
 test("targeted Recommended setup exposes derived defaults without extra inputs", async () => {
   const { lastFrame, unmount } = render(
     React.createElement(GuidedRunView, {
@@ -116,7 +138,6 @@ test("targeted Recommended setup exposes derived defaults without extra inputs",
         benchmarkScope: "compare-models",
         currentPreset: "all",
         targetContextTokens: 65536,
-        targetTokens: 16384,
         recommendationCategory: "best-balanced-model",
         evalFloorProfile: "chat",
       },
@@ -130,9 +151,184 @@ test("targeted Recommended setup exposes derived defaults without extra inputs",
     assert.match(frame, /compare models - configure/);
     assert.match(frame, /target setup:\s+Recommended/);
     assert.match(frame, /context capacity:\s+65536 tokens/);
-    assert.match(frame, /validation depth:\s+16384 tokens/);
-    assert.match(frame, /kv-fill - parallel 1 - KV f16 - cached evidence >= 15360 tokens/);
+    assert.match(frame, /validation depth:\s+32000 tokens/);
+    assert.match(frame, /kv-fill - parallel 1 - KV f16 - confirm >= 30976 cached tokens/);
     assert.match(frame, /start Compare models/);
+  } finally {
+    unmount();
+  }
+});
+
+test("targeted Recommended setup scales validation depth below 32K", async () => {
+  const { lastFrame, unmount } = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        benchmarkScope: "compare-models",
+        currentPreset: "all",
+        targetContextTokens: 16384,
+        recommendationCategory: "best-balanced-model",
+        evalFloorProfile: "chat",
+      },
+      onRun: () => { throw new Error("rendering scaled target defaults should not launch a run"); },
+      onCancel: () => {},
+    }),
+  );
+  try {
+    await tick();
+    const frame = lastFrame();
+    assert.match(frame, /context capacity:\s+16384 tokens/);
+    assert.match(frame, /validation depth:\s+15744 tokens/);
+    assert.match(frame, /confirm >= 14720 cached tokens/);
+  } finally {
+    unmount();
+  }
+});
+
+test("editing Recommended validation depth records an explicit override", async () => {
+  const sessionPatches = [];
+  const { lastFrame, stdin, unmount } = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        benchmarkScope: "compare-models",
+        currentPreset: "all",
+        targetContextTokens: 65536,
+        recommendationCategory: "best-balanced-model",
+        evalFloorProfile: "chat",
+      },
+      onSessionChange: patch => sessionPatches.push(patch),
+      onRun: () => { throw new Error("editing the validation depth should not launch a run"); },
+      onCancel: () => {},
+    }),
+  );
+  try {
+    await tick();
+    for (let index = 0; index < 8; index += 1) {
+      stdin.write("\x1B[B");
+      await tick(10);
+    }
+    stdin.write("\r");
+    await tick();
+    assert.match(lastFrame(), /validation depth tokens/);
+
+    for (let index = 0; index < 5; index += 1) {
+      stdin.write("\x7f");
+      await tick(5);
+    }
+    stdin.write("16000");
+    await tick();
+    stdin.write("\r");
+    await tick();
+
+    assert.match(lastFrame(), /target setup:\s+Recommended \(modified\)/);
+    assert.match(lastFrame(), /validation depth:\s+16000 tokens/);
+    assert.ok(sessionPatches.some(patch => (
+      patch.targetTokens === 16000
+      && patch.targetTokensProvenance === "guided-run-explicit"
+      && patch.targetMinimumObservedTokens === 14976
+      && patch.targetMinimumObservedTokensProvenance === "guided-run-explicit"
+    )));
+  } finally {
+    unmount();
+  }
+});
+
+test("Recommended keeps an explicit validation override when the setup is revisited", async () => {
+  const { lastFrame, unmount } = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        benchmarkScope: "compare-models",
+        currentPreset: "all",
+        targetContextTokens: 65536,
+        targetTokens: 16000,
+        targetTokensProvenance: "guided-run-explicit",
+        targetMinimumObservedTokens: 14976,
+        targetMinimumObservedTokensProvenance: "guided-run-explicit",
+        recommendationCategory: "best-balanced-model",
+        evalFloorProfile: "chat",
+      },
+      onRun: () => { throw new Error("revisiting target setup should not launch a run"); },
+      onCancel: () => {},
+    }),
+  );
+  try {
+    await tick();
+    assert.match(lastFrame(), /target setup:\s+Recommended \(modified\)/);
+    assert.match(lastFrame(), /validation depth:\s+16000 tokens/);
+    assert.match(lastFrame(), /confirm >= 14976 cached tokens/);
+  } finally {
+    unmount();
+  }
+});
+
+test("changing context in Custom keeps manually selected validation evidence", async () => {
+  const sessionPatches = [];
+  const { lastFrame, stdin, unmount } = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        benchmarkScope: "compare-models",
+        currentPreset: "all",
+        targetContextTokens: 16384,
+        targetTokens: 12000,
+        targetMinimumObservedTokens: 11000,
+        targetCustom: true,
+        recommendationCategory: "best-balanced-model",
+        evalFloorProfile: "chat",
+      },
+      onSessionChange: patch => sessionPatches.push(patch),
+      onRun: () => { throw new Error("changing Custom context should not launch a run"); },
+      onCancel: () => {},
+    }),
+  );
+  try {
+    await tick();
+    for (let index = 0; index < 7; index += 1) {
+      stdin.write("\x1B[B");
+      await tick(10);
+    }
+    stdin.write("\r");
+    await tick();
+    stdin.write("\x1B[B");
+    await tick();
+    stdin.write("\r");
+    await tick();
+
+    assert.match(lastFrame(), /context capacity:\s+32768 tokens/);
+    assert.match(lastFrame(), /validation depth:\s+12000 tokens/);
+    assert.ok(sessionPatches.some(patch => patch.targetContextTokens === 32768));
+    assert.equal(sessionPatches.some(patch => "targetTokens" in patch), false);
+  } finally {
+    unmount();
+  }
+});
+
+test("Custom validation depth cannot consume reserved and generated tokens", async () => {
+  const { lastFrame, stdin, unmount } = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        benchmarkScope: "compare-models",
+        currentPreset: "all",
+        targetContextTokens: 16384,
+        targetTokens: 16000,
+        targetMinimumObservedTokens: 14976,
+        targetCustom: true,
+        recommendationCategory: "best-balanced-model",
+        evalFloorProfile: "chat",
+      },
+      onCampaign: () => { throw new Error("an invalid validation depth must not start a campaign"); },
+      onRun: () => { throw new Error("an invalid validation depth must not launch a run"); },
+      onCancel: () => {},
+    }),
+  );
+  try {
+    await tick();
+    for (let index = 0; index < 20; index += 1) {
+      stdin.write("\x1B[B");
+      await tick(5);
+    }
+    stdin.write("\r");
+    await tick();
+    assert.match(lastFrame(), /Validation depth cannot exceed 15744 tokens/);
+    assert.match(lastFrame(), /512 reserved \+ 128 generated/);
   } finally {
     unmount();
   }
@@ -183,7 +379,12 @@ test("multi-context targeted scope reports a conflict and offers selected contex
     await tick();
 
     assert.match(lastFrame(), /context capacity:\s+65536 tokens/);
-    assert.ok(sessionPatches.some(patch => patch.targetContextTokens === 65536));
+    assert.match(lastFrame(), /validation depth:\s+32000 tokens/);
+    assert.ok(sessionPatches.some(patch => (
+      patch.targetContextTokens === 65536
+      && patch.targetTokens === 32000
+      && patch.targetMinimumObservedTokens === 30976
+    )));
   } finally {
     unmount();
   }

@@ -14,7 +14,9 @@ const target = {
   parallelism: 1,
   workloadKind: "kv-fill",
   targetTokens: 60000,
+  targetTokensProvenance: "guided-run-recommended",
   minimumObservedTokens: 59000,
+  minimumObservedTokensProvenance: "guided-run-recommended",
   primaryKvProfile: "q8_0",
 };
 
@@ -301,6 +303,8 @@ test("deep stages retain exact model paths and the complete target contract", ()
   });
   assert.equal(stage.args[stage.args.indexOf("-ModelPath") + 1], "C:\\models\\a.gguf");
   assert.equal(stage.args[stage.args.indexOf("-TargetParallelism") + 1], "1");
+  assert.equal(stage.args[stage.args.indexOf("-TargetTokensProvenance") + 1], "guided-run-recommended");
+  assert.equal(stage.args[stage.args.indexOf("-TargetMinimumObservedTokensProvenance") + 1], "guided-run-recommended");
   assert.equal(stage.args[stage.args.indexOf("-RecommendationCategory") + 1], "best-balanced-config");
   assert.ok(stage.args.includes("-FullSpeedCurve"));
   assert.equal(stage.args[stage.args.indexOf("-DownloadRetention") + 1], "keep-all");

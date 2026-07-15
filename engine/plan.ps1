@@ -143,6 +143,25 @@ function Get-CatalogLevelMap {
     return $map
 }
 
+function Get-PlanningTargetBudget {
+    param([AllowNull()]$Config)
+
+    $reserve = 512
+    $generated = 128
+    if ($null -ne $Config -and $null -ne $Config.planning -and
+        $null -ne $Config.planning.workload_sweeps -and
+        $null -ne $Config.planning.workload_sweeps.context_reserve_tokens) {
+        $reserve = [int]$Config.planning.workload_sweeps.context_reserve_tokens
+    }
+    if ($null -ne $Config -and $null -ne $Config.bench -and $null -ne $Config.bench.n_predict) {
+        $generated = [int]$Config.bench.n_predict
+    }
+    return [ordered]@{
+        context_reserve_tokens = $reserve
+        generated_tokens = $generated
+    }
+}
+
 function New-PlanningPolicy {
     param(
         [int]$MaxContext = 0,
@@ -163,7 +182,9 @@ function New-PlanningPolicy {
         [string]$TargetMinimumObservedTokensProvenance = "",
         [ValidateSet("", "f16", "q8_0")]
         [string]$TargetPrimaryKvProfile = "",
-        [string]$TargetPrimaryKvProfileProvenance = ""
+        [string]$TargetPrimaryKvProfileProvenance = "",
+        [int]$TargetContextReserveTokens = 512,
+        [int]$TargetGeneratedTokens = 128
     )
 
     $policy = @{
@@ -216,8 +237,16 @@ function New-PlanningPolicy {
     if ($TargetMinimumObservedTokens -gt $TargetTokens) {
         throw 'optimize-model minimum observed tokens cannot exceed target tokens'
     }
-    if ($TargetTokens -ge $TargetContextTokens) {
-        throw 'optimize-model target tokens must be lower than target context'
+    if ($TargetContextReserveTokens -lt 0 -or $TargetGeneratedTokens -lt 0) {
+        throw 'optimize-model context reserve and generated tokens cannot be negative'
+    }
+    $maximumTargetTokens = $TargetContextTokens - $TargetContextReserveTokens - $TargetGeneratedTokens
+    if ($maximumTargetTokens -le 0) {
+        throw 'optimize-model target context leaves no validation budget after reserve and generated tokens'
+    }
+    if ($TargetTokens -gt $maximumTargetTokens) {
+        throw ("optimize-model target tokens cannot exceed {0} for this context ({1} reserved + {2} generated)" -f `
+            $maximumTargetTokens, $TargetContextReserveTokens, $TargetGeneratedTokens)
     }
     $policy.optimize_target = [ordered]@{
         context_tokens = $TargetContextTokens
@@ -738,6 +767,7 @@ function Invoke-Plan {
     $absoluteCtxCap = if ($null -ne $cfg.max_context_cap) { [int]$cfg.max_context_cap } else { 0 }
     $globalCtxCap = $absoluteCtxCap
     if ($null -eq $PlanningPolicy) {
+        $targetBudget = Get-PlanningTargetBudget -Config $cfg
         $PlanningPolicy = New-PlanningPolicy `
             -ContextSizes (ConvertTo-ContextSizeList -Value $ContextSizes) `
             -WorkloadSweep $WorkloadSweep `
@@ -752,7 +782,9 @@ function Invoke-Plan {
             -TargetMinimumObservedTokens $TargetMinimumObservedTokens `
             -TargetMinimumObservedTokensProvenance $TargetMinimumObservedTokensProvenance `
             -TargetPrimaryKvProfile $TargetPrimaryKvProfile `
-            -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance
+            -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance `
+            -TargetContextReserveTokens $targetBudget.context_reserve_tokens `
+            -TargetGeneratedTokens $targetBudget.generated_tokens
     }
     $isOptimize = ($PlanningPolicy.benchmark_scope -eq 'optimize-model')
     $isCompare = ($PlanningPolicy.benchmark_scope -eq 'compare-models')

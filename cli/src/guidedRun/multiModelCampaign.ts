@@ -21,7 +21,9 @@ export interface MultiModelTarget {
   parallelism: number;
   workloadKind: "kv-fill" | "prefill";
   targetTokens: number;
+  targetTokensProvenance?: string;
   minimumObservedTokens: number;
+  minimumObservedTokensProvenance?: string;
   primaryKvProfile: "f16" | "q8_0";
 }
 
@@ -457,6 +459,8 @@ export function buildMultiModelShortlist(
 }
 
 function appendTargetArgs(args: string[], target: MultiModelTarget): void {
+  const targetTokensProvenance = target.targetTokensProvenance ?? TARGET_PROVENANCE;
+  const minimumObservedTokensProvenance = target.minimumObservedTokensProvenance ?? TARGET_PROVENANCE;
   args.push(
     "-BenchmarkScope", "optimize-model",
     "-TargetContextTokens", String(target.contextTokens),
@@ -465,9 +469,9 @@ function appendTargetArgs(args: string[], target: MultiModelTarget): void {
     "-TargetParallelismProvenance", TARGET_PROVENANCE,
     "-TargetWorkloadKind", target.workloadKind,
     "-TargetTokens", String(target.targetTokens),
-    "-TargetTokensProvenance", TARGET_PROVENANCE,
+    "-TargetTokensProvenance", targetTokensProvenance,
     "-TargetMinimumObservedTokens", String(target.minimumObservedTokens),
-    "-TargetMinimumObservedTokensProvenance", TARGET_PROVENANCE,
+    "-TargetMinimumObservedTokensProvenance", minimumObservedTokensProvenance,
     "-TargetPrimaryKvProfile", target.primaryKvProfile,
     "-TargetPrimaryKvProfileProvenance", TARGET_PROVENANCE,
   );
@@ -573,9 +577,10 @@ export function buildMultiModelLayer2Artifacts(
         id: workloadId,
         kind: campaign.target.workloadKind,
         targetTokens: campaign.target.targetTokens,
-        provenance: TARGET_PROVENANCE,
+        provenance: campaign.target.targetTokensProvenance ?? TARGET_PROVENANCE,
         minimumObservedTokens: campaign.target.minimumObservedTokens,
-        minimumObservedTokensProvenance: TARGET_PROVENANCE,
+        minimumObservedTokensProvenance:
+          campaign.target.minimumObservedTokensProvenance ?? TARGET_PROVENANCE,
       }],
       rankingWorkloadId: workloadId,
       resourceConstraints: [],

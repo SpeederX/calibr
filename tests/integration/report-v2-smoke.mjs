@@ -73,6 +73,20 @@ assert.doesNotMatch(decisionHtml, /<h3[^>]*>\s*(?:internal-a|internal-b)/i);
 assert.match(coverageHtml, /Measured/);
 assert.match(comparisonHtml, /eval -0\.3 tokens\/s/i);
 assert.match(comparisonHtml, /VRAM -400 MiB/i);
+assert.match(comparisonHtml, /id="compare-option-first"/i);
+assert.match(comparisonHtml, /id="compare-option-second"/i);
+assert.match(comparisonHtml, /class="compare-card/i);
+assert.match(comparisonHtml, /class="radar-shape-a"/i);
+assert.match(comparisonHtml, /12\.4 tokens\/s/i);
+assert.match(comparisonHtml, /7,100 MiB/i);
+assert.match(comparisonHtml, /higher is better/i);
+assert.match(comparisonHtml, /lower is better/i);
+assert.match(comparisonHtml, /never used by the winner policy/i);
+const measuredHtml = elements.get("measured-content").innerHTML;
+assert.match(measuredHtml, /id="measured-filter"/i);
+assert.match(measuredHtml, /data-sort-key="eval"/i);
+assert.match(measuredHtml, /data-column-toggle/i);
+assert.match(measuredHtml, /Visible columns/i);
 function renderV2(policyInput, dataInput, winnersInput = []) {
   const elements = new Map();
   const document = {
@@ -90,6 +104,173 @@ function renderV2(policyInput, dataInput, winnersInput = []) {
   new Function("document", source)(document);
   return elements;
 }
+
+const targetRow = (baselineRow, id, overrides = {}) => ({
+  ...baselineRow,
+  id,
+  workload_kind:"kv-fill",
+  kv_fill_ms:4321,
+  eval_tps:31.25,
+  vram_process_peak_mib:null,
+  vram_total_peak_mib:6123,
+  ram_used_peak_mib:2345,
+  shared_peak_mib:88,
+  ok:true,
+  ...overrides,
+});
+const targetCandidate = (baselineRow, target, status = "observed", eligible = true) => ({
+  candidate:{
+    runConfigId:baselineRow.id,
+    model:baselineRow.model,
+    baseline:baselineRow,
+    workloads:target ? { "kv-fill:131072":target } : {},
+    inventoryStatusByWorkload:{ "kv-fill:131072":status },
+  },
+  eligible,
+  baselineStatus:"observed",
+  rankingEvalTps:target?.eval_tps ?? null,
+  workloads:[{
+    definition:{ id:"kv-fill:131072", kind:"kv-fill", targetTokens:131072 },
+    status,
+    result:target,
+  }],
+  balancedAxes:null,
+  tradeoffs:[],
+  dominatedByRunConfigIds:[],
+});
+
+const fastBaselineA = {
+  ...rows[0],
+  requested_gpu_layers:91,
+  requested_n_cpu_moe:17,
+  extra_args:"--ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0",
+};
+const fastBaselineB = {
+  ...rows[1],
+  requested_gpu_layers:null,
+  requested_n_cpu_moe:null,
+  extra_args:"--ctx-size 131072 --gpu-layers 88 --n-cpu-moe 9 --cache-type-k q8_0 --cache-type-v q8_0",
+};
+const fastTargetA = targetRow(fastBaselineA, "fast-target-a");
+const fastTargetB = targetRow(fastBaselineB, "fast-target-b", {
+  kv_fill_ms:5432,
+  eval_tps:30.5,
+  vram_total_peak_mib:6234,
+  ram_used_peak_mib:2456,
+  shared_peak_mib:null,
+});
+const fastA = targetCandidate(fastBaselineA, fastTargetA);
+const fastB = targetCandidate(fastBaselineB, fastTargetB);
+const fastestPolicy = {
+  status:"winner",
+  reason:"winner_selected",
+  category:"fastest-usable-eval",
+  session,
+  constraints:policy.constraints,
+  candidates:[fastA, fastB],
+  balancedFrontier:[],
+  winner:fastA,
+};
+const fastestReport = renderV2(
+  fastestPolicy,
+  [fastBaselineA, fastBaselineB, fastTargetA, fastTargetB],
+);
+const fastestComparison = fastestReport.get("comparison-content").innerHTML;
+assert.match(fastestComparison, /31\.25 tokens\/s/i);
+assert.match(fastestComparison, /4\.32 s/i);
+assert.match(fastestComparison, /6,123 MiB/i);
+assert.match(fastestComparison, /2,345 MiB/i);
+assert.doesNotMatch(fastestComparison, /7,900 MiB/i);
+assert.match(fastestComparison, /GPU offload 91 layers/i);
+assert.match(fastestComparison, /CPU expert offload 17 layers/i);
+assert.match(fastestComparison, /GPU offload 88 layers/i);
+assert.match(fastestComparison, /CPU expert offload 9 layers/i);
+assert.match(fastestComparison, /radar-axis unavailable/i);
+assert.match(fastestComparison, /\(unavailable\)/i);
+assert.match(fastestComparison, /Dashed axes are unavailable/i);
+assert.match(fastestComparison, /not comparable/i);
+
+const dominatedRow = {
+  ...rows[1],
+  id:"dominated-first-in-input",
+  requested_gpu_layers:24,
+  extra_args:"--ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0",
+};
+const dominatedCandidate = {
+  ...alternatives[1],
+  candidate:{
+    ...alternatives[1].candidate,
+    runConfigId:dominatedRow.id,
+    baseline:dominatedRow,
+    workloads:{ "kv-fill:131072":dominatedRow },
+  },
+  eligible:false,
+  ineligibilityReasons:["test"],
+  workloads:alternatives[1].workloads.map(workload => ({ ...workload, result:dominatedRow })),
+  dominatedByRunConfigIds:[rows[0].id],
+};
+const frontierPolicy = {
+  ...policy,
+  candidates:[dominatedCandidate, ...alternatives],
+  balancedFrontier:alternatives,
+};
+const frontierReport = renderV2(frontierPolicy, [...rows, dominatedRow]);
+const frontierComparison = frontierReport.get("comparison-content").innerHTML;
+const firstSelectStart = frontierComparison.indexOf('<select id="compare-option-first"');
+const firstSelectEnd = frontierComparison.indexOf("</select>", firstSelectStart);
+const frontierFirstSelect = frontierComparison.slice(firstSelectStart, firstSelectEnd);
+assert.ok(frontierFirstSelect.indexOf("GPU offload 25 layers") >= 0);
+assert.ok(frontierFirstSelect.indexOf("GPU offload 24 layers") >= 0);
+assert.ok(
+  frontierFirstSelect.indexOf("GPU offload 25 layers")
+    < frontierFirstSelect.indexOf("GPU offload 24 layers"),
+  "balanced frontier must be ordered before dominated options",
+);
+assert.match(frontierFirstSelect, /<option[^>]*selected[^>]*>[^<]*GPU offload 25 layers/i);
+
+const provenanceMismatch = renderV2(
+  {
+    ...fastestPolicy,
+    session:{ bench_session_id:"different-session", bench_session_started_at:"2026-07-14T13:00:00.000Z" },
+  },
+  [fastBaselineA, fastBaselineB, fastTargetA, fastTargetB],
+);
+const provenanceComparison = provenanceMismatch.get("comparison-content").innerHTML;
+assert.match(provenanceComparison, /Comparison unavailable/i);
+assert.doesNotMatch(provenanceComparison, /compare-option-first|radar-shape-a/i);
+
+const failedTarget = targetRow(fastBaselineA, "failed-target", { ok:false });
+const failedCandidate = targetCandidate(fastBaselineA, failedTarget, "failed", false);
+const missingCandidate = targetCandidate(fastBaselineB, null, "missing", false);
+const failedEvidenceReport = renderV2(
+  {
+    ...fastestPolicy,
+    status:"no-winner",
+    reason:"no_eligible_candidate",
+    candidates:[failedCandidate, missingCandidate],
+    winner:null,
+  },
+  [fastBaselineA, fastBaselineB, failedTarget],
+);
+const failedEvidenceComparison = failedEvidenceReport.get("comparison-content").innerHTML;
+assert.match(failedEvidenceComparison, /Required evidence failed/i);
+assert.match(failedEvidenceComparison, /Required target evidence missing/i);
+
+const unconfirmedCandidate = targetCandidate(fastBaselineA, fastTargetA, "unconfirmed", false);
+const measuredIneligible = targetCandidate(fastBaselineB, fastTargetB, "observed", false);
+const unconfirmedReport = renderV2(
+  {
+    ...fastestPolicy,
+    status:"no-winner",
+    reason:"no_eligible_candidate",
+    candidates:[unconfirmedCandidate, measuredIneligible],
+    winner:null,
+  },
+  [fastBaselineA, fastBaselineB, fastTargetA, fastTargetB],
+);
+const unconfirmedComparison = unconfirmedReport.get("comparison-content").innerHTML;
+assert.match(unconfirmedComparison, /Required target evidence not confirmed/i);
+assert.match(unconfirmedComparison, /Measured, not eligible for the selected policy/i);
 
 const qwenRow = {
   ...rows[0], id:"qwen-fast", model:"Qwen Medium", variant:"Q4_K_M",
@@ -190,6 +371,8 @@ assert.ok(layer2Summary.includes("<b>3</b><span>measured rows</span>"));
 assert.match(layer2Measured, /qwen-medium-q4.gguf/i);
 assert.match(layer2Measured, /qwen-medium-q8.gguf/i);
 assert.match(layer2Measured, /gemma-large-q8.gguf/i);
+assert.match(layer2.get("comparison-content").innerHTML, /Qwen Medium \| Q4_K_M \| qwen-medium-q4.gguf/i);
+assert.match(layer2.get("comparison-content").innerHTML, /Gemma Large \| Q8_0 \| gemma-large-q8.gguf/i);
 assert.match(layer2Details, /Linked session 1/i);
 assert.match(layer2Details, /deep-qwen-q4/i);
 assert.match(layer2Details, /deep-qwen-q8/i);

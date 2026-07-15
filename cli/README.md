@@ -17,6 +17,10 @@ scopes may produce at most one global launcher. Their category is explicit:
 `coding-agent` (>=40), and `ultra-fast` (>=100). New targeted sessions
 preselect `chat`; missing constraints or target coverage produce
 `no-winner`.
+New Optimize model sessions preselect `best-balanced-config`; the category
+remains editable. Because Optimize model accepts one exact model, its
+`right-sized` option applies only within-model KV and eval tie-breaks. Guided
+cross-model right-sized selection is not exposed in V1.
 Best-balanced config may instead show several non-dominated alternatives and
 creates no launcher until the measured frontier has one unique member.
 

@@ -329,7 +329,7 @@
     <aside class="timeline-panel" id="timeline-panel">
       <h3>Run timeline</h3>
       <div class="meta" id="timeline-title"></div>
-      <p class="meta">One measured streaming pass; KV-fill workloads first prepare a cached prefix in the same slot. Official prefill and generation throughput use llama-server's internal clock; delivery gaps use the client clock.</p>
+      <p class="meta">One measured streaming pass; KV-fill workloads first prepare a cached prefix in the same slot. Official generation throughput uses llama-server's internal clock. For KV-fill, prompt throughput covers only uncached work in the follow-up request, not the full cache fill; delivery gaps use the client clock.</p>
       <div class="timeline-controls">
         <label>Run <select id="timeline-run"></select></label>
       </div>
@@ -353,7 +353,8 @@
       <thead><tr><th>Metric</th><th>Measures</th><th>Readable formula</th><th>Why it is useful</th></tr></thead>
       <tbody>
         <tr><td><code>load_ms</code></td><td>Cold server/model startup until <code>/v1/models</code> is ready.</td><td><code>ready time - process start</code></td><td>Separates one-time model loading cost from request latency.</td></tr>
-        <tr><td><code>server_prefill_ms</code> / <code>prompt_tps</code></td><td>Prompt processing on llama-server's internal clock.</td><td><code>prompt_ms</code>; <code>prompt tokens / prompt seconds</code></td><td>Measures real model prefill without HTTP or client buffering.</td></tr>
+        <tr><td><code>server_prefill_ms</code> / <code>prompt_tps</code></td><td>Prompt work in the measured streaming request on llama-server's internal clock.</td><td><code>prompt_ms</code>; <code>prompt tokens / prompt seconds</code></td><td>For normal prefill this describes the long prompt. After KV-fill it describes only prompt work not served from the reused cache, not throughput for filling the full target.</td></tr>
+        <tr><td><code>kv_fill_ms</code></td><td>Client-observed duration of the KV-cache preparation request.</td><td><code>preparation response complete - preparation request start</code></td><td>Records absolute KV-fill preparation cost; Best-balanced uses it as a preparation-time axis, not as official throughput.</td></tr>
         <tr><td><code>server_ttft_ms</code></td><td>Server-side time through prefill and first-token decode.</td><td><code>prompt_ms + predicted_ms @ token 1</code></td><td>Canonical model TTFT; available only when the server emits first-token timing.</td></tr>
         <tr><td><code>tpot_ms</code> / <code>itl_p95_ms</code></td><td>Average and p95 steady-state server inter-token latency.</td><td><code>delta predicted_ms / delta predicted_n</code>, excluding token 1</td><td>Exposes decode stalls hidden by average throughput.</td></tr>
         <tr><td><code>eval_tps</code></td><td>Decode throughput for generated tokens.</td><td><code>generated tokens / decode seconds</code></td><td>Main sustained generation-speed metric.</td></tr>
@@ -410,10 +411,11 @@
   <h2>Shared-memory pressure evidence</h2>
   <p class="meta">Configs where GPU-addressable system memory grew during the run
     (WDDM shared memory on Windows, GTT on AMD/Linux) or where the observed VRAM
-    peak left only a small absolute driver-budget headroom. Confirming actual paging or degradation
-    drops eval speed at the cliff needs the prefill/KV-fill load curves from a
-    <b>load-curve</b> or <b>exhaustive</b> run, so this list can be empty on a
-    baseline-only campaign.</p>
+    peak left only a small absolute driver-budget headroom. Confirming paging or
+    degradation requires prefill/KV-fill evidence on the same run configuration.
+    <b>Optimize model</b> validates every planned run configuration; load-curve
+    and exhaustive diagnostic scopes attach target evidence only to their selected
+    anchor. This list can therefore be empty on a baseline-only campaign.</p>
   <div id="wddm-list"></div>
 
   <details class="card" id="all-results">
@@ -433,7 +435,7 @@
         <th class="num col-extra">TTFT s <span class="th-help" title="Server TTFT when per-token timings are available; otherwise client TTFT or the legacy fallback.">?</span></th>
         <th class="num col-extra">Stream ms <span class="th-help" title="Client time to the first SSE frame, which may contain no generated text. Legacy name: TTFR.">?</span></th>
         <th class="num col-extra">Prompt ms <span class="th-help" title="llama.cpp prompt processing / prefill time for the input prompt.">?</span></th>
-        <th class="num">Prompt t/s <span class="th-help" title="Prompt processing throughput: prompt tokens divided by prompt processing time. Higher is better.">?</span></th>
+        <th class="num">Prompt t/s <span class="th-help" title="Prompt processing throughput in the measured request. For KV-fill rows this covers only uncached follow-up work, not filling the complete cached prefix.">?</span></th>
         <th class="num col-extra">Prompt rel % <span class="th-help" title="Prompt throughput normalized within the currently visible rows: (value - visible minimum) / (visible maximum - visible minimum). If all values are equal, every row is treated as 100%.">?</span></th>
         <th class="num">Eval t/s <span class="th-help" title="Decode throughput for generated tokens. This is the main speed metric used by winner selection.">?</span></th>
         <th class="num col-extra">Eval rel % <span class="th-help" title="Eval throughput normalized within the currently visible rows: (value - visible minimum) / (visible maximum - visible minimum). If all values are equal, every row is treated as 100%.">?</span></th>
@@ -773,7 +775,7 @@ function renderPolicyBar() {
         : decision.reason === 'ambiguous_balanced_tradeoff'
           ? 'The measured Pareto frontier contains distinct tradeoffs; alternatives are shown without inventing a unique recommendation or launcher.'
       : decision.reason === 'incomplete_candidate_coverage'
-        ? 'Required target evidence is missing for at least one structurally eligible placement; no launcher was selected.'
+        ? 'Required target evidence is missing for at least one structurally eligible run configuration; no launcher was selected.'
         : decision.reason === 'ambiguous_top_candidates'
           ? 'The top candidates are indistinguishable under the selected category; no cross-model tie-break was invented.'
           : decision.reason === 'recommendation_session_mismatch'

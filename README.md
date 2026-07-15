@@ -38,7 +38,8 @@ for a GitHub issue.
 ## What you get
 
 - A measured model and launch configuration: context, K/V cache, GPU or CPU
-  offload, MoE placement, mmap mode, and the effective llama.cpp arguments.
+  offload, MoE CPU/GPU allocation, mmap mode, and the effective llama.cpp
+  arguments.
 - Evidence about whether the configuration loaded, served the requested
   workload, stayed inside the usable memory budget, or crossed a spill or
   pressure boundary.
@@ -48,9 +49,10 @@ for a GitHub issue.
   constraints, with a visible `no-winner` when required target evidence is
   missing.
 - A decision-first Report V2 at `data/report-v2.html`, opened by default from
-  the CLI, with target coverage, plain-language alternatives, absolute
-  trade-offs, and technical details kept on demand. The established diagnostics
-  report remains available at `data/report.html`.
+  the CLI, with target coverage, plain-language alternatives, selectable
+  two-option comparison, absolute summary values, a display-only radar view,
+  inline help, and sortable/filterable technical details. The established
+  diagnostics report remains available at `data/report.html`.
 - A canonical `data/bats/recommended.bat` launcher on Windows, or
   `recommended.sh` on Linux and macOS, when one unique winner exists. A
   `no-winner` decision, including a multi-option Best-balanced frontier,
@@ -72,7 +74,7 @@ exhaustively searched.
 2. **Calibrate fit.** Before the expensive benchmark, bounded load-only probes
    find useful allocation anchors. Dense models are probed around a measured
    load-fit boundary inside the configured memory budget. MoE models probe
-   `--n-cpu-moe` placement
+   `--n-cpu-moe` settings
    and then benchmark beyond the load-fit anchor because expert activation can
    change runtime behavior.
 3. **Measure.** Viable candidates run through `llama-server` with token-exact
@@ -109,6 +111,10 @@ constraint set.
 Targeted `optimize-model` and `compare-models` keep the recommendation category
 separate from its constraints:
 
+`optimize-model` preselects experimental `best-balanced-config`; the user can
+switch to `fastest-usable-eval` or experimental `right-sized`.
+`compare-models` uses experimental `best-balanced-model`.
+
 - **fastest-usable-eval:** ranks eligible measured candidates by the selected
   target workload's eval throughput.
 - **right-sized:** experimental; selects the highest-capability eligible model
@@ -137,27 +143,32 @@ selectable usability profiles are `crawl` (>0 eval tokens/s), `slow` (>=3),
 Guided Run sessions preselect `chat` and record it explicitly. The policy
 contract also requires context, parallelism, required target workloads, and
 provenance. The `optimize-model` Guided Run
-captures those values explicitly and measures the selected target at every
-placement. Missing target rows or required balanced axes return `no-winner`
+captures those values explicitly and measures the selected target for every
+planned run config. Missing target rows or required balanced axes return `no-winner`
 rather than promoting a baseline-only result.
 
 For `optimize-model` and `compare-models`, target setup starts on
-`Recommended`. The user chooses context capacity and validation depth; calibr
-sets a `kv-fill` workload, parallelism `1`, and primary KV `f16`, then records
+`Recommended`. The user chooses context capacity; calibr sets a `kv-fill`
+workload, parallelism `1`, and primary KV `f16`. It derives validation depth as
+`min(32000, context capacity - context reserve - generated tokens)` and records
 the absolute minimum cached evidence as
-`max(1, validation depth - 1024)` tokens. Switching target setup to `Custom`
-exposes workload, parallelism, primary KV, and minimum evidence as independent
-inputs. When a custom model selection contains exactly one context, calibr uses
-it to seed the target context; the value remains editable before the run. With
-multiple selected contexts, context capacity reports the conflict until the
-user chooses one of them or enters another value. Validation depth remains an
-explicit input and is not inferred from the selected contexts.
+`max(1, validation depth - 1024)` tokens. The default reserve is 512 tokens and
+the default measured generation is 128 tokens; the active configuration values
+replace those defaults. Validation depth remains editable, and a manual value
+is recorded as an explicit user choice. Switching target setup to `Custom`
+also exposes workload, parallelism, primary KV, and minimum evidence as
+independent inputs. When a custom model selection contains exactly one context,
+calibr uses it to seed the target context. With multiple selected contexts,
+context capacity reports the conflict until the user chooses one of them or
+enters another value. Context capacity must exceed the reserve plus generated
+tokens; otherwise Recommended has no valid validation depth and the run cannot
+start.
 
 `optimize-model` resolves exactly one model path/variant and one target:
 context, parallelism, `prefill` or `kv-fill`, target tokens, minimum observed
-tokens, and primary KV profile. For `P` placements it plans exactly `2P`
-primary rows: one baseline and one selected-target row for each placement. It
-disables adaptive placement pruning, forces a fresh run, and requires full
+tokens, and primary KV profile. For `R` run configs it plans exactly `2R`
+primary rows: one baseline and one selected-target row for each run config. It
+disables adaptive run-config pruning, forces a fresh run, and requires full
 telemetry. Session, build, row identity, and a fingerprint of the target
 contract are checked before recommendation input is reconstructed.
 The model selector shows each catalog variant separately; for local folders it
@@ -167,20 +178,21 @@ The exact-model picker shows the filename, GGUF topology (`MoE`, `dense`, or
 from the exact GGUF total-parameter count. Missing or unverified metadata
 remains `unknown`.
 
-`compare-models` uses the same explicit target. Its shallow phase fixes
+`compare-models` uses the same explicit target. Its initial screening fixes
 context, parallelism, and primary KV while preserving the normal adaptive
-baseline placement sweep. It does not choose a shallow winner: shortlisting is
-performed independently per capability group, and every shortlisted model
-receives a fresh `optimize-model` curve. The final report compares those
-inventory-backed frontiers inside their capability class. A class filter is
+baseline run-config sweep. It does not choose a winner during screening:
+shortlisting is performed independently per capability group, and every
+shortlisted model receives a fresh full target validation. The final report
+compares the non-dominated measured options inside their capability class. A class filter is
 optional; grouping by class remains the default. With a local-folder source,
 its custom scope is an exact GGUF multi-selection: reopening the picker keeps
 the applied choices, and the selected file paths are passed to the engine
 without collapsing them to model names.
 
-Guided `compare-models` V1 publishes Layer 2 input only after every shortlisted
-model has a captured deep curve. Missing exact capability/identity evidence or
-any deep-stage failure stops the campaign without publishing partial class
+Guided `compare-models` V1 publishes its final comparison only after every
+shortlisted model has a captured full validation. Missing exact
+capability/identity evidence or any validation failure stops the campaign
+without publishing partial class
 decisions. Once the campaign is complete, each capability class is evaluated
 independently.
 
@@ -208,17 +220,23 @@ and interpretation limits.
 - **Benchmark scope:** `baseline` runs the fast measurement path but does not
   auto-promote a recommendation. `baseline + load curves` adds prefill and
   KV-fill diagnostics; target recommendation coverage still has to be complete
-  across every structurally eligible placement. `exhaustive` also disables the
-  adaptive early stop for the baseline speed curve. `optimize-model` selects
-  one exact model and runs the full baseline-plus-target placement curve needed
-  by the winner policy. `compare-models` runs a target-aligned shallow baseline
+  across every structurally eligible run config. `exhaustive` also disables the
+  adaptive early stop for the baseline GPU/CPU allocation curve. It preserves
+  that complete baseline curve but does not apply a target workload to every
+  run config. `optimize-model` selects one exact model and runs one baseline plus
+  the selected target for every planned run config needed
+  by the winner policy. `compare-models` runs a target-aligned initial baseline
   sweep across the selected model scope, keeps every model with at least one
-  candidate above the eval floor, then runs the complete target curve for every
+  candidate above the eval floor, then deeply validates every
   survivor. It is substantially deeper than baseline but avoids a full matrix
-  over every context, KV profile, workload, and placement.
+  over every context, KV profile, workload, and run config.
 - **Recommendation category:** `fastest-usable-eval`, experimental
   `right-sized`, experimental `best-balanced-config`, or the
-  `best-balanced-model` category selected by `compare-models`.
+  `best-balanced-model` category selected by `compare-models`. New
+  `optimize-model` sessions preselect `best-balanced-config`. Because that scope
+  accepts one exact model, its `right-sized` option resolves run-config ties
+  within that model; Guided cross-model right-sized selection is not exposed in
+  V1.
 - **Eval floor:** one explicit usability lower boundary: `crawl` (>0 eval
   tokens/s), `slow` (>=3), `chat` (>=7), `fast-chat` (>=15),
   `coding-agent` (>=40), or `ultra-fast` (>=100). New targeted sessions

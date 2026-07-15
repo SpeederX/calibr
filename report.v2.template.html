@@ -26,7 +26,7 @@
   .nav a { padding:5px 0; color:var(--ink); font-weight:650; text-decoration:none; border-bottom:2px solid transparent; }
   .nav a:hover, .nav a:focus { border-color:var(--accent); }
   main { max-width:1240px; margin:auto; padding:20px 28px 56px; }
-  section { padding:22px 0 28px; border-bottom:1px solid var(--line); }
+  section { padding:22px 0 28px; border-bottom:1px solid var(--line); scroll-margin-top:72px; }
   h2 { margin:0 0 6px; font-size:21px; letter-spacing:0; }
   h3 { margin:18px 0 7px; font-size:15px; letter-spacing:0; }
   p { margin:7px 0; }
@@ -60,17 +60,75 @@
   .axis:nth-last-child(-n+2) { border-bottom:0; }
   .axis b { display:block; font-size:15px; }
   .axis span { display:block; color:var(--muted); font-size:11px; }
+  .label-help { display:inline-flex; align-items:center; gap:5px; }
+  .help { position:relative; display:inline-grid; place-items:center; width:17px; height:17px; flex:0 0 17px; border:1px solid #87919b; border-radius:50%; color:#4b5661; background:#fff; font-size:11px; font-weight:750; line-height:1; cursor:help; text-transform:none; }
+  .axis .label-help, .compare-metric .label-help { display:inline-flex; }
+  .axis .help, .compare-metric .help { display:inline-grid; place-items:center; }
+  .help::after { position:absolute; z-index:20; left:50%; bottom:calc(100% + 8px); width:min(280px,75vw); padding:8px 9px; border:1px solid #6c7782; border-radius:4px; background:#17202a; color:#fff; content:attr(data-tip); font-size:12px; font-weight:400; line-height:1.35; text-align:left; text-transform:none; white-space:normal; box-shadow:0 5px 16px rgba(0,0,0,.18); opacity:0; pointer-events:none; transform:translate(-50%,4px); transition:opacity .12s ease,transform .12s ease; }
+  .help:hover::after, .help:focus::after { opacity:1; transform:translate(-50%,0); }
   .option details { min-width:0; margin-top:9px; color:var(--muted); }
   .option details > div { min-width:0; max-width:100%; overflow:hidden; }
   .option details code { display:block; min-width:0; max-width:100%; margin-top:4px; overflow-wrap:anywhere; word-break:break-word; white-space:pre-wrap; }
   .launcher { display:inline-block; margin-top:10px; padding:7px 11px; border:1px solid var(--accent); border-radius:4px; background:var(--accent-soft); color:var(--accent); font-weight:700; text-decoration:none; }
+  .compare-toolbar { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:14px; margin:16px 0; }
+  .compare-field { min-width:0; }
+  .compare-field label { display:block; margin-bottom:5px; color:var(--muted); font-size:12px; font-weight:700; }
+  select, input[type=search] { width:100%; min-height:38px; padding:7px 9px; border:1px solid #aeb6bf; border-radius:4px; background:#fff; color:var(--ink); font:inherit; }
+  select:focus, input[type=search]:focus, button:focus-visible, summary:focus-visible { outline:2px solid var(--info); outline-offset:2px; }
+  .compare-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(320px,.85fr); gap:22px; align-items:start; }
+  .compare-cards { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+  .compare-card { min-width:0; border:1px solid var(--line); border-top:4px solid var(--accent); border-radius:4px; padding:13px; background:#fff; }
+  .compare-card.second { border-top-color:var(--info); }
+  .compare-card h3 { margin:0 0 3px; font-size:16px; overflow-wrap:anywhere; }
+  .compare-card .config-subtitle { min-height:34px; margin-bottom:10px; }
+  .compare-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border-top:1px solid var(--line); border-left:1px solid var(--line); }
+  .compare-metric { min-width:0; padding:8px; border-right:1px solid var(--line); border-bottom:1px solid var(--line); }
+  .compare-metric:last-child:nth-child(odd) { grid-column:1 / -1; }
+  .compare-metric b { display:block; font-size:14px; overflow-wrap:anywhere; }
+  .compare-metric span { display:block; color:var(--muted); font-size:11px; }
+  .radar-panel { min-width:0; }
+  .radar-panel svg { display:block; width:100%; max-width:500px; height:auto; margin:auto; }
+  .radar-grid { fill:none; stroke:#cbd2d9; stroke-width:1; }
+  .radar-axis { stroke:#d8dde3; stroke-width:1; }
+  .radar-axis.unavailable { stroke:#87919b; stroke-dasharray:4 4; }
+  .radar-shape-a { fill:rgba(20,125,79,.16); stroke:var(--accent); stroke-width:2.5; }
+  .radar-shape-b { fill:rgba(34,92,155,.12); stroke:var(--info); stroke-width:2.5; }
+  .radar-dot-a { fill:var(--accent); }
+  .radar-dot-b { fill:var(--info); }
+  .radar-label { fill:#39434d; font:11px Inter,Segoe UI,Arial,sans-serif; }
+  .radar-label.unavailable { fill:var(--muted); font-style:italic; }
+  .radar-unavailable { fill:#fff; stroke:#87919b; stroke-width:1.5; stroke-dasharray:2 2; }
+  .radar-legend { display:flex; flex-wrap:wrap; justify-content:center; gap:8px 18px; margin-top:4px; font-size:12px; }
+  .legend-key { display:inline-flex; align-items:center; gap:6px; min-width:0; }
+  .legend-line { width:20px; height:3px; flex:0 0 20px; background:var(--accent); }
+  .legend-line.second { background:var(--info); }
+  .comparison-deltas { margin-top:15px; }
+  .comparison-deltas td:last-child { font-weight:650; }
+  .direction-better { color:var(--accent); }
+  .direction-worse { color:var(--warn); }
+  .direction-equal { color:var(--muted); }
+  .display-note { margin-top:12px; color:var(--muted); font-size:12px; }
+  .table-tools { display:grid; grid-template-columns:minmax(240px,1fr) auto; gap:12px; align-items:end; margin:14px 0 8px; }
+  .table-tools label { display:block; margin-bottom:5px; color:var(--muted); font-size:12px; font-weight:700; }
+  .column-picker { position:relative; }
+  .column-picker > summary { min-height:38px; padding:8px 11px; border:1px solid #aeb6bf; border-radius:4px; background:#fff; cursor:pointer; font-weight:650; list-style:none; }
+  .column-picker > summary::-webkit-details-marker { display:none; }
+  .column-options { position:absolute; z-index:10; right:0; width:230px; max-height:320px; overflow:auto; margin-top:5px; padding:8px; border:1px solid #aeb6bf; border-radius:4px; background:#fff; box-shadow:0 5px 16px rgba(0,0,0,.14); }
+  .column-options label { display:flex; align-items:center; gap:8px; margin:0; padding:6px 5px; color:var(--ink); font-weight:400; cursor:pointer; }
+  .column-options input { margin:0; }
+  .sort-button { display:inline-flex; align-items:center; gap:5px; margin:-4px -5px; padding:4px 5px; border:0; background:transparent; color:inherit; font:inherit; font-weight:700; text-transform:inherit; cursor:pointer; }
+  .sort-marker { min-width:24px; color:var(--muted); font-size:9px; text-align:left; }
+  th[aria-sort="ascending"] .sort-marker, th[aria-sort="descending"] .sort-marker { color:var(--info); }
+  .table-count { margin:5px 0 0; color:var(--muted); font-size:12px; }
+  .visually-hidden { position:absolute!important; width:1px!important; height:1px!important; padding:0!important; margin:-1px!important; overflow:hidden!important; clip:rect(0,0,0,0)!important; white-space:nowrap!important; border:0!important; }
   .table-wrap { overflow-x:auto; }
   table { width:100%; border-collapse:collapse; margin:10px 0 4px; font-size:13px; }
   th, td { padding:8px 9px; text-align:left; vertical-align:top; border-bottom:1px solid var(--line); }
   th { background:var(--soft); color:#39434d; font-size:11px; text-transform:uppercase; white-space:nowrap; }
   td.num, th.num { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
   td.wrap { min-width:190px; white-space:normal; }
-  .status { font-weight:700; white-space:nowrap; }
+  .status { font-weight:700; overflow-wrap:anywhere; }
+  .compare-card > .status { display:block; min-height:42px; margin:0 0 10px; }
   .status.ok { color:var(--accent); }
   .status.warn { color:var(--warn); }
   .status.bad { color:var(--bad); }
@@ -88,6 +146,10 @@
   .audit-row code { white-space:pre-wrap; word-break:break-word; }
   .audit-row span:first-child { color:var(--muted); }
   .empty { padding:18px 0; color:var(--muted); }
+  @media (max-width:1080px) {
+    .compare-layout { grid-template-columns:1fr; }
+    .radar-panel svg { max-width:560px; }
+  }
   @media (max-width:760px) {
     .top-inner, .nav-inner, main { padding-left:16px; padding-right:16px; }
     h1 { font-size:25px; }
@@ -95,9 +157,16 @@
     .summary-metric:nth-child(2) { border-right:0; }
     .summary-metric:nth-child(-n+2) { border-bottom:1px solid var(--line); }
     .option-grid, .audit-grid { grid-template-columns:1fr; }
+    .compare-toolbar, .compare-cards { grid-template-columns:1fr; }
+    .compare-card .config-subtitle { min-height:0; }
   }
   @media (max-width:420px) {
     .audit-row { grid-template-columns:1fr; gap:2px; }
+    .table-tools { grid-template-columns:1fr; }
+    .column-picker > summary { width:100%; }
+    .column-options { left:0; right:auto; width:min(100%,280px); }
+    .radar-panel { overflow-x:auto; }
+    .radar-panel svg { width:400px; max-width:none; }
   }
 </style>
 </head>
@@ -123,7 +192,7 @@
   <section id="summary"><h2 id="summary-heading">Run summary</h2><div id="summary-content"></div></section>
   <section id="decision"><h2>Decision</h2><div id="decision-content"></div></section>
   <section id="coverage"><h2>Target coverage</h2><p class="lede">Baseline and required target workloads recorded for recommendation evaluation, when requested.</p><div id="coverage-content"></div></section>
-  <section id="comparison"><h2>Measured trade-offs</h2><p class="lede">Absolute decision axes and signed differences. No score is reconstructed in this report.</p><div id="comparison-content"></div></section>
+  <section id="comparison"><h2>Compare measured options</h2><p class="lede">Select two measured model configurations. Absolute values are authoritative; the radar is a display-only view and does not change the recommendation.</p><div id="comparison-content"></div></section>
   <section id="measured"><h2>Measured configurations</h2><p class="lede" id="measured-lede">A compact view of the selected benchmark session. Technical identifiers stay in row details.</p><div id="measured-content"></div></section>
   <section id="details"><h2 id="details-heading">Run details</h2><div id="details-content"></div></section>
 </main>
@@ -147,6 +216,9 @@ const fmtMib = value => finite(value) === null ? "-" : fmt(value, 0) + " MiB";
 const fmtTps = value => finite(value) === null ? "-" : fmt(value, 2) + " tokens/s";
 const fmtMs = value => finite(value) === null ? "-" : (finite(value) >= 1000 ? fmt(finite(value) / 1000, 2) + " s" : fmt(value, 0) + " ms");
 const humanClass = value => String(value || "").replace(/[-_]+/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+const helpHtml = (label, description) => '<span class="label-help"><span>' + esc(label) + '</span>'
+  + '<span class="help" tabindex="0" role="img" aria-label="' + esc(label + ": " + description)
+  + '" data-tip="' + esc(description) + '">?</span></span>';
 
 function latestRows(rows) {
   const starts = rows.map(row => String(row?.bench_session_started_at || "")).filter(Boolean).sort();
@@ -300,7 +372,7 @@ function decisionCopy(decision) {
     return { title:"Multiple equivalent options", body:"The precomputed policy did not invent a tie-break between the leading candidates.", tone:"warn" };
   }
   if (decision?.reason === "incomplete_candidate_coverage") {
-    return { title:"Target coverage incomplete", body:"At least one required placement or target workload is missing, so no recommendation is shown.", tone:"warn" };
+    return { title:"Target coverage incomplete", body:"At least one required run configuration or target workload is missing, so no recommendation is shown.", tone:"warn" };
   }
   if (decision?.reason === "incomplete_balanced_evidence") {
     const evidenceIssues = modelEvidenceIssueEntries(decision);
@@ -523,10 +595,18 @@ function configDescriptor(row) {
   const k = row?.requested_cache_type_k || parseArg(row?.extra_args, "--cache-type-k");
   const v = row?.requested_cache_type_v || parseArg(row?.extra_args, "--cache-type-v");
   const parallel = finite(row?.requested_parallel) || finite(row?.effective_n_parallel) || finite(parseArg(row?.extra_args, "--parallel"));
+  const gpuLayers = finite(row?.requested_gpu_layers)
+    ?? finite(parseArg(row?.extra_args, "--gpu-layers"))
+    ?? finite(parseArg(row?.extra_args, "-ngl"));
+  const cpuMoeLayers = finite(row?.requested_n_cpu_moe)
+    ?? finite(parseArg(row?.extra_args, "--n-cpu-moe"))
+    ?? finite(parseArg(row?.extra_args, "-ncmoe"));
   const parts = [];
   if (context) parts.push((context >= 1024 ? fmt(context / 1024, context % 1024 ? 1 : 0) + "k" : fmt(context, 0)) + " context");
   if (k || v) parts.push("KV " + esc(k && v && k !== v ? `${k}/${v}` : (k || v)));
   if (parallel) parts.push("parallel " + fmt(parallel, 0));
+  if (gpuLayers !== null) parts.push("GPU offload " + fmt(gpuLayers, 0) + " layers");
+  if (cpuMoeLayers !== null) parts.push("CPU expert offload " + fmt(cpuMoeLayers, 0) + " layers");
   return parts.length ? parts.join(" | ") : "Measured configuration";
 }
 
@@ -579,17 +659,19 @@ function renderSummary() {
       : "The report contains diagnostic benchmark measurements; recommendation evaluation was not requested.";
   const modelMetricLabel = IS_LAYER2 ? "exact models in campaign" : "models in session";
   const provenanceNotice = IS_LAYER2
-    ? '<div class="notice bad"><b>Campaign provenance mismatch.</b> The Layer 2 decision does not match every linked result row and benchmark session in this report.</div>'
+    ? '<div class="notice bad"><b>Campaign provenance mismatch.</b> The model-comparison decision does not match every linked result row and benchmark session in this report.</div>'
     : '<div class="notice bad"><b>Session mismatch.</b> The precomputed recommendation does not match the result rows in this report.</div>';
   const ok = VIEW.filter(row => row?.ok === true).length;
   const constraints = POLICY_DECISION?.constraints || GROUPS[0]?.decision?.constraints || {};
   const required = Array.isArray(constraints.requiredWorkloads) ? constraints.requiredWorkloads : [];
   const target = [
-    finite(constraints.contextTokens) !== null ? `<span class="tag"><b>Context</b>${fmt(constraints.contextTokens, 0)} tokens</span>` : "",
-    finite(constraints.parallelism) !== null ? `<span class="tag"><b>Parallel</b>${fmt(constraints.parallelism, 0)}</span>` : "",
-    finite(constraints.evalFloorTps) !== null ? `<span class="tag"><b>Eval floor</b>${constraints.evalFloorProfile === "crawl" ? "> " : ">= "}${fmtTps(constraints.evalFloorTps)}</span>` : "",
+    finite(constraints.contextTokens) !== null ? `<span class="tag"><b>${helpHtml("Context", "Maximum context window configured for the run. It is not proof that the full window was filled.")}</b>${fmt(constraints.contextTokens, 0)} tokens</span>` : "",
+    finite(constraints.parallelism) !== null ? `<span class="tag"><b>${helpHtml("Parallel", "Number of requests the server was configured to process concurrently.")}</b>${fmt(constraints.parallelism, 0)}</span>` : "",
+    finite(constraints.evalFloorTps) !== null ? `<span class="tag"><b>${helpHtml("Eval floor", "Minimum measured generation speed required for recommendation eligibility.")}</b>${constraints.evalFloorProfile === "crawl" ? "> " : ">= "}${fmtTps(constraints.evalFloorTps)}</span>` : "",
     constraints.evalFloorProfile ? `<span class="tag"><b>Profile</b>${esc(humanClass(constraints.evalFloorProfile))}</span>` : "",
-    ...required.map(workload => `<span class="tag"><b>${esc(workload.kind === "kv-fill" ? "KV fill" : "Prefill")}</b>${finite(workload.targetTokens) === null ? "required" : fmt(workload.targetTokens, 0) + " tokens"}</span>`),
+    ...required.map(workload => `<span class="tag"><b>${workload.kind === "kv-fill"
+      ? helpHtml("KV fill", "Fills the prompt cache near the target depth, then measures generation after the cached prefix is reused.")
+      : helpHtml("Prefill", "Processes a long prompt from an empty cache to measure context preparation.")}</b>${finite(workload.targetTokens) === null ? "required" : fmt(workload.targetTokens, 0) + " tokens"}</span>`),
   ].filter(Boolean).join("");
   document.getElementById("summary-content").innerHTML = `
     <p class="lede">${esc(summaryLead)}</p>
@@ -620,12 +702,12 @@ function optionHtml(option, decision) {
     <h3 class="option-name">${esc(option.name)}</h3>
     <p class="option-model"><b>${esc(option.subtitle)}</b><br>${configDescriptor(option.row)}${capability ? `<br>${fmt(capability / 1e9, 2)}B measured parameters` : ""}</p>
     <div class="axis-grid">
-      <div class="axis"><b>${fmtTps(axes?.targetEvalTps ?? option.alternative?.rankingEvalTps ?? option.row?.eval_tps)}</b><span>generation at target</span></div>
-      <div class="axis"><b>${fmtMs(axes?.targetPreparationMs ?? option.row?.kv_fill_ms ?? option.row?.server_prefill_ms)}</b><span>${prepLabel}</span></div>
-      <div class="axis"><b>${fmtMib(axes?.attributableVramMib)}</b><span>attributable VRAM</span></div>
+      <div class="axis"><b>${fmtTps(axes?.targetEvalTps ?? option.alternative?.rankingEvalTps ?? option.row?.eval_tps)}</b><span>${helpHtml("generation at target", "Measured token-generation throughput after the target workload. Higher is better.")}</span></div>
+      <div class="axis"><b>${fmtMs(axes?.targetPreparationMs ?? option.row?.kv_fill_ms ?? option.row?.server_prefill_ms)}</b><span>${helpHtml(prepLabel, "Elapsed context-preparation time for the required target workload. Lower is better.")}</span></div>
+      <div class="axis"><b>${fmtMib(axes?.attributableVramMib)}</b><span>${helpHtml("attributable VRAM", "Peak VRAM attributed to the benchmark above the measured system baseline. Lower is better when throughput is acceptable.")}</span></div>
       <div class="axis"><b>${fmtMib(axes?.ramUsedPeakMib ?? option.row?.ram_used_peak_mib)}</b><span>RAM peak</span></div>
-      <div class="axis"><b>${fmtMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>shared allocation</span></div>
-      <div class="axis"><b>${esc(humanClass(axes?.sharedClass || "not classified"))}</b><span>shared-memory evidence</span></div>
+      <div class="axis"><b>${fmtMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>${helpHtml("shared allocation", "Observed WDDM shared GPU-memory allocation. It is evidence of memory pressure, not an autonomous failure verdict.")}</span></div>
+      <div class="axis"><b>${esc(humanClass(axes?.sharedClass || "not classified"))}</b><span>${helpHtml("shared-memory evidence", "Absolute shared allocation interpreted in the policy evidence class recorded by the engine.")}</span></div>
     </div>
     ${launcherFor(option, decision)}
     <details><summary>Configuration details</summary><div>${exactIdentityDetails}${configDetails}</div></details>
@@ -715,27 +797,402 @@ function measuredDelta(value, reference) {
   return measured === null || baseline === null ? null : measured - baseline;
 }
 
-function renderComparison() {
-  const blocks = [];
-  for (const group of GROUPS) {
-    const options = optionRows(group.decision || {});
-    if (options.length < 2) continue;
-    const first = options[0];
-    const rows = options.map((option, index) => {
-      const axes = option.axes || {};
-      const base = first.axes || {};
-      const delta = index === 0 ? '<span class="muted">Reference</span>' : [
-        `eval ${signedDelta(measuredDelta(axes.targetEvalTps, base.targetEvalTps), "tokens/s", 2)}`,
-        `prep ${signedDelta(measuredDelta(axes.targetPreparationMs, base.targetPreparationMs), "ms", 0)}`,
-        `VRAM ${signedDelta(measuredDelta(axes.attributableVramMib, base.attributableVramMib), "MiB", 0)}`,
-        `RAM ${signedDelta(measuredDelta(axes.ramUsedPeakMib, base.ramUsedPeakMib), "MiB", 0)}`,
-        `shared ${signedDelta(measuredDelta(axes.sharedPeakMib, base.sharedPeakMib), "MiB", 0)}`,
-      ].join("<br>");
-      return `<tr><td><div class="config-title">${esc(option.name)}</div><div class="config-subtitle">${esc(option.model)}</div></td><td class="num">${fmtTps(axes.targetEvalTps)}</td><td class="num">${fmtMs(axes.targetPreparationMs)}</td><td class="num">${fmtMib(axes.attributableVramMib)}</td><td class="num">${fmtMib(axes.ramUsedPeakMib)}</td><td class="num">${fmtMib(axes.sharedPeakMib)}</td><td class="wrap mono">${delta}</td></tr>`;
-    }).join("");
-    blocks.push(`${group.label ? `<h3>${esc(humanClass(group.label))}</h3>` : ""}<div class="table-wrap"><table><thead><tr><th>Option</th><th class="num">Generation</th><th class="num">Preparation</th><th class="num">VRAM</th><th class="num">RAM</th><th class="num">Shared</th><th>Difference vs first option</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+const COMPARISON_METRICS = Object.freeze([
+  {
+    key:"generation",
+    label:"Generation",
+    shortLabel:"Generation",
+    direction:"higher",
+    explanation:"Measured token-generation throughput after the target workload. Higher is better.",
+    format:fmtTps,
+    delta:(value => "eval " + signedDelta(value, "tokens/s", 2)),
+  },
+  {
+    key:"preparation",
+    label:"Context preparation",
+    shortLabel:"Context prep",
+    direction:"lower",
+    explanation:"Elapsed preparation time for the required prefill or KV-fill workload. Lower is better.",
+    format:fmtMs,
+    delta:(value => "prep " + signedDelta(value, "ms", 0)),
+  },
+  {
+    key:"vram",
+    label:"VRAM",
+    shortLabel:"VRAM",
+    direction:"lower",
+    explanation:"VRAM attributed to the benchmark when policy evidence is available; otherwise the measured process or system peak. Lower is better when throughput remains acceptable.",
+    format:fmtMib,
+    delta:(value => "VRAM " + signedDelta(value, "MiB", 0)),
+  },
+  {
+    key:"ram",
+    label:"RAM peak",
+    shortLabel:"RAM",
+    direction:"lower",
+    explanation:"Peak host RAM observed during the measured run. Lower is better when the target remains satisfied.",
+    format:fmtMib,
+    delta:(value => "RAM " + signedDelta(value, "MiB", 0)),
+  },
+  {
+    key:"shared",
+    label:"Shared allocation",
+    shortLabel:"Shared",
+    direction:"lower",
+    explanation:"Observed WDDM shared GPU-memory allocation. Lower indicates less observed pressure, but this value alone does not decide safety or the winner.",
+    format:fmtMib,
+    delta:(value => "shared " + signedDelta(value, "MiB", 0)),
+  },
+]);
+
+function rankingWorkloadIdOf(decision) {
+  const explicit = String(decision?.constraints?.rankingWorkloadId || "").trim();
+  if (explicit) return explicit;
+  const required = Array.isArray(decision?.constraints?.requiredWorkloads)
+    ? decision.constraints.requiredWorkloads
+    : [];
+  return required.length === 1 ? String(required[0]?.id || "").trim() : "";
+}
+
+function rankingWorkloadDecisionOf(alternative, decision) {
+  const rankingWorkloadId = rankingWorkloadIdOf(decision);
+  if (!rankingWorkloadId) return null;
+  return (alternative?.workloads || []).find(workload =>
+    String(workload?.definition?.id || "") === rankingWorkloadId) || null;
+}
+
+function rankingTargetRowOf(alternative, decision) {
+  if (!alternative) return null;
+  const rankingWorkloadId = rankingWorkloadIdOf(decision);
+  if (!rankingWorkloadId) return null;
+  const decisionRow = rankingWorkloadDecisionOf(alternative, decision)?.result;
+  if (decisionRow) return decisionRow;
+  return alternative?.candidate?.workloads?.[rankingWorkloadId] || null;
+}
+
+function comparisonEvidenceState(alternative, decision, row) {
+  if (!alternative) {
+    if (row?.ok === false) return { key:"failed", label:"Measurement failed", tone:"bad" };
+    if (row?.ok === true) return { key:"observed", label:"Measured configuration", tone:"muted" };
+    return { key:"unconfirmed", label:"Measurement not confirmed", tone:"warn" };
   }
-  document.getElementById("comparison-content").innerHTML = blocks.length ? blocks.join("") : '<div class="empty">There is no measured trade-off frontier for this decision.</div>';
+  const rankingWorkloadId = rankingWorkloadIdOf(decision);
+  const workloadDecision = rankingWorkloadDecisionOf(alternative, decision);
+  const targetRow = rankingTargetRowOf(alternative, decision);
+  const inventoryStatus = rankingWorkloadId
+    ? alternative?.candidate?.inventoryStatusByWorkload?.[rankingWorkloadId]
+    : null;
+  const statuses = [alternative?.baselineStatus, workloadDecision?.status, inventoryStatus]
+    .map(status => String(status || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (statuses.includes("invalid")) return { key:"invalid", label:"Required evidence invalid", tone:"bad" };
+  if (statuses.includes("failed") || alternative?.candidate?.baseline?.ok === false || targetRow?.ok === false) {
+    return { key:"failed", label:"Required evidence failed", tone:"bad" };
+  }
+  if (statuses.includes("missing") || (rankingWorkloadId && !targetRow)) {
+    return { key:"missing", label:"Required target evidence missing", tone:"warn" };
+  }
+  if (statuses.some(status => ["unconfirmed", "planned", "skipped"].includes(status))
+      || (rankingWorkloadId && targetRow?.ok !== true)) {
+    return { key:"unconfirmed", label:"Required target evidence not confirmed", tone:"warn" };
+  }
+  return { key:"observed", label:"Measured configuration", tone:"muted" };
+}
+
+function comparisonCandidates(decision) {
+  const preferred = decisionAlternatives(decision);
+  const all = decision?._layer2
+    ? (decision?.modelFrontiers || []).flatMap(modelFrontier => {
+        const local = modelFrontier?.localDecision || {};
+        return Array.isArray(local?.candidates) && local.candidates.length
+          ? local.candidates
+          : (modelFrontier?.frontier || []);
+      })
+    : (Array.isArray(decision?.candidates) ? decision.candidates : []);
+  const ordered = [];
+  const seen = new Set();
+  for (const candidate of [...preferred, ...all]) {
+    const key = candidateIdentityKey(candidate);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ordered.push(candidate);
+  }
+  return ordered;
+}
+
+function comparisonMetrics(alternative, row, decision) {
+  const axes = axesOf(alternative) || {};
+  const targetRow = alternative ? rankingTargetRowOf(alternative, decision) : row;
+  return {
+    generation:finite(axes?.targetEvalTps ?? alternative?.rankingEvalTps ?? targetRow?.eval_tps),
+    preparation:finite(axes?.targetPreparationMs
+      ?? (targetRow?.workload_kind === "kv-fill"
+        ? targetRow?.kv_fill_ms
+        : (targetRow?.server_prefill_ms ?? targetRow?.prompt_ms))),
+    vram:finite(axes?.attributableVramMib
+      ?? targetRow?.vram_process_peak_mib ?? targetRow?.vram_total_peak_mib ?? targetRow?.vram_peak_mib),
+    ram:finite(axes?.ramUsedPeakMib ?? targetRow?.ram_used_peak_mib),
+    shared:finite(axes?.sharedPeakMib ?? targetRow?.shared_peak_mib),
+  };
+}
+
+function comparisonOptionPool() {
+  const options = [];
+  const seen = new Set();
+  for (const group of GROUPS) {
+    const decision = group.decision || {};
+    for (const alternative of comparisonCandidates(decision)) {
+      const row = rowOf(alternative);
+      if (!row || !Object.keys(row).length) continue;
+      const identity = decision?._layer2
+        ? exactIdentityOfAlternative(decision, alternative)
+        : {
+            exactModelId:row?.model_path || modelOf(alternative),
+            model:modelOf(alternative),
+            variant:row?.variant || null,
+            modelPath:row?.model_path || null,
+          };
+      const evidenceKey = candidateIdentityKey(alternative);
+      if (seen.has(evidenceKey)) continue;
+      seen.add(evidenceKey);
+      options.push({
+        key:"candidate-" + options.length,
+        alternative,
+        row,
+        identity,
+        groupLabel:group.label || null,
+        metrics:comparisonMetrics(alternative, row, decision),
+        evidenceState:comparisonEvidenceState(alternative, decision, row),
+        eligible:alternative?.eligible,
+        recommended:decision?._layer2
+          ? Boolean(decision?.status === "winner" && decision?.winnerExactModelId
+            && identity.exactModelId === decision.winnerExactModelId)
+          : Boolean(decision?.status === "winner" && decision?.winner
+            && candidateIdentityKey(decision.winner) === evidenceKey),
+      });
+    }
+  }
+  if (options.length) return options;
+  for (const row of VIEW) {
+    const reference = rowReference(row);
+    const evidenceKey = reference?.key || [row?.id, row?.model, row?.extra_args].join("\u001f");
+    if (seen.has(evidenceKey)) continue;
+    seen.add(evidenceKey);
+    options.push({
+      key:"row-" + options.length,
+      alternative:null,
+      row,
+      identity:{
+        exactModelId:row?.model_path || evidenceKey,
+        model:row?.model || "Unknown model",
+        variant:row?.variant || null,
+        modelPath:row?.model_path || null,
+      },
+      groupLabel:null,
+      metrics:comparisonMetrics(null, row, null),
+      evidenceState:comparisonEvidenceState(null, null, row),
+      eligible:null,
+      recommended:false,
+    });
+  }
+  return options;
+}
+
+function comparisonOptionText(option) {
+  const parts = [modelIdentityLabel(option.identity), configDescriptor(option.row)];
+  if (!option.alternative) parts.push(workloadLabel(option.row));
+  if (option.groupLabel) parts.push(humanClass(option.groupLabel) + " capability");
+  if (option.eligible === false) parts.push("not eligible");
+  return parts.join(" - ");
+}
+
+function comparisonCardHtml(option, index) {
+  const evidenceState = option.evidenceState || { key:"unconfirmed", label:"Measurement not confirmed", tone:"warn" };
+  const status = evidenceState.key !== "observed"
+    ? '<span class="status ' + esc(evidenceState.tone) + '">' + esc(evidenceState.label) + '</span>'
+    : option.recommended
+      ? '<span class="status ok">' + esc(IS_LAYER2 ? "Belongs to the recommended model in this capability class" : "Recommended configuration") + '</span>'
+      : option.eligible === true
+        ? '<span class="status ok">Eligible for the selected policy</span>'
+      : option.eligible === false
+        ? '<span class="status warn">Measured, not eligible for the selected policy</span>'
+        : '<span class="status muted">Measured configuration</span>';
+  const metrics = COMPARISON_METRICS.map(metric =>
+    '<div class="compare-metric"><b>' + metric.format(option.metrics[metric.key])
+    + '</b><span>' + helpHtml(metric.label + " - " + metric.direction + " is better", metric.explanation)
+    + '</span></div>').join("");
+  return '<article class="compare-card ' + (index === 1 ? "second" : "") + '">'
+    + '<h3>' + esc(modelIdentityLabel(option.identity)) + '</h3>'
+    + '<div class="config-subtitle">' + configDescriptor(option.row)
+    + (!option.alternative ? '<br>' + esc(workloadLabel(option.row)) : "")
+    + (option.groupLabel ? '<br>' + esc(humanClass(option.groupLabel)) + ' capability class' : "")
+    + '</div>' + status
+    + '<div class="compare-metrics">' + metrics + '</div>'
+    + '</article>';
+}
+
+function radarPoint(index, ratio, radius = 104) {
+  const angle = -Math.PI / 2 + (Math.PI * 2 * index / COMPARISON_METRICS.length);
+  return {
+    x:210 + Math.cos(angle) * radius * ratio,
+    y:150 + Math.sin(angle) * radius * ratio,
+  };
+}
+
+function radarPoints(ratioOf) {
+  return COMPARISON_METRICS.map((metric, index) => {
+    const point = radarPoint(index, ratioOf(metric, index));
+    return fmt(point.x, 2) + "," + fmt(point.y, 2);
+  }).join(" ");
+}
+
+function radarRatio(metric, value, peerValue) {
+  const measured = finite(value);
+  const peer = finite(peerValue);
+  if (measured === null || peer === null) return null;
+  if (measured === peer) return 1;
+  if (metric.direction === "higher") {
+    const best = Math.max(measured, peer);
+    return best > 0 ? Math.max(0, Math.min(1, measured / best)) : 1;
+  }
+  const best = Math.min(measured, peer);
+  if (best === 0) return measured === 0 ? 1 : 0;
+  return measured > 0 ? Math.max(0, Math.min(1, best / measured)) : 0;
+}
+
+function radarHtml(first, second) {
+  const metricStates = COMPARISON_METRICS.map(metric => {
+    const firstValue = first.metrics[metric.key];
+    const secondValue = second.metrics[metric.key];
+    const available = finite(firstValue) !== null && finite(secondValue) !== null;
+    return {
+      metric,
+      available,
+      firstRatio:available ? radarRatio(metric, firstValue, secondValue) : 0.5,
+      secondRatio:available ? radarRatio(metric, secondValue, firstValue) : 0.5,
+    };
+  });
+  const unavailableLabels = metricStates
+    .filter(state => !state.available)
+    .map(state => state.metric.label);
+  const rings = [0.25, 0.5, 0.75, 1]
+    .map(ratio => '<polygon class="radar-grid" points="' + radarPoints(() => ratio) + '"></polygon>')
+    .join("");
+  const axes = metricStates.map((state, index) => {
+    const metric = state.metric;
+    const end = radarPoint(index, 1);
+    const label = radarPoint(index, 1.27);
+    const anchor = label.x < 190 ? "end" : (label.x > 230 ? "start" : "middle");
+    return '<line class="radar-axis' + (state.available ? "" : " unavailable") + '" x1="210" y1="150" x2="' + fmt(end.x, 2) + '" y2="' + fmt(end.y, 2) + '"></line>'
+      + '<text class="radar-label' + (state.available ? "" : " unavailable") + '" x="' + fmt(label.x, 2) + '" y="' + fmt(label.y, 2) + '" text-anchor="' + anchor + '">'
+      + '<tspan x="' + fmt(label.x, 2) + '">' + esc(metric.shortLabel) + '</tspan>'
+      + '<tspan x="' + fmt(label.x, 2) + '" dy="13">(' + esc(state.available ? metric.direction : "unavailable") + ')</tspan></text>';
+  }).join("");
+  const firstPoints = radarPoints((metric, index) => metricStates[index].firstRatio);
+  const secondPoints = radarPoints((metric, index) => metricStates[index].secondRatio);
+  const dots = (suffix, ratioKey) => metricStates.map((state, index) => {
+    if (!state.available) return "";
+    const point = radarPoint(index, state[ratioKey]);
+    return '<circle class="radar-dot-' + suffix + '" cx="' + fmt(point.x, 2) + '" cy="' + fmt(point.y, 2) + '" r="3"></circle>';
+  }).join("");
+  const unavailableMarkers = metricStates.map((state, index) => {
+    if (state.available) return "";
+    const point = radarPoint(index, 0.5);
+    return '<circle class="radar-unavailable" cx="' + fmt(point.x, 2) + '" cy="' + fmt(point.y, 2) + '" r="5"></circle>';
+  }).join("");
+  return '<div class="radar-panel">'
+    + '<svg viewBox="0 0 420 300" role="img" aria-labelledby="radar-title radar-description">'
+    + '<title id="radar-title">Relative shape of the two selected measured configurations</title>'
+    + '<desc id="radar-description">Each available axis is normalized only between the two selected options. Generation extends outward when higher; preparation and memory extend outward when lower.'
+    + (unavailableLabels.length ? ' Unavailable axes: ' + esc(unavailableLabels.join(", ")) + '.' : '') + '</desc>'
+    + rings + axes
+    + '<polygon class="radar-shape-a" points="' + firstPoints + '"></polygon>'
+    + '<polygon class="radar-shape-b" points="' + secondPoints + '"></polygon>'
+    + dots("a", "firstRatio") + dots("b", "secondRatio") + unavailableMarkers
+    + '</svg>'
+    + '<div class="radar-legend"><span class="legend-key"><span class="legend-line"></span>Option 1</span>'
+    + '<span class="legend-key"><span class="legend-line second"></span>Option 2</span></div>'
+    + '<p class="display-note">Radar values are normalized only between these two selections. Dashed axes are unavailable and are not treated as wins or losses. The radar is not a score and is never used by the winner policy.</p>'
+    + '</div>';
+}
+
+function comparisonDeltaTable(first, second) {
+  const rows = COMPARISON_METRICS.map(metric => {
+    const difference = measuredDelta(second.metrics[metric.key], first.metrics[metric.key]);
+    let relation = "not comparable";
+    let tone = "direction-equal";
+    if (difference !== null) {
+      if (difference === 0) relation = "equal";
+      else {
+        const better = metric.direction === "higher" ? difference > 0 : difference < 0;
+        relation = better ? "better for option 2" : "worse for option 2";
+        tone = better ? "direction-better" : "direction-worse";
+      }
+    }
+    return '<tr><td>' + helpHtml(metric.label, metric.explanation) + '</td>'
+      + '<td class="num">' + metric.format(first.metrics[metric.key]) + '</td>'
+      + '<td class="num">' + metric.format(second.metrics[metric.key]) + '</td>'
+      + '<td class="' + tone + '">' + metric.delta(difference) + ' (' + relation + ')</td></tr>';
+  }).join("");
+  return '<div class="table-wrap comparison-deltas"><table><caption class="visually-hidden">Absolute comparison and option 2 differences</caption>'
+    + '<thead><tr><th>Metric</th><th class="num">Option 1</th><th class="num">Option 2</th><th>Option 2 vs option 1</th></tr></thead>'
+    + '<tbody>' + rows + '</tbody></table></div>';
+}
+
+let comparisonState = { first:null, second:null };
+
+function bindComparisonControls(root) {
+  if (!root || typeof root.addEventListener !== "function" || root.__calibrComparisonBound) return;
+  root.__calibrComparisonBound = true;
+  root.addEventListener("change", event => {
+    const select = event.target?.closest?.("select[data-compare-side]");
+    if (!select) return;
+    comparisonState[select.dataset.compareSide] = select.value;
+    renderComparison();
+  });
+}
+
+function renderComparison() {
+  const root = document.getElementById("comparison-content");
+  if (!PROVENANCE_MATCHED) {
+    root.innerHTML = '<div class="notice bad"><b>Comparison unavailable.</b> The recommendation provenance does not match the measured result rows, so no policy-derived options are shown.</div>';
+    return;
+  }
+  const options = comparisonOptionPool();
+  if (options.length < 2) {
+    root.innerHTML = '<div class="empty">At least two measured configurations are required for a direct comparison.</div>';
+    return;
+  }
+  if (!options.some(option => option.key === comparisonState.first)) {
+    comparisonState.first = (options.find(option => option.recommended) || options[0]).key;
+  }
+  if (!options.some(option => option.key === comparisonState.second)
+      || comparisonState.second === comparisonState.first) {
+    const firstOption = options.find(option => option.key === comparisonState.first);
+    comparisonState.second = (options.find(option =>
+      option.key !== comparisonState.first
+      && option.groupLabel === firstOption?.groupLabel
+      && option.identity?.exactModelId !== firstOption?.identity?.exactModelId)
+      || options.find(option => option.key !== comparisonState.first))?.key
+      || options[0].key;
+  }
+  const first = options.find(option => option.key === comparisonState.first);
+  const second = options.find(option => option.key === comparisonState.second);
+  const selectOptions = selectedKey => options.map(option =>
+    '<option value="' + esc(option.key) + '"' + (option.key === selectedKey ? " selected" : "") + '>'
+    + esc(comparisonOptionText(option)) + '</option>').join("");
+  root.innerHTML = '<div class="compare-toolbar">'
+    + '<div class="compare-field"><label for="compare-option-first">Option 1</label>'
+    + '<select id="compare-option-first" data-compare-side="first">' + selectOptions(first.key) + '</select></div>'
+    + '<div class="compare-field"><label for="compare-option-second">Option 2</label>'
+    + '<select id="compare-option-second" data-compare-side="second">' + selectOptions(second.key) + '</select></div>'
+    + '</div>'
+    + '<div class="compare-layout"><div class="compare-cards">'
+    + comparisonCardHtml(first, 0) + comparisonCardHtml(second, 1)
+    + '</div>' + radarHtml(first, second) + '</div>'
+    + comparisonDeltaTable(first, second)
+    + '<p class="display-note">This selector is an explanatory view over recorded measurements. Changing it does not recalculate eligibility, dominance, or the recommendation.</p>';
+  bindComparisonControls(root);
 }
 
 function workloadLabel(row) {
@@ -746,7 +1203,81 @@ function workloadLabel(row) {
   return "Baseline";
 }
 
-function measuredRowHtml(row) {
+function measuredPreparation(row) {
+  return finite(row?.workload_kind === "kv-fill" ? row?.kv_fill_ms : (row?.server_prefill_ms ?? row?.prompt_ms));
+}
+
+function measuredVram(row) {
+  return finite(row?.vram_process_peak_mib ?? row?.vram_total_peak_mib ?? row?.vram_peak_mib);
+}
+
+function measuredStatusText(row) {
+  return row?.ok === true ? "Measured" : (row?.ok === false ? "Failed" : "Unknown");
+}
+
+const MEASURED_COLUMNS = Object.freeze([
+  { key:"model", label:"Model and configuration", numeric:false, explanation:"Exact model identity and the user-facing run configuration." },
+  { key:"workload", label:"Workload", numeric:false, explanation:"The measured baseline, prefill, KV-fill, or control workload." },
+  { key:"status", label:"Status", numeric:false, explanation:"Whether this result row completed with valid measurements." },
+  { key:"eval", label:"Eval", numeric:true, explanation:"Measured token-generation throughput. Higher is better." },
+  { key:"preparation", label:"Preparation", numeric:true, explanation:"Measured context-preparation time for this workload. Lower is better." },
+  { key:"vram", label:"VRAM peak", numeric:true, explanation:"Peak VRAM reported for this result row." },
+  { key:"ram", label:"RAM peak", numeric:true, explanation:"Peak host RAM observed for this result row." },
+  { key:"shared", label:"Shared", numeric:true, explanation:"Observed WDDM shared GPU-memory allocation." },
+  { key:"technical", label:"Technical", numeric:false, explanation:"Internal run identifier and exact llama.cpp arguments retained for audit." },
+]);
+
+const measuredState = {
+  filter:"",
+  sortKey:"model",
+  sortDirection:"asc",
+  visible:new Set(MEASURED_COLUMNS.map(column => column.key)),
+};
+
+function measuredSortValue(row, key) {
+  if (key === "model") return modelIdentityLabel({ model:row?.model, variant:row?.variant, modelPath:row?.model_path }) + " " + configDescriptor(row);
+  if (key === "workload") return workloadLabel(row);
+  if (key === "status") return measuredStatusText(row);
+  if (key === "eval") return finite(row?.eval_tps);
+  if (key === "preparation") return measuredPreparation(row);
+  if (key === "vram") return measuredVram(row);
+  if (key === "ram") return finite(row?.ram_used_peak_mib);
+  if (key === "shared") return finite(row?.shared_peak_mib);
+  return [row?.id, row?.extra_args].filter(Boolean).join(" ");
+}
+
+function measuredSearchText(row) {
+  return [
+    modelIdentityLabel({ model:row?.model, variant:row?.variant, modelPath:row?.model_path }),
+    configDescriptor(row),
+    workloadLabel(row),
+    measuredStatusText(row),
+    row?.id,
+    row?.extra_args,
+  ].filter(Boolean).join(" ").toLowerCase();
+}
+
+function filteredMeasuredRows() {
+  const query = measuredState.filter.trim().toLowerCase();
+  return VIEW.filter(row => !query || measuredSearchText(row).includes(query))
+    .sort((left, right) => {
+      const leftValue = measuredSortValue(left, measuredState.sortKey);
+      const rightValue = measuredSortValue(right, measuredState.sortKey);
+      const leftMissing = leftValue === null || leftValue === undefined || leftValue === "";
+      const rightMissing = rightValue === null || rightValue === undefined || rightValue === "";
+      if (leftMissing !== rightMissing) return leftMissing ? 1 : -1;
+      let compared = 0;
+      if (!leftMissing) {
+        compared = typeof leftValue === "number" && typeof rightValue === "number"
+          ? leftValue - rightValue
+          : String(leftValue).localeCompare(String(rightValue), undefined, { numeric:true, sensitivity:"base" });
+      }
+      if (compared) return measuredState.sortDirection === "asc" ? compared : -compared;
+      return String(rowReference(left)?.key || "").localeCompare(String(rowReference(right)?.key || ""));
+    });
+}
+
+function measuredCellHtml(row, key) {
   const prep = row?.workload_kind === "kv-fill" ? row?.kv_fill_ms : (row?.server_prefill_ms ?? row?.prompt_ms);
   const vram = row?.vram_process_peak_mib ?? row?.vram_total_peak_mib ?? row?.vram_peak_mib;
   const status = row?.ok === true ? '<span class="status ok">Measured</span>' : (row?.ok === false ? '<span class="status bad">Failed</span>' : '<span class="status warn">Unknown</span>');
@@ -755,21 +1286,112 @@ function measuredRowHtml(row) {
     variant:row?.variant || null,
     modelPath:row?.model_path || null,
   });
-  return `<tr>
-    <td><div class="config-title">${esc(identityLabel)}</div><div class="config-subtitle">${configDescriptor(row)}</div></td>
-    <td>${esc(workloadLabel(row))}</td><td>${status}</td>
-    <td class="num">${fmtTps(row?.eval_tps)}</td><td class="num">${fmtMs(prep)}</td>
-    <td class="num">${fmtMib(vram)}</td><td class="num">${fmtMib(row?.ram_used_peak_mib)}</td><td class="num">${fmtMib(row?.shared_peak_mib)}</td>
-    <td><details class="inline-details"><summary>Details</summary><code>${esc(row?.id || "no id")}</code>${row?.extra_args ? `<code>${esc(row.extra_args)}</code>` : ""}</details></td>
-  </tr>`;
+  if (key === "model") return '<div class="config-title">' + esc(identityLabel) + '</div><div class="config-subtitle">' + configDescriptor(row) + '</div>';
+  if (key === "workload") return esc(workloadLabel(row));
+  if (key === "status") return status;
+  if (key === "eval") return fmtTps(row?.eval_tps);
+  if (key === "preparation") return fmtMs(prep);
+  if (key === "vram") return fmtMib(vram);
+  if (key === "ram") return fmtMib(row?.ram_used_peak_mib);
+  if (key === "shared") return fmtMib(row?.shared_peak_mib);
+  return '<details class="inline-details"><summary>Details</summary><code>' + esc(row?.id || "no id") + '</code>'
+    + (row?.extra_args ? '<code>' + esc(row.extra_args) + '</code>' : "") + '</details>';
+}
+
+function measuredRowHtml(row) {
+  const cells = MEASURED_COLUMNS.map(column =>
+    '<td data-column="' + esc(column.key) + '" class="' + (column.numeric ? "num" : "")
+    + '"' + (measuredState.visible.has(column.key) ? "" : " hidden") + '>'
+    + measuredCellHtml(row, column.key) + '</td>').join("");
+  return "<tr>" + cells + "</tr>";
+}
+
+function measuredHeaderHtml(column) {
+  const active = measuredState.sortKey === column.key;
+  const ariaSort = active ? (measuredState.sortDirection === "asc" ? "ascending" : "descending") : "none";
+  const marker = active ? measuredState.sortDirection : "sort";
+  return '<th data-column="' + esc(column.key) + '" class="' + (column.numeric ? "num" : "")
+    + '" aria-sort="' + ariaSort + '"' + (measuredState.visible.has(column.key) ? "" : " hidden") + '>'
+    + '<button type="button" class="sort-button" data-sort-key="' + esc(column.key)
+    + '" title="' + esc(column.explanation) + '">' + esc(column.label)
+    + '<span class="sort-marker" aria-hidden="true">' + esc(marker) + '</span></button></th>';
+}
+
+function measuredTableBodyHtml(rows) {
+  if (rows.length) return rows.map(measuredRowHtml).join("");
+  const visibleCount = Math.max(1, measuredState.visible.size);
+  return '<tr><td colspan="' + visibleCount + '" class="empty">No measured configuration matches this filter.</td></tr>';
+}
+
+function refreshMeasuredTable(root) {
+  if (!root || typeof root.querySelector !== "function") return;
+  const rows = filteredMeasuredRows();
+  const body = root.querySelector("#measured-table-body");
+  if (body) body.innerHTML = measuredTableBodyHtml(rows);
+  const count = root.querySelector("#measured-table-count");
+  if (count) count.textContent = rows.length + " of " + VIEW.length + " measured configurations shown";
+  root.querySelectorAll?.("th[data-column]").forEach(header => {
+    const key = header.dataset.column;
+    header.hidden = !measuredState.visible.has(key);
+    const active = measuredState.sortKey === key;
+    header.setAttribute("aria-sort", active ? (measuredState.sortDirection === "asc" ? "ascending" : "descending") : "none");
+    const marker = header.querySelector(".sort-marker");
+    if (marker) marker.textContent = active ? measuredState.sortDirection : "sort";
+  });
+}
+
+function bindMeasuredControls(root) {
+  if (!root || typeof root.addEventListener !== "function" || root.__calibrMeasuredBound) return;
+  root.__calibrMeasuredBound = true;
+  root.addEventListener("input", event => {
+    if (event.target?.id !== "measured-filter") return;
+    measuredState.filter = event.target.value;
+    refreshMeasuredTable(root);
+  });
+  root.addEventListener("click", event => {
+    const button = event.target?.closest?.("button[data-sort-key]");
+    if (!button) return;
+    const key = button.dataset.sortKey;
+    if (measuredState.sortKey === key) {
+      measuredState.sortDirection = measuredState.sortDirection === "asc" ? "desc" : "asc";
+    } else {
+      measuredState.sortKey = key;
+      measuredState.sortDirection = MEASURED_COLUMNS.find(column => column.key === key)?.numeric ? "desc" : "asc";
+    }
+    refreshMeasuredTable(root);
+  });
+  root.addEventListener("change", event => {
+    const checkbox = event.target?.closest?.("input[data-column-toggle]");
+    if (!checkbox) return;
+    if (checkbox.checked) measuredState.visible.add(checkbox.value);
+    else measuredState.visible.delete(checkbox.value);
+    measuredState.visible.add("model");
+    refreshMeasuredTable(root);
+  });
 }
 
 function renderMeasured() {
-  const rows = VIEW.slice().sort((left, right) =>
-    modelIdentityLabel({ model:left?.model, variant:left?.variant, modelPath:left?.model_path })
-      .localeCompare(modelIdentityLabel({ model:right?.model, variant:right?.variant, modelPath:right?.model_path }))
-    || String(workloadLabel(left)).localeCompare(String(workloadLabel(right))));
-  document.getElementById("measured-content").innerHTML = rows.length ? `<div class="table-wrap"><table><thead><tr><th>Model and configuration</th><th>Workload</th><th>Status</th><th class="num">Eval</th><th class="num">Preparation</th><th class="num">VRAM peak</th><th class="num">RAM peak</th><th class="num">Shared</th><th>Technical</th></tr></thead><tbody>${rows.map(measuredRowHtml).join("")}</tbody></table></div>` : '<div class="empty">No rows match the recommendation provenance.</div>';
+  const root = document.getElementById("measured-content");
+  if (!VIEW.length) {
+    root.innerHTML = '<div class="empty">No rows match the recommendation provenance.</div>';
+    return;
+  }
+  const rows = filteredMeasuredRows();
+  const columnOptions = MEASURED_COLUMNS.map(column =>
+    '<label><input type="checkbox" data-column-toggle value="' + esc(column.key) + '"'
+    + (measuredState.visible.has(column.key) ? " checked" : "")
+    + (column.key === "model" ? " disabled" : "") + '> ' + esc(column.label) + '</label>').join("");
+  root.innerHTML = '<div class="table-tools">'
+    + '<div><label for="measured-filter">Filter measured configurations</label>'
+    + '<input id="measured-filter" type="search" value="' + esc(measuredState.filter)
+    + '" placeholder="Model, workload, status or arguments"></div>'
+    + '<details class="column-picker"><summary>Visible columns</summary><div class="column-options">' + columnOptions + '</div></details>'
+    + '</div>'
+    + '<p class="table-count" id="measured-table-count">' + rows.length + ' of ' + VIEW.length + ' measured configurations shown</p>'
+    + '<div class="table-wrap"><table id="measured-table"><caption class="visually-hidden">Measured benchmark configurations; filter, sort, and choose visible columns above.</caption>'
+    + '<thead><tr>' + MEASURED_COLUMNS.map(measuredHeaderHtml).join("") + '</tr></thead>'
+    + '<tbody id="measured-table-body">' + measuredTableBodyHtml(rows) + '</tbody></table></div>';
+  bindMeasuredControls(root);
 }
 
 function renderDetails() {

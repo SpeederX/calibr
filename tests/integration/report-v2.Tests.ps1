@@ -24,6 +24,51 @@ Describe "report V2 decision-first surface" {
         Assert-True ($template -match 'id="measured"')
         Assert-True ($template -match 'Configuration details')
         Assert-False ($template -match '>R[0-9]+<|>P[0-9]+<')
+        Assert-False ($template -match 'required placement')
+    }
+
+    It "provides an explanatory two-option comparison without changing policy" {
+        Assert-True ($template -match 'compare-option-first')
+        Assert-True ($template -match 'compare-option-second')
+        Assert-True ($template -match 'compare-card')
+        Assert-True ($template -match 'radar-shape-a')
+        Assert-True ($template -match 'Absolute values are authoritative')
+        Assert-True ($template -match 'never used by the winner policy')
+        Assert-True ($template -match 'higher is better')
+        Assert-True ($template -match 'lower is better')
+    }
+
+    It "keeps comparison evidence target-aligned and frontier-first" {
+        Assert-True ($template -match 'function rankingTargetRowOf')
+        Assert-True ($template -match 'rankingWorkloadIdOf')
+        Assert-True ($template -match 'targetRow\?\.vram_process_peak_mib')
+        Assert-True ($template -match 'for \(const candidate of \[\.\.\.preferred, \.\.\.all\]\)')
+        Assert-True ($template -match 'decisionAlternatives\(decision\)')
+    }
+
+    It "names GPU and MoE CPU allocation settings in selectable configurations" {
+        Assert-True ($template -match 'requested_gpu_layers')
+        Assert-True ($template -match 'requested_n_cpu_moe')
+        Assert-True ($template -match '--n-cpu-moe')
+        Assert-True ($template -match 'CPU expert offload')
+    }
+
+    It "fails comparison closed on provenance mismatch and exposes unavailable evidence" {
+        Assert-True ($template -match 'if \(!PROVENANCE_MATCHED\)')
+        Assert-True ($template -match 'Comparison unavailable')
+        Assert-True ($template -match 'radar-axis\.unavailable')
+        Assert-True ($template -match 'Dashed axes are unavailable')
+        Assert-True ($template -match 'Required evidence failed')
+        Assert-True ($template -match 'Required target evidence missing')
+        Assert-True ($template -match 'Required target evidence not confirmed')
+    }
+
+    It "keeps the measured table searchable, sortable, and column-selectable" {
+        Assert-True ($template -match 'id="measured-filter"')
+        Assert-True ($template -match 'data-sort-key')
+        Assert-True ($template -match 'data-column-toggle')
+        Assert-True ($template -match 'Visible columns')
+        Assert-True ($template -match 'aria-sort')
     }
 
     It "renders the exclusive crawl floor and inclusive higher usability floors" {

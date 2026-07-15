@@ -438,7 +438,10 @@ function validateCompareTarget(target: CompareModelsPlanTarget | null | undefine
   return target;
 }
 
-function validateOptimizeTarget(target: OptimizeModelPlanTarget | null | undefined): OptimizeModelPlanTarget {
+function validateOptimizeTarget(
+  target: OptimizeModelPlanTarget | null | undefined,
+  cfg: PlanConfig,
+): OptimizeModelPlanTarget {
   if (!target) throw new Error("optimize-model requires an explicit target contract");
   const positive = [target.contextTokens, target.parallelism, target.targetTokens, target.minimumObservedTokens]
     .every((value) => Number.isSafeInteger(value) && value > 0);
@@ -446,8 +449,20 @@ function validateOptimizeTarget(target: OptimizeModelPlanTarget | null | undefin
   if (target.minimumObservedTokens > target.targetTokens) {
     throw new Error("minimum observed tokens cannot exceed target tokens");
   }
-  if (target.targetTokens >= target.contextTokens) {
-    throw new Error("target tokens must be lower than target context");
+  const contextReserveTokens = asInt(cfg.planning?.workload_sweeps?.context_reserve_tokens, 512);
+  const generatedTokens = asInt(cfg.bench?.n_predict, 128);
+  if (contextReserveTokens < 0 || generatedTokens < 0) {
+    throw new Error("context reserve and generated tokens cannot be negative");
+  }
+  const maximumTargetTokens = target.contextTokens - contextReserveTokens - generatedTokens;
+  if (maximumTargetTokens <= 0) {
+    throw new Error("target context leaves no validation budget after reserve and generated tokens");
+  }
+  if (target.targetTokens > maximumTargetTokens) {
+    throw new Error(
+      `target tokens cannot exceed ${maximumTargetTokens} for this context `
+      + `(${contextReserveTokens} reserved + ${generatedTokens} generated)`,
+    );
   }
   if (target.workloadKind !== "prefill" && target.workloadKind !== "kv-fill") {
     throw new Error("optimize-model workload kind must be prefill or kv-fill");
@@ -564,7 +579,7 @@ export function invokePlan(
 ): PlanItem[] {
   const optimizeMode = opts.benchmarkScope === "optimize-model";
   const compareMode = opts.benchmarkScope === "compare-models";
-  const optimizeTarget = optimizeMode ? validateOptimizeTarget(opts.optimizeTarget) : null;
+  const optimizeTarget = optimizeMode ? validateOptimizeTarget(opts.optimizeTarget, cfg) : null;
   const compareTarget = compareMode ? validateCompareTarget(opts.compareTarget) : null;
   if (optimizeMode) {
     if (!opts.model) throw new Error("optimize-model requires one selected model");

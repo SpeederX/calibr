@@ -88,6 +88,82 @@ Describe "Report result dedupe identity" {
         Assert-Equal (Get-ReportResultDedupeKey -Result $first) (Get-ReportResultDedupeKey -Result $first)
     }
 }
+Describe "Decision-only report publication" {
+    It "writes only the requested decision and preserves canonical artifacts" {
+        $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-decision-only-{0}" -f ([guid]::NewGuid()))
+        $CALIBR_DATA_DIR = $tmpRoot
+        $CALIBR_RESULTS_DIR = Join-Path $tmpRoot 'results'
+        $CALIBR_REPORT = Join-Path $tmpRoot 'report.html'
+        $CALIBR_REPORT_V2 = Join-Path $tmpRoot 'report-v2.html'
+        $CALIBR_RECOMMENDATION = Join-Path $tmpRoot 'recommendation.json'
+        $CALIBR_BATS_DIR = Join-Path $tmpRoot 'bats'
+        $decisionPath = Join-Path $tmpRoot 'campaign\qwen-decision.json'
+        try {
+            New-Item -ItemType Directory -Path $CALIBR_RESULTS_DIR,$CALIBR_BATS_DIR -Force | Out-Null
+            Set-Content -LiteralPath $CALIBR_REPORT -Value 'old report' -Encoding Ascii
+            Set-Content -LiteralPath $CALIBR_REPORT_V2 -Value 'old report v2' -Encoding Ascii
+            Set-Content -LiteralPath $CALIBR_RECOMMENDATION -Value 'old recommendation' -Encoding Ascii
+            $launcherPath = Join-Path $CALIBR_BATS_DIR 'recommended.bat'
+            Set-Content -LiteralPath $launcherPath -Value 'old launcher' -Encoding Ascii
+            [ordered]@{
+                id = 'qwen-baseline'
+                run_config_id = 'qwen-config'
+                workload_id = 'baseline'
+                model = 'Qwen'
+                variant = 'Q4_K_M'
+                model_path = 'C:\models\qwen.gguf'
+                bench_session_id = 'session-qwen'
+                bench_session_started_at = '2026-07-15T10:00:00.000Z'
+                timestamp = '2026-07-15T10:01:00.000Z'
+            } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $CALIBR_RESULTS_DIR 'qwen.json') -Encoding UTF8
+            function Get-Config { return @{ hardware = @{}; wddm_detection = @{} } }
+            function Invoke-TsReportPayload {
+                return [pscustomobject]@{
+                    rows = @()
+                    cfg = @{}
+                    policyDecision = [pscustomobject]@{
+                        category = 'best-balanced-config'
+                        status = 'winner'
+                        reason = 'winner_selected'
+                    }
+                }
+            }
+
+            Invoke-Report `
+                -GuidedWinnerPolicyInput @{ category = 'best-balanced-config' } `
+                -ExpectedBenchSessionId 'session-qwen' `
+                -ExpectedBenchSessionStartedAt '2026-07-15T10:00:00.000Z' `
+                -GuidedDecisionOutputPath $decisionPath
+
+            Assert-True (Test-Path -LiteralPath $decisionPath)
+            $decision = Get-Content -LiteralPath $decisionPath -Raw | ConvertFrom-Json
+            Assert-Equal 'best-balanced-config' $decision.category
+            Assert-Equal 'winner' $decision.status
+            Assert-Equal 'old report' (Get-Content -LiteralPath $CALIBR_REPORT -Raw).Trim()
+            Assert-Equal 'old report v2' (Get-Content -LiteralPath $CALIBR_REPORT_V2 -Raw).Trim()
+            Assert-Equal 'old recommendation' (Get-Content -LiteralPath $CALIBR_RECOMMENDATION -Raw).Trim()
+            Assert-Equal 'old launcher' (Get-Content -LiteralPath $launcherPath -Raw).Trim()
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $tmpRoot -Recurse -Filter '.calibr-*.tmp' -File -ErrorAction SilentlyContinue).Count
+        } finally {
+            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "rejects canonical report and launcher destinations" {
+        $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-decision-path-{0}" -f ([guid]::NewGuid()))
+        $CALIBR_REPORT = Join-Path $tmpRoot 'report.html'
+        $CALIBR_REPORT_V2 = Join-Path $tmpRoot 'report-v2.html'
+        $CALIBR_RECOMMENDATION = Join-Path $tmpRoot 'recommendation.json'
+        $CALIBR_BATS_DIR = Join-Path $tmpRoot 'bats'
+        try {
+            Assert-Throws { Resolve-GuidedDecisionOutputPath -Path $CALIBR_RECOMMENDATION } 'cannot replace a canonical report artifact'
+            Assert-Throws { Resolve-GuidedDecisionOutputPath -Path (Join-Path $CALIBR_BATS_DIR 'stage.json') } 'cannot write inside the launcher directory'
+        } finally {
+            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Describe "Layer 2 report input handoff" {
     $layer2ReportSource = Get-Content -LiteralPath $reportPath -Raw
     It "exposes the explicit Layer 2 input through the TypeScript report payload" {
@@ -95,6 +171,12 @@ Describe "Layer 2 report input handoff" {
         Assert-True ($layer2ReportSource -match '\[string\]\$GuidedLayer2PolicyInputPath')
         Assert-True ($layer2ReportSource -match 'payloadObject\.guidedLayer2PolicyInput')
         Assert-True ($layer2ReportSource -match '-guidedLayer2PolicyInput \$GuidedLayer2PolicyInput')
+    }
+
+    It "does not attribute a multi-session decision to the latest deep stage" {
+        Assert-True ($layer2ReportSource -match 'if \(\$null -ne \$guidedLayer2PolicyInput\)')
+        Assert-True ($layer2ReportSource -match '\$benchSessionId = ''''')
+        Assert-True ($layer2ReportSource -match '\$benchSessionStartedAt = ''''')
     }
 
     It "loads one explicit best-balanced-model JSON object" {

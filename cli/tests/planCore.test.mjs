@@ -477,6 +477,29 @@ test("optimize-model plans baseline and exact target for every placement plus co
   assert.ok(rescues.every((item) => item.conditional_source_id));
 });
 
+test("optimize-model rejects a target that consumes the configured reserve or generation budget", () => {
+  const boundedCfg = {
+    ...cfg,
+    bench: { ...cfg.bench, n_predict: 256 },
+    planning: {
+      ...cfg.planning,
+      workload_sweeps: {
+        ...cfg.planning.workload_sweeps,
+        context_reserve_tokens: 2048,
+      },
+    },
+  };
+  assert.throws(() => invokePlan(catalog, boundedCfg, modelsCatalog, presets, {
+    benchmarkScope: "optimize-model",
+    model: "^Phi-4-reasoning-plus$",
+    optimizeTarget: {
+      ...optimizeTarget,
+      targetTokens: 64000,
+      minimumObservedTokens: 63000,
+    },
+  }), /cannot exceed 63232/);
+});
+
 test("optimize-model rejects an ambiguous path/variant selection", () => {
   const duplicate = { ...catalog[0], variant: "Q8_0" };
   assert.throws(() => invokePlan([catalog[0], duplicate], cfg, modelsCatalog, presets, {

@@ -62,9 +62,9 @@ Guided-run depth policy. `baseline` measures the fast baseline path but does not
 auto-promote a recommendation. `load-curves` adds prefill/KV-fill diagnostic
 profiles. `exhaustive` also keeps the full baseline speed curve instead of
 adaptive early-stop. `optimize-model` resolves one exact model path/variant and
-measures the selected target at every placement. `compare-models` first screens
-multiple exact model paths with target-aligned baseline rows, then runs an
-`optimize-model` curve for every model that passes the selected eval floor and
+measures the selected target for every planned run config. `compare-models`
+first screens multiple exact model paths with target-aligned baseline rows,
+then deeply validates every model that passes the selected eval floor and
 compares the resulting frontiers inside capability classes. This is separate
 from catalog level: level chooses models, benchmark scope chooses campaign
 depth.
@@ -72,36 +72,49 @@ depth.
 ### Target setup
 
 The Guided Run input mode used by `optimize-model` and `compare-models`.
-`Recommended` asks for context capacity and validation depth, fixes the workload
-to `kv-fill`, parallelism to `1`, and primary KV to `f16`, then derives the
-explicit minimum cached evidence as
+`Recommended` asks for context capacity, fixes the workload to `kv-fill`,
+parallelism to `1`, and primary KV to `f16`, then derives:
+
+```text
+validation depth = min(32000, context capacity - context reserve - generated tokens)
+```
+
+The default reserve is 512 tokens and the default generated-token budget is
+128; their active configured values take precedence. Recommended then derives
+the explicit minimum cached evidence as
 `max(1, validation depth - 1024)` tokens. `Custom` keeps context capacity and
 validation depth visible and exposes workload, parallelism, primary KV, and
 minimum observed tokens as independent inputs. When a custom model selection
 contains exactly one context, that value seeds the editable target context.
+Multiple selected contexts produce an explicit conflict until one capacity is
+chosen. Editing the recommended depth records it as an explicit user value. A
+capacity at or below reserve plus generated tokens has no valid Recommended
+validation depth.
 
 ### Validation depth
 
 The requested token depth of the selected target workload. Under the
 `Recommended` target setup it is the `kv-fill` target token count. It is
-distinct from context capacity, and the observed cached-token count must still
-meet the target contract's explicit minimum before the workload is confirmed.
+distinct from context capacity: capacity is the complete llama-server context
+window, while validation depth is the prefix calibr attempts to build and reuse.
+The observed cached-token count must still meet the target contract's explicit
+minimum before the workload is confirmed.
 
 ### Optimize model
 
 The recommendation-complete Guided Run scope for one exact model path/variant
 and one explicit target contract. The contract contains context, parallelism,
 prefill or KV-fill kind, target tokens, minimum observed tokens, primary KV
-profile, recommendation category, eval floor, and provenance. Every placement
-has one baseline and one target workload row: `P` placements produce `2P`
+profile, recommendation category, eval floor, and provenance. Every run config
+has one baseline and one target workload row: `R` run configs produce `2R`
 primary rows. Execution is fresh, uses full telemetry, and preserves the full
-placement curve.
+planned GPU/CPU allocation curve.
 
 ### Compare models
 
 The experimental multi-model Guided Run scope for one explicit target contract.
-Its shallow phase keeps the normal adaptive baseline placement sweep but fixes
-context, parallelism, and primary KV profile to the target. A model advances
+Its shallow phase keeps the normal adaptive baseline GPU/CPU allocation sweep
+but fixes context, parallelism, and primary KV profile to the target. A model advances
 to its capability group's shortlist when at least one successful candidate
 baseline meets the selected absolute eval floor. The shallow phase does not rank
 survivors or produce a recommendation.
@@ -190,7 +203,7 @@ launcher.
 
 A candidate bundle is joined only through explicit identifiers:
 
-- `run_config_id` identifies the baseline placement;
+- `run_config_id` identifies the baseline run config;
 - `workload_id` identifies a comparable target measurement as
   `baseline`, `prefill:<target_tokens>`, or
   `kv-fill:<target_tokens>`.
@@ -200,9 +213,9 @@ linkage remain visible but are not winner-eligible.
 
 Winner eligibility requires successful baseline and required target workload
 measurements, the selected absolute eval floor, exact context and parallelism,
-and complete measurement coverage across every structurally eligible
-placement. Missing, failed, invalid, or below-floor target evidence propagates
-to the candidate. If any eligible placement lacks its required workload,
+and complete measurement coverage across every structurally eligible run
+config. Missing, failed, invalid, or below-floor target evidence propagates
+to the candidate. If any eligible run config lacks its required workload,
 selection returns `no-winner / incomplete_candidate_coverage`.
 A required workload carries an explicit absolute `minimumObservedTokens`
 constraint with provenance. Prefill compares it with
@@ -219,6 +232,10 @@ Recommendation categories are:
 - `best-balanced-config` (experimental and conservative);
 - `best-balanced-model` (experimental, capability-class grouped).
 
+New Guided `optimize-model` sessions preselect `best-balanced-config`; users
+may switch to `fastest-usable-eval` or `right-sized`. Guided
+`compare-models` uses `best-balanced-model`.
+
 `crawl`, `slow`, `chat`, `fast-chat`, `coding-agent`, and
 `ultra-fast` are eval-floor profiles, not categories. They reuse the
 corresponding decode-usability lower boundaries: `crawl` requires
@@ -231,9 +248,12 @@ For capability ordering, `total_params_b` is derived from GGUF tensor
 shapes and must carry `total_params_source`. MoE
 `active_params_b` is a separate architecture-adapter estimate with its own
 provenance; it does not replace total parameters in winner ranking.
-For `right-sized`, KV profile and target eval resolve placement ties only
+For `right-sized`, KV profile and target eval resolve run-config ties only
 inside the same model. Different models with equal exact total parameters are
 `ambiguous_top_candidates`, so no cross-model quality proxy is invented.
+Because Guided `optimize-model` accepts one exact model, its `right-sized`
+choice reaches only those within-model tie-breaks. Guided V1 does not expose a
+cross-model `right-sized` comparison mode.
 
 Capability classes use the exact GGUF tensor-shape total, including all MoE
 weights:
@@ -265,9 +285,9 @@ A lower-quality KV rescue is winner-eligible only when
 baseline and either that baseline or its identity-matched required target row
 failed with direct load/KV-allocation OOM evidence. Source and rescue must
 match model, exact total parameters, model path, context,
-parallelism, GPU-layer placement, and `n-cpu-moe` placement when present.
+parallelism, GPU-layer setting, and `n-cpu-moe` setting when present.
 Missing or ambiguous linkage, a
-primary without direct capacity failure, or any placement mismatch keeps the
+primary without direct capacity failure, or any run-config mismatch keeps the
 rescue ineligible. An eligible f16/bf16 or q8 primary suppresses Q4 in
 Best-balanced selection.
 
@@ -277,7 +297,7 @@ Pareto frontier over the union of those local frontiers inside each capability
 class. A class names `winnerModel` only when every member of the cross-model
 frontier belongs to that model; otherwise it returns
 `no-winner / ambiguous_model_tradeoff` and preserves all alternatives. Missing
-placement coverage or balanced evidence in any included model blocks the class.
+run-config coverage or balanced evidence in any included model blocks the class.
 Primary KV identities must match across compared frontiers, and an eligible
 f16/bf16 or q8 point anywhere in the class suppresses Q4 rescue points for that
 class. No weighted score, exact-parameter tie-break, or global class priority is
@@ -502,7 +522,7 @@ unified-memory systems.
 
 ### KV residence and pressure
 
-KV residence is separate from model storage and execution placement.
+KV residence is separate from model storage and execution allocation.
 
 - **kv_configured_residence**:
   - `gpu-kv` - the run is configured for GPU KV cache. This is the default CUDA

@@ -9,6 +9,12 @@ import { join } from "node:path";
 const dataDir = mkdtempSync(join(tmpdir(), "calibr-guided-local-scope-data-"));
 process.env.CALIBR_DATA_DIR = dataDir;
 process.env.CALIBR_CONFIG = join(dataDir, "config.json");
+writeFileSync(process.env.CALIBR_CONFIG, JSON.stringify({
+  context_candidates: [
+    { ctx: 49152, kv: "q8_0" },
+    { ctx: 98304, kv: "q8_0" },
+  ],
+}), "utf8");
 
 const { GuidedRunView } = await import("../dist/guidedRun/GuidedRunView.js");
 
@@ -46,7 +52,7 @@ test("local Compare scope applies exact files and restores them when reopened", 
         modelFolder: modelDir,
         benchmarkScope: "compare-models",
         currentPreset: "all",
-        targetContextTokens: 65536,
+        targetContextTokens: 49152,
         targetTokens: 16384,
         recommendationCategory: "best-balanced-model",
         evalFloorProfile: "chat",
@@ -76,23 +82,30 @@ test("local Compare scope applies exact files and restores them when reopened", 
     assert.match(frame, /Beta,Model-Q8_0\.gguf/);
     assert.match(frame, /dense \| 0\.00 GB \| small/);
     assert.match(frame, /MoE \| 0\.00 GB \| micro/);
+    assert.match(frame, /\[x\] 48k/);
+    assert.match(frame, /\[ \] 96k/);
     assert.doesNotMatch(frame, /save preset/);
 
     await press("\r"); // Alpha
     await press("\x1B[B");
     await press("\r"); // Beta
-    for (let index = 0; index < 6; index += 1) await press("\x1B[B");
+    for (let index = 0; index < 20 && !/^> > apply selected/m.test(lastFrame()); index += 1) {
+      await press("\x1B[B");
+    }
+    assert.match(lastFrame(), /^> > apply selected/m);
     await press("\r"); // apply
 
     assert.match(lastFrame(), /scope:\s+custom selection - 2 local files/);
     const applied = patches.find(patch => Array.isArray(patch.customModelPaths));
     assert.deepEqual(applied?.customModelPaths, [alphaPath, betaPath]);
+    assert.deepEqual(applied?.customCtxSizes, [49152]);
 
     await press("\r"); // reopen scope; cursor remains on the scope row
     frame = lastFrame();
-    assert.equal((frame.match(/\[x\]/g) ?? []).length, 3); // two files + 65k context
+    assert.equal((frame.match(/\[x\]/g) ?? []).length, 3); // two files + 48k context
     assert.match(frame, /\[x\] Alpha Model-Q4_K_M\.gguf/);
     assert.match(frame, /\[x\] Beta,Model-Q8_0\.gguf/);
+    assert.match(frame, /\[x\] 48k/);
   } finally {
     unmount();
     rmSync(modelDir, { recursive: true, force: true });

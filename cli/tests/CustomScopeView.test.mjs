@@ -40,6 +40,23 @@ test("targeted selection exposes one explicit target context", async () => {
   assert.match(f, /@ 64k/);
   unmount();
 });
+test("targeted selection preserves a manual 48K context outside the presets", async () => {
+  const { lastFrame, unmount } = render(
+    React.createElement(CustomScopeView, {
+      onSubmit: () => {},
+      onCancel: () => {},
+      singleContext: true,
+      initialContext: 49152,
+      contextOptions: [49152],
+    })
+  );
+  await tick();
+  const frame = lastFrame();
+  assert.match(frame, /\[x\] 48k/);
+  assert.equal((frame.match(/\[x\]/g) ?? []).length, 1);
+  assert.match(frame, /@ 48k/);
+  unmount();
+});
 test("targeted selection does not silently choose the first of multiple contexts", async () => {
   const { lastFrame, unmount } = render(
     React.createElement(CustomScopeView, {

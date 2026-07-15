@@ -25,6 +25,7 @@ interface SharedProps {
   initialContext?: number | null;
   initialCatalogIds?: readonly string[];
   initialContextSizes?: readonly number[] | null;
+  contextOptions?: readonly number[];
   modelChoices?: readonly CustomScopeModelChoice[];
   initialSelectedValues?: readonly string[];
   allowSavePreset?: boolean;
@@ -42,9 +43,9 @@ type Props = SharedProps & (
     }
 );
 
-// The default context sweep (mirrors config.context_candidates). The user
-// cross-products the checked ctx sizes with the checked models.
-const CTX_OPTIONS = [16384, 32768, 65536, 131072, 262144];
+// The five common choices remain available; configured and restored values
+// extend this set so reopening the picker never drops a valid context.
+const DEFAULT_CTX_OPTIONS = [16384, 32768, 65536, 131072, 262144];
 const MODEL_PAGE_SIZE = 12;
 const ctxLabel = (n: number) => `${Math.round(n / 1024)}k`;
 
@@ -61,6 +62,7 @@ export function CustomScopeView({
   initialContext = null,
   initialCatalogIds = [],
   initialContextSizes = null,
+  contextOptions: providedContextOptions,
   modelChoices: providedModelChoices,
   initialSelectedValues,
   allowSavePreset,
@@ -87,6 +89,17 @@ export function CustomScopeView({
     [catalog, providedModelChoices],
   );
   const savePresetEnabled = allowSavePreset ?? providedModelChoices === undefined;
+  const contextOptions = useMemo<number[]>(() => [...new Set([
+    ...DEFAULT_CTX_OPTIONS,
+    ...(providedContextOptions ?? []),
+    ...(initialContext === null ? [] : [initialContext]),
+    ...(initialContextSizes ?? []),
+  ].filter(value => Number.isSafeInteger(value) && value > 0))]
+    .sort((left, right) => left - right), [
+      initialContext,
+      initialContextSizes,
+      providedContextOptions,
+    ]);
   const initialModelValues = initialSelectedValues
     ?? initialCatalogIds.map(id => id.trim()).filter(Boolean);
   const [checkedModels, setCheckedModels] = useState<Set<string>>(
@@ -96,15 +109,15 @@ export function CustomScopeView({
     if (singleContext) {
       const selected = initialContext !== null
         ? initialContext
-        : initialContextSizes?.length === 1 && CTX_OPTIONS.includes(initialContextSizes[0]!)
+        : initialContextSizes?.length === 1 && contextOptions.includes(initialContextSizes[0]!)
           ? initialContextSizes[0]!
           : null;
-      return selected !== null && CTX_OPTIONS.includes(selected)
+      return selected !== null && contextOptions.includes(selected)
         ? new Set([selected])
         : new Set();
     }
-    if (!initialContextSizes?.length) return new Set(CTX_OPTIONS); // all on = full sweep
-    return new Set(initialContextSizes.filter(context => CTX_OPTIONS.includes(context)));
+    if (!initialContextSizes?.length) return new Set(contextOptions); // all on = full sweep
+    return new Set(initialContextSizes.filter(context => contextOptions.includes(context)));
   });
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<Mode>("nav");
@@ -125,7 +138,7 @@ export function CustomScopeView({
 
   // Flat navigable list: [filtered models] [ctx options] [apply] [back to tiers].
   const ctxStart = filtered.length;
-  const submitIdx = filtered.length + CTX_OPTIONS.length;
+  const submitIdx = filtered.length + contextOptions.length;
   const backToTiersIdx = submitIdx + 1;
   const total = backToTiersIdx + 1;
   const clampedCursor = Math.min(cursor, total - 1);
@@ -140,7 +153,7 @@ export function CustomScopeView({
   const selectedValues = modelChoices
     .filter(choice => checkedModels.has(choice.value))
     .map(choice => choice.value);
-  const ctxAllOn = !singleContext && checkedCtx.size === CTX_OPTIONS.length;
+  const ctxAllOn = !singleContext && checkedCtx.size === contextOptions.length;
   // Only send an explicit ctx set when the user actually narrowed it.
   const ctxForSubmit = ctxAllOn ? undefined : [...checkedCtx].sort((a, b) => a - b);
   const totalGB = modelChoices
@@ -200,7 +213,7 @@ export function CustomScopeView({
     if (key.return || input === " ") {
       const c = clampedCursor;
       if (c < ctxStart) { const e = filtered[c]; if (e) toggleModel(e.value); }
-      else if (c < submitIdx) { toggleCtx(CTX_OPTIONS[c - ctxStart]); }
+      else if (c < submitIdx) { toggleCtx(contextOptions[c - ctxStart]); }
       else if (c === submitIdx) { submit(); }
       else { (onBackToTiers ?? onCancel)(); }
     }
@@ -245,7 +258,7 @@ export function CustomScopeView({
 
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>{singleContext ? "target context (select one):" : "context sizes (cross-product with selected models):"}</Text>
-        {CTX_OPTIONS.map((n, j) => {
+        {contextOptions.map((n, j) => {
           const idx = ctxStart + j;
           const selected = clampedCursor === idx;
           const mark = checkedCtx.has(n) ? "[x]" : "[ ]";

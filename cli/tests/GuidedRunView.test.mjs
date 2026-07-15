@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_EVAL_FLOOR_PROFILE, GUIDED_SELECTABLE_CAPABILITY_CLASSES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, modelNameFromGgufFileName, policyForBenchmarkScope, recommendedMinimumObservedTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
+import { DEFAULT_EVAL_FLOOR_PROFILE, DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, GUIDED_SELECTABLE_CAPABILITY_CLASSES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, catalogModelValuesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, maximumValidValidationDepthTokens, modelNameFromGgufFileName, policyForBenchmarkScope, recommendationCategoryForScope, recommendedMinimumObservedTokens, recommendedValidationDepthTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
 
 const base = {
   decision: null, modelFolder: "", fetchCatalog: true, model: null, customIds: "",
@@ -26,6 +26,14 @@ test("one selected custom context becomes the targeted context", () => {
 test("recommended KV evidence uses the approved absolute slack", () => {
   assert.equal(recommendedMinimumObservedTokens(16384), 15360);
   assert.equal(recommendedMinimumObservedTokens(512), 1);
+});
+
+test("recommended validation depth uses 32K or the smaller valid context budget", () => {
+  assert.equal(maximumValidValidationDepthTokens(65536), 64896);
+  assert.equal(recommendedValidationDepthTokens(65536), 32000);
+  assert.equal(maximumValidValidationDepthTokens(16384), 15744);
+  assert.equal(recommendedValidationDepthTokens(16384), 15744);
+  assert.equal(recommendedValidationDepthTokens(32768, 1000, 256), 31512);
 });
 
 test("Guided targeted sessions default to chat and expose every usable decode floor", () => {
@@ -107,6 +115,34 @@ test("multi-tier scope expands to an explicit catalog id list", () => {
   assert.deepEqual(catalogModelNamesForCatalogIds(catalog, "low-a-q4,middle-*"), ["Low A", "Middle B"]);
 });
 
+test("Optimize scope reconciliation preserves exact catalog entry identities", () => {
+  const catalog = [
+    { id: "low-a-q4", model: "Shared Model", hf_file: "low-a-q4.gguf" },
+    { id: "middle-a-q8", model: "Shared Model", hf_file: "middle-a-q8.gguf" },
+    { id: "high-b-q4", model: "Other Model", hf_file: "high-b-q4.gguf" },
+  ];
+  const presets = {
+    low: { label: "Low", models: ["low-*"] },
+    middle: { label: "Middle", models: ["middle-*"] },
+  };
+  const selected = "catalog:middle-a-q8";
+
+  const multiScopeValues = catalogModelValuesForScope(
+    catalog,
+    presets,
+    "all",
+    "low-a-q4,middle-a-q8",
+    true,
+  );
+  assert.equal(reconcileGuidedModelSelection(selected, multiScopeValues), selected);
+
+  const allValues = catalogModelValuesForScope(catalog, presets, "all", "", true);
+  assert.equal(reconcileGuidedModelSelection(selected, allValues), selected);
+
+  const lowValues = catalogModelValuesForScope(catalog, presets, "low", "", true);
+  assert.equal(reconcileGuidedModelSelection(selected, lowValues), null);
+});
+
 test("stale remembered model selection resets to all models", () => {
   assert.equal(reconcileGuidedModelSelection(null, ["A"]), null);
   assert.equal(reconcileGuidedModelSelection("A", ["A", "B"]), "A");
@@ -149,6 +185,15 @@ test("benchmark scope maps to workload and speed-curve policy", () => {
     ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "all", "-FullSpeedCurve"]);
 });
 
+test("Optimize model defaults to best-balanced config without overriding an explicit policy", () => {
+  assert.equal(DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, "best-balanced-config");
+  assert.equal(recommendationCategoryForScope("optimize-model", null), "best-balanced-config");
+  assert.equal(recommendationCategoryForScope("optimize-model", "best-balanced-model"), "best-balanced-config");
+  assert.equal(recommendationCategoryForScope("optimize-model", "right-sized"), "right-sized");
+  assert.equal(recommendationCategoryForScope("compare-models", "right-sized"), "best-balanced-model");
+  assert.equal(recommendationCategoryForScope("baseline", "best-balanced-model"), null);
+});
+
 test("optimize-model emits one exact model target and fresh-run arguments", () => {
   const args = buildAllArgs({
     ...base,
@@ -159,7 +204,9 @@ test("optimize-model emits one exact model target and fresh-run arguments", () =
       parallelism: 1,
       workloadKind: "kv-fill",
       targetTokens: 60000,
+      targetTokensProvenance: "guided-run-recommended",
       minimumObservedTokens: 59000,
+      minimumObservedTokensProvenance: "guided-run-recommended",
       primaryKvProfile: "q8_0",
     },
   }).args;
@@ -167,7 +214,9 @@ test("optimize-model emits one exact model target and fresh-run arguments", () =
   assert.equal(args.includes("-Model"), false);
   assert.equal(args[args.indexOf("-BenchmarkScope") + 1], "optimize-model");
   assert.equal(args[args.indexOf("-TargetContextTokens") + 1], "65536");
+  assert.equal(args[args.indexOf("-TargetTokensProvenance") + 1], "guided-run-recommended");
   assert.equal(args[args.indexOf("-TargetMinimumObservedTokens") + 1], "59000");
+  assert.equal(args[args.indexOf("-TargetMinimumObservedTokensProvenance") + 1], "guided-run-recommended");
   assert.equal(args[args.indexOf("-TargetPrimaryKvProfile") + 1], "q8_0");
   assert.ok(args.includes("-Force"));
 });

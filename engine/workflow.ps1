@@ -4,8 +4,16 @@
 # PowerShell stages; those stages remain separate because they own distinct
 # artifacts and tests, not because they are separate user journeys.
 
+function Invoke-AllCommand {
+    if (-not $GuidedDecisionOutputPath) {
+        Clear-CanonicalRecommendation
+    }
+    Invoke-All
+}
+
 function Invoke-All {
     Ensure-WorkflowEngine
+    $targetBudget = Get-PlanningTargetBudget -Config (Get-Config)
     $planningPolicy = New-PlanningPolicy `
         -ContextSizes (ConvertTo-ContextSizeList -Value $ContextSizes) `
         -WorkloadSweep $WorkloadSweep `
@@ -20,7 +28,13 @@ function Invoke-All {
         -TargetMinimumObservedTokens $TargetMinimumObservedTokens `
         -TargetMinimumObservedTokensProvenance $TargetMinimumObservedTokensProvenance `
         -TargetPrimaryKvProfile $TargetPrimaryKvProfile `
-        -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance
+        -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance `
+        -TargetContextReserveTokens $targetBudget.context_reserve_tokens `
+        -TargetGeneratedTokens $targetBudget.generated_tokens
+
+    if ($GuidedDecisionOutputPath -and $planningPolicy.benchmark_scope -ne 'optimize-model') {
+        throw '-GuidedDecisionOutputPath is only valid with -BenchmarkScope optimize-model.'
+    }
 
     if ($planningPolicy.benchmark_scope -eq 'optimize-model' -and $FetchCatalog -and
         $DownloadRetention -eq 'cleanup') {
@@ -30,7 +44,7 @@ function Invoke-All {
     if ($planningPolicy.benchmark_scope -eq 'compare-models' -and $FetchCatalog -and
         $DownloadRetention -ne 'keep-all') {
         $script:DownloadRetention = 'keep-all'
-        Write-Host '[all] compare-models keeps every shallow survivor available for target curves.' -ForegroundColor DarkCyan
+        Write-Host '[all] compare-models keeps every screened model available for full validation.' -ForegroundColor DarkCyan
     }
 
     if (-not $FetchCatalog) {
@@ -51,7 +65,8 @@ function Invoke-All {
         }
         Invoke-WorkflowReport -PlanningPolicy $planningPolicy `
             -BenchSessionId $currentSessionId `
-            -BenchSessionStartedAt $currentSessionStartedAt
+            -BenchSessionStartedAt $currentSessionStartedAt `
+            -GuidedDecisionOutputPath $GuidedDecisionOutputPath
         return
     }
 
@@ -94,24 +109,27 @@ function Invoke-All {
     }
     Invoke-WorkflowReport -PlanningPolicy $planningPolicy `
         -BenchSessionId $currentSessionId `
-        -BenchSessionStartedAt $currentSessionStartedAt
+        -BenchSessionStartedAt $currentSessionStartedAt `
+        -GuidedDecisionOutputPath $GuidedDecisionOutputPath
 }
 
 function Invoke-WorkflowReport {
     param(
         [hashtable]$PlanningPolicy,
         [Parameter(Mandatory)][string]$BenchSessionId,
-        [Parameter(Mandatory)][string]$BenchSessionStartedAt
+        [Parameter(Mandatory)][string]$BenchSessionStartedAt,
+        [string]$GuidedDecisionOutputPath = ''
     )
     if ($PlanningPolicy -and $PlanningPolicy.benchmark_scope -eq 'compare-models') {
-        Write-Host '[all] compare-models shallow scan complete; Guided Run will publish the final Layer 2 report after the target curves.' -ForegroundColor DarkCyan
+        Write-Host '[all] compare-models initial check complete; Guided Run will publish the final report after every shortlisted model is validated.' -ForegroundColor DarkCyan
         return
     }
     if ($PlanningPolicy -and $PlanningPolicy.benchmark_scope -eq 'optimize-model') {
         $guidedInput = Get-OptimizeModelGuidedWinnerPolicyInput -ExpectedBenchSessionId $BenchSessionId
         Invoke-Report -GuidedWinnerPolicyInput $guidedInput `
             -ExpectedBenchSessionId $BenchSessionId `
-            -ExpectedBenchSessionStartedAt $BenchSessionStartedAt
+            -ExpectedBenchSessionStartedAt $BenchSessionStartedAt `
+            -GuidedDecisionOutputPath $GuidedDecisionOutputPath
         return
     }
     Invoke-Report `
@@ -262,7 +280,7 @@ function Add-MoeWorkloadDiagnostics {
         }
         if ($measured.Count -eq 0) { continue }
 
-        # Diagnostics follow the empirically fastest baseline placement. This
+        # Diagnostics follow the empirically fastest baseline run config. This
         # keeps the second pass bounded while testing the configuration users
         # would actually launch, instead of multiplying every MoE candidate by
         # every prefill/KV target.
@@ -322,6 +340,7 @@ function Resolve-WorkflowCatalogScope {
         $contextSizes = @($presetObject.context_sizes | ForEach-Object { [int]$_ })
     }
     $maxContext = if ($presetObject -and $null -ne $presetObject.max_ctx) { [int]$presetObject.max_ctx } else { 0 }
+    $targetBudget = Get-PlanningTargetBudget -Config (Get-Config)
     $policy = New-PlanningPolicy `
         -MaxContext $maxContext `
         -ContextSizes $contextSizes `
@@ -337,7 +356,9 @@ function Resolve-WorkflowCatalogScope {
         -TargetMinimumObservedTokens $TargetMinimumObservedTokens `
         -TargetMinimumObservedTokensProvenance $TargetMinimumObservedTokensProvenance `
         -TargetPrimaryKvProfile $TargetPrimaryKvProfile `
-        -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance
+        -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance `
+        -TargetContextReserveTokens $targetBudget.context_reserve_tokens `
+        -TargetGeneratedTokens $targetBudget.generated_tokens
     $entries = @(Select-ModelCatalog -Catalog (Get-ModelCatalog) -Preset $presetObject -CatalogId $CatalogId -ModelRegex $Model)
     if ($policy.benchmark_scope -eq 'optimize-model') {
         $paths = @($entries | ForEach-Object { [string]$_.hf_file } | Where-Object { $_ } | Sort-Object -Unique)

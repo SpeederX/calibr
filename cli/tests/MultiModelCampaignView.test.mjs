@@ -15,11 +15,91 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   captureCampaignArtifactSnapshot,
+  campaignLiveMetricsFromPoll,
+  campaignPhaseLabel,
+  campaignUserFacingIssue,
   cleanupCampaignArtifacts,
+  cleanupCampaignDecisionDirectory,
+  formatCampaignDuration,
+  multiModelDeepStageArgs,
+  parseCampaignKeyValues,
+  parseCampaignModelProgress,
   restoreCampaignArtifactSnapshot,
   layer2AlternativeModelCount,
   layer2CampaignOutcome,
 } from "../dist/guidedRun/MultiModelCampaignView.js";
+
+test("deep stages request an internal decision artifact without mutating their workflow args", () => {
+  const stageArgs = ["all", "-BenchmarkScope", "optimize-model"];
+  assert.deepEqual(
+    multiModelDeepStageArgs(stageArgs, "C:/tmp/model-decision.json"),
+    [
+      "all",
+      "-BenchmarkScope",
+      "optimize-model",
+      "-GuidedDecisionOutputPath",
+      "C:/tmp/model-decision.json",
+    ],
+  );
+  assert.deepEqual(stageArgs, ["all", "-BenchmarkScope", "optimize-model"]);
+});
+
+test("campaign dashboard parses live telemetry without exposing engine formatting", () => {
+  assert.deepEqual(
+    parseCampaignKeyValues("gpu_mem=4720 gpu_pow=40.27 gpu_temp=43 gpu_util=9 cpu_util=13 ram_used=2024 disk_r=0.1"),
+    {
+      gpu_mem: 4720,
+      gpu_pow: 40.27,
+      gpu_temp: 43,
+      gpu_util: 9,
+      cpu_util: 13,
+      ram_used: 2024,
+      disk_r: 0.1,
+    },
+  );
+  assert.equal(campaignPhaseLabel("kv_fill"), "filling target context");
+  assert.equal(campaignPhaseLabel("server_ready"), "server ready");
+  assert.equal(formatCampaignDuration(65_000), "1m 05s");
+  assert.equal(formatCampaignDuration(3_661_000), "1h 01m");
+  assert.deepEqual(
+    campaignLiveMetricsFromPoll("gpu_mem=4720 gpu_pow=40.27 gpu_temp=43 gpu_util=9 ram_used=2024 disk_r=0.1"),
+    {
+      gpuMemoryMib: 4720,
+      gpuPowerW: 40.27,
+      gpuTemperatureC: 43,
+      gpuUtilizationPct: 9,
+      cpuUtilizationPct: null,
+      ramUsedMib: 2024,
+      diskReadMibPerSec: 0.1,
+    },
+  );
+});
+
+test("campaign dashboard tracks catalog model progress separately from run configs", () => {
+  assert.deepEqual(parseCampaignModelProgress("[sample 1/2] qwen-4b"), {
+    current: 1,
+    total: 2,
+    completed: 0,
+    label: "qwen-4b",
+    state: "running",
+  });
+  assert.deepEqual(parseCampaignModelProgress("[sample-done 1/2] qwen-4b elapsed_ms=317827"), {
+    current: 1,
+    total: 2,
+    completed: 1,
+    label: "qwen-4b",
+    state: "completed",
+  });
+  assert.equal(parseCampaignModelProgress("[sample 3/2] invalid"), null);
+  assert.equal(
+    campaignUserFacingIssue("The shallow scan completed without one new shallow result session."),
+    "The initial model check completed without one new initial result session.",
+  );
+  assert.equal(
+    campaignUserFacingIssue("Qwen: no shallow baseline matches target context; shallow rows disagree."),
+    "Qwen: no initial check result matches target context; initial check results disagree.",
+  );
+});
 
 function writeCampaignArtifacts(dataDir) {
   const batsDir = join(dataDir, "bats");
@@ -85,6 +165,23 @@ test("campaign cleanup removes temporary recommendation, reports, and both canon
     assert.equal(existsSync(join(dataDir, "report-v2.html")), true);
     assert.equal(existsSync(join(dataDir, "bats", "recommended.bat")), false);
     assert.equal(existsSync(join(dataDir, "bats", "recommended.sh")), false);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("campaign decision cleanup removes completed and interrupted stage artifacts", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "calibr-campaign-decisions-"));
+  const decisionDir = join(dataDir, "campaign-decisions", "compare-models-test");
+  try {
+    mkdirSync(join(decisionDir, "nested"), { recursive: true });
+    writeFileSync(join(decisionDir, "stage-1.json"), "{}\n", "utf8");
+    writeFileSync(join(decisionDir, "nested", ".calibr-guided-decision.tmp"), "partial", "utf8");
+
+    cleanupCampaignDecisionDirectory(decisionDir);
+
+    assert.equal(existsSync(decisionDir), false);
+    assert.doesNotThrow(() => cleanupCampaignDecisionDirectory(decisionDir));
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }

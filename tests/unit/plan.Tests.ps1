@@ -119,6 +119,18 @@ Describe "Optimize-model planning contract" {
         Assert-True $policy.full_placement_curve
     }
 
+    It "rejects a target that consumes the configured reserve or generated-token budget" {
+        Assert-Throws {
+            New-PlanningPolicy -BenchmarkScope optimize-model `
+                -TargetContextTokens 65536 -TargetContextProvenance explicit `
+                -TargetParallelism 1 -TargetParallelismProvenance explicit `
+                -TargetWorkloadKind kv-fill -TargetTokens 64000 -TargetTokensProvenance explicit `
+                -TargetMinimumObservedTokens 63000 -TargetMinimumObservedTokensProvenance explicit `
+                -TargetPrimaryKvProfile q8_0 -TargetPrimaryKvProfileProvenance explicit `
+                -TargetContextReserveTokens 2048 -TargetGeneratedTokens 256
+        } 'cannot exceed 63232'
+    }
+
     It "expands one placement into a linked baseline and exact target pair" {
         $meta = @{ path = 'C:\models\m.gguf'; model = 'M'; variant = 'Q4_K_M'; series = 'S' }
         $rows = @(New-OptimizePlacementItems -Meta $meta -Sweep offload -Level middle `

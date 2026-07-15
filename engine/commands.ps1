@@ -261,6 +261,10 @@ function Get-ResetTargets {
     if (($t.Results -or $t.Plan) -and $Paths.Layer2PolicyInputFile -and (Test-Path $Paths.Layer2PolicyInputFile)) {
         $out += @{ kind = 'layer2_policy_input'; path = $Paths.Layer2PolicyInputFile; description = "layer2-policy-input.json (multi-session policy input)" }
     }
+    if (($t.Results -or $t.Plan) -and $Paths.CampaignDecisionsDir -and (Test-Path $Paths.CampaignDecisionsDir)) {
+        $count = @(Get-ChildItem -LiteralPath $Paths.CampaignDecisionsDir -File -Recurse -ErrorAction SilentlyContinue).Count
+        $out += @{ kind = 'campaign_decisions'; path = $Paths.CampaignDecisionsDir; description = "$count internal campaign decision artifact(s)" }
+    }
     if ($t.Report -and (Test-Path $Paths.ReportFile)) {
         $out += @{ kind = 'report'; path = $Paths.ReportFile; description = "report.html (regenerable from results)" }
     }
@@ -308,6 +312,35 @@ function Get-ResetTargets {
     return ,@($out)
 }
 
+function Remove-ResetTarget {
+    param([Parameter(Mandatory)][hashtable]$Target)
+
+    if (-not (Test-Path -LiteralPath $Target.path)) { return }
+    $isDir = (Get-Item -LiteralPath $Target.path).PSIsContainer
+    if ($Target.kind -eq 'campaign_decisions' -and $isDir) {
+        Remove-Item -LiteralPath $Target.path -Recurse -Force -ErrorAction Stop
+        return
+    }
+    if ($Target.kind -in @('results','logs','bats','reports_archive') -and $isDir) {
+        # Wipe generated contents but keep stable runtime directories.
+        $glob = switch ($Target.kind) {
+            'results'          { '*.json' }
+            'logs'             { '*.log' }
+            'reports_archive'  { '*.html' }
+        }
+        if ($Target.kind -eq 'bats') {
+            Get-ChildItem -LiteralPath $Target.path -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in @('.bat', '.sh') } |
+                Remove-Item -Force -ErrorAction Stop
+        } else {
+            Get-ChildItem $Target.path -Filter $glob -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction Stop
+        }
+        return
+    }
+    Remove-Item -LiteralPath $Target.path -Force -ErrorAction Stop
+}
+
 function Invoke-Reset {
     # Wipes the runtime state pieces selected by the param-block toggles.
     # Confirmation in interactive mode; -NonInteractive (the CLI sets it
@@ -334,6 +367,7 @@ function Invoke-Reset {
         OptimizeModelInventoryFile = $CALIBR_OPTIMIZE_MODEL_INVENTORY
         Layer2CampaignInventoryFile = $CALIBR_LAYER2_CAMPAIGN_INVENTORY
         Layer2PolicyInputFile = $CALIBR_LAYER2_POLICY_INPUT
+        CampaignDecisionsDir = Join-Path $CALIBR_DATA_DIR 'campaign-decisions'
         ReportFile         = $CALIBR_REPORT
         ReportV2File       = $CALIBR_REPORT_V2
         RecommendationFile = $CALIBR_RECOMMENDATION
@@ -369,28 +403,7 @@ function Invoke-Reset {
     $okCount = 0; $failCount = 0
     foreach ($t in $targets) {
         try {
-            if (Test-Path -LiteralPath $t.path) {
-                $isDir = (Get-Item -LiteralPath $t.path).PSIsContainer
-                if ($t.kind -in @('results','logs','bats','reports_archive') -and $isDir) {
-                    # Wipe contents but keep the directory; the engine
-                    # recreates it on demand and removing the dir itself
-                    # buys nothing.
-                    $glob = switch ($t.kind) {
-                        'results'          { '*.json' }
-                        'logs'             { '*.log' }
-                        'reports_archive'  { '*.html' }
-                    }
-                    if ($t.kind -eq 'bats') {
-                        Get-ChildItem -LiteralPath $t.path -File -ErrorAction SilentlyContinue |
-                            Where-Object { $_.Extension -in @('.bat', '.sh') } |
-                            Remove-Item -Force -ErrorAction Stop
-                    } else {
-                        Get-ChildItem $t.path -Filter $glob -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction Stop
-                    }
-                } else {
-                    Remove-Item -LiteralPath $t.path -Force -ErrorAction Stop
-                }
-            }
+            Remove-ResetTarget -Target $t
             Write-Host ("  removed: {0}" -f $t.path) -ForegroundColor DarkCyan
             $okCount++
         } catch {
@@ -623,17 +636,17 @@ function Invoke-Help {
                 "-CatalogId <id>           (with -FetchCatalog) only fetch the matching entry"
                 "-Model <regex>           Filter download AND bench by model name"
                 "-ModelPath <path>        Select one exact local GGUF file (Optimize model)"
-                "-ModelPathsJson <json>   Select exact local GGUF files for a Compare models shallow scan."
+                "-ModelPathsJson <json>   Select exact local GGUF files for a Compare models initial scan."
                 "                         Must be a JSON array of absolute paths; cannot be combined with -ModelPath."
                 "-WorkloadSweep           Add prefill and/or KV-fill diagnostics on"
                 "                         the largest valid context config. Baseline"
                 "                         remains the launch config. Anchor diagnostics"
                 "                         alone do not establish full target coverage."
                 "-BenchmarkScope optimize-model"
-                "                         One selected model, full placement curve, same explicit target."
+                "                         One selected model, full run configuration curve, same explicit target."
                 "-BenchmarkScope compare-models"
-                "                         Target-aligned shallow placement scan. Guided Run deep-tests"
-                "                         every surviving exact model and evaluates capability groups."
+                "                         Target-aligned initial GPU-CPU allocation scan. Guided Run fully"
+                "                         validates every surviving exact model and evaluates capability groups."
                 "-TargetContextTokens N   Explicit target context for optimize-model and compare-models."
                 "-TargetParallelism N      Explicit parallel slots for optimize-model and compare-models."
                 "-TargetWorkloadKind K     Target workload: prefill or kv-fill."
@@ -645,8 +658,8 @@ function Invoke-Help {
                 "-EvalFloorProfile        usability floor: crawl>0, slow=3, chat=7, fast-chat=15,"
                 "                         coding-agent=40, or ultra-fast=100 eval tokens/s"
                 "-Force                   Re-run all benchmarks (skip cache)"
-                "-FullSpeedCurve          Keep the baseline offload/MoE placement curve;"
-                "                         it does not add target workloads per placement."
+                "-FullSpeedCurve          Keep the baseline offload/MoE run configuration curve;"
+                "                         it does not add target workloads per run configuration."
                 "-VramUsageWarningPct N   Session-only report warning threshold for baseline VRAM."
                 "-DownloadRetention       cleanup (default), keep-all, keep-top-3, or keep-top-1."
                 "                         Only calibr-downloaded files from the current run are"

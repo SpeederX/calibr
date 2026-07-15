@@ -2,13 +2,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
 import { render } from "ink-testing-library";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dataDir = mkdtempSync(join(tmpdir(), "calibr-guided-custom-persistence-"));
 process.env.CALIBR_DATA_DIR = dataDir;
 process.env.CALIBR_CONFIG = join(dataDir, "config.json");
+writeFileSync(process.env.CALIBR_CONFIG, JSON.stringify({
+  context_candidates: [
+    { ctx: 49152, kv: "q8_0" },
+    { ctx: 98304, kv: "q8_0" },
+  ],
+}), "utf8");
 
 const { GuidedRunView } = await import("../dist/guidedRun/GuidedRunView.js");
 
@@ -20,7 +26,7 @@ test("reopening the custom picker restores applied catalog models and contexts",
       session: {
         currentPreset: "all",
         customIds: "qwen3.5-0.8b-q8,qwen3.5-0.8b-q4xl",
-        customCtxSizes: [16384, 65536],
+        customCtxSizes: [49152],
       },
       onRun: () => { throw new Error("opening the custom picker should not launch a run"); },
       onCancel: () => {},
@@ -50,7 +56,9 @@ test("reopening the custom picker restores applied catalog models and contexts",
     assert.match(frame, /custom .* pick models/);
     assert.match(frame, /\[x\] qwen3\.5-0\.8b-q8/);
     assert.match(frame, /\[x\] qwen3\.5-0\.8b-q4xl/);
-    assert.equal((frame.match(/\[x\]/g) ?? []).length, 4);
+    assert.match(frame, /\[x\] 48k/);
+    assert.match(frame, /\[ \] 96k/);
+    assert.equal((frame.match(/\[x\]/g) ?? []).length, 3);
   } finally {
     unmount();
     rmSync(dataDir, { recursive: true, force: true });

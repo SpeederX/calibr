@@ -82,9 +82,11 @@ export type TargetWorkloadKind = (typeof TARGET_WORKLOAD_KIND_VALUES)[number];
 const PRIMARY_KV_PROFILE_VALUES = ["f16", "q8_0"] as const;
 export type PrimaryKvProfile = (typeof PRIMARY_KV_PROFILE_VALUES)[number];
 const GUIDED_TARGET_PROVENANCE = "guided-run-explicit";
+const GUIDED_RECOMMENDED_TARGET_PROVENANCE = "guided-run-recommended";
 const RECOMMENDATION_CATEGORY_VALUES = ["fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model"] as const;
 export type RecommendationCategory = (typeof RECOMMENDATION_CATEGORY_VALUES)[number];
 export type EvalFloorProfile = WinnerEvalFloorProfile;
+export const DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY: RecommendationCategory = "best-balanced-config";
 export const DEFAULT_EVAL_FLOOR_PROFILE: EvalFloorProfile = "chat";
 const DEFAULT_VRAM_WARNING_PCT = 10;
 const VRAM_WARNING_STEP = 5;
@@ -117,10 +119,10 @@ function workloadSweepLabel(mode: WorkloadSweep): string {
 
 function benchmarkScopeLabel(scope: BenchmarkScope): string {
   switch (scope) {
-    case "load-curves": return "baseline + prefill/KV load curves";
-    case "exhaustive": return "exhaustive (load curves + full speed curve)";
-    case "optimize-model": return "optimize one model (full target placement curve)";
-    case "compare-models": return "Compare models (shallow groups + target curves)";
+    case "load-curves": return "baseline + prefill/KV load tests";
+    case "exhaustive": return "exhaustive (load tests + complete speed scan)";
+    case "optimize-model": return "optimize one model (test all planned allocations)";
+    case "compare-models": return "Compare models (screen, then validate)";
     default: return "baseline (fast calibration only)";
   }
 }
@@ -130,9 +132,42 @@ export function evalFloorTps(profile: EvalFloorProfile): number {
 }
 
 export const RECOMMENDED_KV_EVIDENCE_SLACK_TOKENS = 1024;
+export const RECOMMENDED_VALIDATION_DEPTH_TOKENS = 32000;
+export const DEFAULT_CONTEXT_RESERVE_TOKENS = 512;
+export const DEFAULT_GENERATED_TOKENS = 128;
 
 export function recommendedMinimumObservedTokens(targetTokens: number): number {
   return Math.max(1, Math.trunc(targetTokens) - RECOMMENDED_KV_EVIDENCE_SLACK_TOKENS);
+}
+
+function finiteInteger(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : fallback;
+}
+
+export function maximumValidValidationDepthTokens(
+  contextTokens: number,
+  contextReserveTokens = DEFAULT_CONTEXT_RESERVE_TOKENS,
+  generatedTokens = DEFAULT_GENERATED_TOKENS,
+): number {
+  return Math.max(
+    0,
+    finiteInteger(contextTokens, 0)
+      - finiteInteger(contextReserveTokens, DEFAULT_CONTEXT_RESERVE_TOKENS)
+      - finiteInteger(generatedTokens, DEFAULT_GENERATED_TOKENS),
+  );
+}
+
+export function recommendedValidationDepthTokens(
+  contextTokens: number,
+  contextReserveTokens = DEFAULT_CONTEXT_RESERVE_TOKENS,
+  generatedTokens = DEFAULT_GENERATED_TOKENS,
+): number | null {
+  const maximum = maximumValidValidationDepthTokens(
+    contextTokens,
+    contextReserveTokens,
+    generatedTokens,
+  );
+  return maximum > 0 ? Math.min(RECOMMENDED_VALIDATION_DEPTH_TOKENS, maximum) : null;
 }
 
 export function targetContextFromSelection(
@@ -176,8 +211,23 @@ export interface GuidedOptimizeTarget {
   parallelism: number;
   workloadKind: TargetWorkloadKind;
   targetTokens: number;
+  targetTokensProvenance?: string;
   minimumObservedTokens: number;
+  minimumObservedTokensProvenance?: string;
   primaryKvProfile: PrimaryKvProfile;
+}
+
+export function recommendationCategoryForScope(
+  scope: BenchmarkScope,
+  current: RecommendationCategory | null,
+): RecommendationCategory | null {
+  if (scope === "compare-models") return "best-balanced-model";
+  if (scope === "optimize-model") {
+    return current && current !== "best-balanced-model"
+      ? current
+      : DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY;
+  }
+  return current === "best-balanced-model" ? null : current;
 }
 
 export function modelNameFromGgufFileName(fileName: string): string {
@@ -379,6 +429,24 @@ export function catalogModelNamesForCatalogIds(catalog: CatalogEntry[], catalogI
     .sort();
 }
 
+export function catalogModelValuesForScope(
+  catalog: CatalogEntry[],
+  presets: Record<string, Preset>,
+  scope: string,
+  catalogIds: string,
+  exactModel: boolean,
+): string[] {
+  if (!exactModel) {
+    return catalogIds
+      ? catalogModelNamesForCatalogIds(catalog, catalogIds)
+      : catalogModelNamesForScope(catalog, presets, scope);
+  }
+  const entries = catalogIds
+    ? filterCatalog(catalog, { catalogId: catalogIds })
+    : catalogEntriesForPresetScopes(catalog, presets, [scope]);
+  return catalogExactModelChoices(entries).map(choice => choice.value);
+}
+
 export function reconcileGuidedModelSelection(current: string | null, choices: string[]): string | null {
   if (current === null) return null;
   return choices.includes(current) ? current : null;
@@ -514,11 +582,13 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
       args.push("-ContextSizes", String(target.contextTokens));
       parts.push(`-ContextSizes ${target.contextTokens}`);
     } else {
+      const targetTokensProvenance = target.targetTokensProvenance ?? GUIDED_TARGET_PROVENANCE;
+      const minimumObservedTokensProvenance = target.minimumObservedTokensProvenance ?? GUIDED_TARGET_PROVENANCE;
       args.push("-TargetWorkloadKind", target.workloadKind);
       args.push("-TargetTokens", String(target.targetTokens));
-      args.push("-TargetTokensProvenance", GUIDED_TARGET_PROVENANCE);
+      args.push("-TargetTokensProvenance", targetTokensProvenance);
       args.push("-TargetMinimumObservedTokens", String(target.minimumObservedTokens));
-      args.push("-TargetMinimumObservedTokensProvenance", GUIDED_TARGET_PROVENANCE);
+      args.push("-TargetMinimumObservedTokensProvenance", minimumObservedTokensProvenance);
       parts.push(
         `-TargetWorkloadKind ${target.workloadKind}`,
         `-TargetTokens ${target.targetTokens}`,
@@ -599,7 +669,9 @@ export interface GuidedRunSession {
   targetParallelism?: number | null;
   targetWorkloadKind?: TargetWorkloadKind | null;
   targetTokens?: number | null;
+  targetTokensProvenance?: string | null;
   targetMinimumObservedTokens?: number | null;
+  targetMinimumObservedTokensProvenance?: string | null;
   targetPrimaryKvProfile?: PrimaryKvProfile | null;
   targetCustom?: boolean;
   runs?: number;
@@ -633,20 +705,20 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       ? "keep-all"
       : session?.downloadRetention ?? "cleanup",
   );
-  const [recommendationCategory, setRecommendationCategory] = useState<RecommendationCategory | null>(session?.recommendationCategory ?? null);
+  const [recommendationCategory, setRecommendationCategory] = useState<RecommendationCategory | null>(() =>
+    recommendationCategoryForScope(
+      session?.benchmarkScope ?? "baseline",
+      session?.recommendationCategory ?? null,
+    ));
   const [evalFloorProfile, setEvalFloorProfile] = useState<EvalFloorProfile>(
     session?.evalFloorProfile ?? DEFAULT_EVAL_FLOOR_PROFILE,
   );
-  const [targetContextTokens, setTargetContextTokens] = useState<number | null>(session?.targetContextTokens ?? null);
-  const [targetParallelism, setTargetParallelism] = useState<number | null>(session?.targetParallelism ?? 1);
-  const [targetWorkloadKind, setTargetWorkloadKind] = useState<TargetWorkloadKind | null>(session?.targetWorkloadKind ?? "kv-fill");
-  const [targetTokens, setTargetTokens] = useState<number | null>(session?.targetTokens ?? null);
-  const [targetMinimumObservedTokens, setTargetMinimumObservedTokens] = useState<number | null>(
-    session?.targetMinimumObservedTokens
-      ?? (session?.targetTokens ? recommendedMinimumObservedTokens(session.targetTokens) : null),
+  const targetContextReserveTokens = finiteInteger(
+    cfg?.planning?.workload_sweeps?.context_reserve_tokens,
+    DEFAULT_CONTEXT_RESERVE_TOKENS,
   );
-  const [targetPrimaryKvProfile, setTargetPrimaryKvProfile] = useState<PrimaryKvProfile | null>(session?.targetPrimaryKvProfile ?? "f16");
-  const [targetCustom, setTargetCustom] = useState<boolean>(session?.targetCustom ?? (
+  const targetGeneratedTokens = finiteInteger(cfg?.bench?.n_predict, DEFAULT_GENERATED_TOKENS);
+  const initialTargetCustom = session?.targetCustom ?? (
     (session?.targetParallelism ?? 1) !== 1
       || (session?.targetWorkloadKind ?? "kv-fill") !== "kv-fill"
       || (session?.targetPrimaryKvProfile ?? "f16") !== "f16"
@@ -655,7 +727,42 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         && session?.targetMinimumObservedTokens !== null
         && session?.targetMinimumObservedTokens !== undefined
         && session.targetMinimumObservedTokens !== recommendedMinimumObservedTokens(session.targetTokens))
-  ));
+  );
+  const initialRecommendedTargetTokens = session?.targetContextTokens === null
+    || session?.targetContextTokens === undefined
+    ? null
+    : recommendedValidationDepthTokens(
+        session.targetContextTokens,
+        targetContextReserveTokens,
+        targetGeneratedTokens,
+      );
+  const initialRecommendedOverride = !initialTargetCustom
+    && session?.targetTokensProvenance === GUIDED_TARGET_PROVENANCE
+    && session?.targetTokens !== null
+    && session?.targetTokens !== undefined;
+  const initialTargetTokens = initialTargetCustom || initialRecommendedOverride
+    ? session?.targetTokens ?? null
+    : initialRecommendedTargetTokens;
+  const [targetContextTokens, setTargetContextTokens] = useState<number | null>(session?.targetContextTokens ?? null);
+  const [targetParallelism, setTargetParallelism] = useState<number | null>(session?.targetParallelism ?? 1);
+  const [targetWorkloadKind, setTargetWorkloadKind] = useState<TargetWorkloadKind | null>(session?.targetWorkloadKind ?? "kv-fill");
+  const [targetTokens, setTargetTokens] = useState<number | null>(initialTargetTokens);
+  const [targetTokensProvenance, setTargetTokensProvenance] = useState<string>(
+    session?.targetTokensProvenance
+      ?? (initialTargetCustom ? GUIDED_TARGET_PROVENANCE : GUIDED_RECOMMENDED_TARGET_PROVENANCE),
+  );
+  const [targetMinimumObservedTokens, setTargetMinimumObservedTokens] = useState<number | null>(
+    initialTargetCustom || initialRecommendedOverride
+      ? session?.targetMinimumObservedTokens
+        ?? (initialTargetTokens ? recommendedMinimumObservedTokens(initialTargetTokens) : null)
+      : initialTargetTokens === null ? null : recommendedMinimumObservedTokens(initialTargetTokens),
+  );
+  const [targetMinimumObservedTokensProvenance, setTargetMinimumObservedTokensProvenance] = useState<string>(
+    session?.targetMinimumObservedTokensProvenance
+      ?? (initialTargetCustom ? GUIDED_TARGET_PROVENANCE : GUIDED_RECOMMENDED_TARGET_PROVENANCE),
+  );
+  const [targetPrimaryKvProfile, setTargetPrimaryKvProfile] = useState<PrimaryKvProfile | null>(session?.targetPrimaryKvProfile ?? "f16");
+  const [targetCustom, setTargetCustom] = useState<boolean>(initialTargetCustom);
   const [capabilityClassFilter, setCapabilityClassFilter] = useState<CapabilityClassFilter>(session?.capabilityClassFilter === "unknown" ? null : session?.capabilityClassFilter ?? null);
   const [targetNumberDraft, setTargetNumberDraft] = useState<string>("");
   const [selectionError, setSelectionError] = useState<string | null>(null);
@@ -886,7 +993,9 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         parallelism: targetParallelism,
         workloadKind: targetWorkloadKind,
         targetTokens,
+        targetTokensProvenance,
         minimumObservedTokens: targetMinimumObservedTokens,
+        minimumObservedTokensProvenance: targetMinimumObservedTokensProvenance,
         primaryKvProfile: targetPrimaryKvProfile,
       }
     : null;
@@ -894,14 +1003,19 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     ? "keep-all"
     : downloadRetention;
   const targetEvidenceLabel = targetWorkloadKind === "prefill"
-    ? "minimum prompt evidence"
-    : "minimum cached evidence";
+    ? "required prompt tokens"
+    : "required cached tokens";
   const targetMethodSummary = targetTokens === null || targetMinimumObservedTokens === null
     ? "kv-fill - parallel 1 - KV f16"
-    : `kv-fill - parallel 1 - KV f16 - cached evidence >= ${targetMinimumObservedTokens} tokens`;
+    : `kv-fill - parallel 1 - KV f16 - confirm >= ${targetMinimumObservedTokens} cached tokens`;
+  const targetSetupLabel = targetCustom
+    ? "Custom"
+    : targetTokensProvenance === GUIDED_TARGET_PROVENANCE
+      ? "Recommended (modified)"
+      : "Recommended";
   const targetedRetentionLabel = scopePolicy.compareModels
-    ? "keep selected models (required for target curves)"
-    : "keep selected model (required for target curve and launcher)";
+    ? "keep selected models (required for validation)"
+    : "keep selected model (required for validation and launcher)";
 
   const rows = [
     { kind: "llama"    as const, label: `llama.cpp:       ${llamaLabel}`, disabled: llamaConfigured },
@@ -911,7 +1025,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     { kind: "model"    as const, label: `model:           ${selectedModelChoice?.label ?? (fetchCatalog ? "all in scope" : "all local models")}`, disabled: scopePolicy.compareModels },
     { kind: "scope"    as const, label: `benchmark scope: ${benchmarkScopeLabel(benchmarkScope)}` },
     ...(targetedScope ? [
-      { kind: "targetSetup" as const, label: `target setup:    ${targetCustom ? "Custom" : "Recommended"}`, indent: 2 },
+      { kind: "targetSetup" as const, label: `target setup:    ${targetSetupLabel}`, indent: 2 },
       { kind: "targetContext" as const, label: `context capacity: ${targetContextCapacityLabel(targetContextTokens, selectedTargetContextOptions)}`, indent: 4 },
       { kind: "targetTokens" as const, label: `validation depth: ${targetTokens ?? "<choose>"} tokens`, indent: 4 },
       ...(targetCustom ? [
@@ -990,9 +1104,9 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
           parallelismProvenance: GUIDED_TARGET_PROVENANCE,
           workloadKind: optimizeTarget.workloadKind,
           targetTokens: optimizeTarget.targetTokens,
-          targetTokensProvenance: GUIDED_TARGET_PROVENANCE,
+          targetTokensProvenance: optimizeTarget.targetTokensProvenance ?? GUIDED_TARGET_PROVENANCE,
           minimumObservedTokens: optimizeTarget.minimumObservedTokens,
-          minimumObservedTokensProvenance: GUIDED_TARGET_PROVENANCE,
+          minimumObservedTokensProvenance: optimizeTarget.minimumObservedTokensProvenance ?? GUIDED_TARGET_PROVENANCE,
           primaryKvProfile: optimizeTarget.primaryKvProfile,
           primaryKvProfileProvenance: GUIDED_TARGET_PROVENANCE,
         } : null,
@@ -1146,9 +1260,13 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         ? ""
         : catalogIdsForPresetScopes(catalog, presets, nextScopes);
     const nextPreset = nextCustomIds ? "all" : (nextScopes[0] ?? "all");
-    const nextModels = nextCustomIds
-      ? catalogModelNamesForCatalogIds(catalog, nextCustomIds)
-      : catalogModelNamesForScope(catalog, presets, nextPreset);
+    const nextModels = catalogModelValuesForScope(
+      catalog,
+      presets,
+      nextPreset,
+      nextCustomIds,
+      scopePolicy.optimizeModel,
+    );
     const nextModel = model && nextModels.includes(model) ? model : null;
 
     setCurrentPresetName(nextPreset);
@@ -1173,7 +1291,13 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       : direction > 0
         ? next(presetCycleNames, currentPreset)
         : previous(presetCycleNames, currentPreset);
-    const nextModels = catalogModelNamesForScope(catalog, presets, nextPreset);
+    const nextModels = catalogModelValuesForScope(
+      catalog,
+      presets,
+      nextPreset,
+      "",
+      scopePolicy.optimizeModel,
+    );
     const nextModel = model && nextModels.includes(model) ? model : null;
 
     setCurrentPresetName(nextPreset);
@@ -1201,22 +1325,64 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     setPhase({ kind: "targetNumberInput", field });
   };
 
+  const applyTargetContext = (value: number): Partial<GuidedRunSession> => {
+    setTargetContextTokens(value);
+    if (targetCustom) return { targetContextTokens: value };
+
+    const recommendedTarget = recommendedValidationDepthTokens(
+      value,
+      targetContextReserveTokens,
+      targetGeneratedTokens,
+    );
+    const recommendedMinimum = recommendedTarget === null
+      ? null
+      : recommendedMinimumObservedTokens(recommendedTarget);
+    setTargetTokens(recommendedTarget);
+    setTargetTokensProvenance(GUIDED_RECOMMENDED_TARGET_PROVENANCE);
+    setTargetMinimumObservedTokens(recommendedMinimum);
+    setTargetMinimumObservedTokensProvenance(GUIDED_RECOMMENDED_TARGET_PROVENANCE);
+    return {
+      targetContextTokens: value,
+      targetTokens: recommendedTarget,
+      targetTokensProvenance: GUIDED_RECOMMENDED_TARGET_PROVENANCE,
+      targetMinimumObservedTokens: recommendedMinimum,
+      targetMinimumObservedTokensProvenance: GUIDED_RECOMMENDED_TARGET_PROVENANCE,
+    };
+  };
+
   const saveTargetNumber = (field: TargetNumberField, value: number) => {
     const recommendedMinimum = field === "targetTokens" && !targetCustom
       ? recommendedMinimumObservedTokens(value)
       : null;
-    if (field === "contextTokens") setTargetContextTokens(value);
+    let contextPatch: Partial<GuidedRunSession> = {};
+    if (field === "contextTokens") contextPatch = applyTargetContext(value);
     else if (field === "parallelism") setTargetParallelism(value);
     else if (field === "targetTokens") {
       setTargetTokens(value);
-      if (recommendedMinimum !== null) setTargetMinimumObservedTokens(recommendedMinimum);
-    } else setTargetMinimumObservedTokens(value);
+      setTargetTokensProvenance(GUIDED_TARGET_PROVENANCE);
+      if (recommendedMinimum !== null) {
+        setTargetMinimumObservedTokens(recommendedMinimum);
+        setTargetMinimumObservedTokensProvenance(GUIDED_TARGET_PROVENANCE);
+      }
+    } else {
+      setTargetMinimumObservedTokens(value);
+      setTargetMinimumObservedTokensProvenance(GUIDED_TARGET_PROVENANCE);
+    }
     onSessionChange?.({
-      ...(field === "contextTokens" ? { targetContextTokens: value } : {}),
+      ...contextPatch,
       ...(field === "parallelism" ? { targetParallelism: value } : {}),
-      ...(field === "targetTokens" ? { targetTokens: value } : {}),
-      ...(field === "minimumObservedTokens" ? { targetMinimumObservedTokens: value } : {}),
-      ...(recommendedMinimum !== null ? { targetMinimumObservedTokens: recommendedMinimum } : {}),
+      ...(field === "targetTokens" ? {
+        targetTokens: value,
+        targetTokensProvenance: GUIDED_TARGET_PROVENANCE,
+      } : {}),
+      ...(field === "minimumObservedTokens" ? {
+        targetMinimumObservedTokens: value,
+        targetMinimumObservedTokensProvenance: GUIDED_TARGET_PROVENANCE,
+      } : {}),
+      ...(recommendedMinimum !== null ? {
+        targetMinimumObservedTokens: recommendedMinimum,
+        targetMinimumObservedTokensProvenance: GUIDED_TARGET_PROVENANCE,
+      } : {}),
     });
     setSelectionError(null);
     setPhase({ kind: "form" });
@@ -1247,8 +1413,16 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         setSelectionError("Minimum observed tokens cannot exceed target tokens.");
         return;
       }
-      if (optimizeTarget.targetTokens >= optimizeTarget.contextTokens) {
-        setSelectionError("Target tokens must be lower than the configured target context.");
+      const maximumValidationDepth = maximumValidValidationDepthTokens(
+        optimizeTarget.contextTokens,
+        targetContextReserveTokens,
+        targetGeneratedTokens,
+      );
+      if (optimizeTarget.targetTokens > maximumValidationDepth) {
+        setSelectionError(
+          `Validation depth cannot exceed ${maximumValidationDepth} tokens for this context `
+          + `(${targetContextReserveTokens} reserved + ${targetGeneratedTokens} generated).`,
+        );
         return;
       }
     }
@@ -1397,9 +1571,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         const nextScope = next(BENCHMARK_SCOPE_VALUES, benchmarkScope);
         const nextPolicy = policyForBenchmarkScope(nextScope);
         const nextTargeted = nextPolicy.optimizeModel || nextPolicy.compareModels;
-        const nextCategory = nextPolicy.compareModels
-          ? "best-balanced-model" as const
-          : recommendationCategory === "best-balanced-model" ? null : recommendationCategory;
+        const nextCategory = recommendationCategoryForScope(nextScope, recommendationCategory);
         setBenchmarkScope(nextScope);
         setRecommendationCategory(nextCategory);
         if (nextPolicy.compareModels && model !== null) setModel(null);
@@ -1421,17 +1593,32 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         if (nextCustom) {
           onSessionChange?.({ targetCustom: true });
         } else {
-          const minimum = targetTokens === null ? null : recommendedMinimumObservedTokens(targetTokens);
+          const recommendedTarget = targetContextTokens === null
+            ? null
+            : recommendedValidationDepthTokens(
+                targetContextTokens,
+                targetContextReserveTokens,
+                targetGeneratedTokens,
+              );
+          const minimum = recommendedTarget === null
+            ? null
+            : recommendedMinimumObservedTokens(recommendedTarget);
           setTargetParallelism(1);
           setTargetWorkloadKind("kv-fill");
           setTargetPrimaryKvProfile("f16");
+          setTargetTokens(recommendedTarget);
+          setTargetTokensProvenance(GUIDED_RECOMMENDED_TARGET_PROVENANCE);
           setTargetMinimumObservedTokens(minimum);
+          setTargetMinimumObservedTokensProvenance(GUIDED_RECOMMENDED_TARGET_PROVENANCE);
           onSessionChange?.({
             targetCustom: false,
             targetParallelism: 1,
             targetWorkloadKind: "kv-fill",
             targetPrimaryKvProfile: "f16",
+            targetTokens: recommendedTarget,
+            targetTokensProvenance: GUIDED_RECOMMENDED_TARGET_PROVENANCE,
             targetMinimumObservedTokens: minimum,
+            targetMinimumObservedTokensProvenance: GUIDED_RECOMMENDED_TARGET_PROVENANCE,
           });
         }
         setSelectionError(null);
@@ -2056,6 +2243,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
           singleContext
           initialContext={targetContextTokens}
           initialContextSizes={customCtxSizes}
+          contextOptions={configuredTargetContextOptions}
           modelChoices={localCustomScopeChoices}
           initialSelectedValues={customModelPaths ?? []}
           allowSavePreset={false}
@@ -2063,10 +2251,12 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
           onSubmitValues={(modelPaths, ctxSizes) => {
             const selectedContexts = ctxSizes && ctxSizes.length > 0 ? ctxSizes : null;
             const derivedTargetContext = targetContextFromSelection(selectedContexts, true);
+            const targetPatch = derivedTargetContext === null
+              ? {}
+              : applyTargetContext(derivedTargetContext);
             setCustomModelPaths(modelPaths);
             setCustomIds("");
             setCustomCtxSizes(selectedContexts);
-            if (derivedTargetContext !== null) setTargetContextTokens(derivedTargetContext);
             setSelectedScopeNames([]);
             setCurrentPresetName("all");
             onSessionChange?.({
@@ -2074,7 +2264,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
               customIds: "",
               customModelPaths: modelPaths,
               customCtxSizes: selectedContexts,
-              ...(derivedTargetContext !== null ? { targetContextTokens: derivedTargetContext } : {}),
+              ...targetPatch,
             });
             setPhase({ kind: "form" });
           }}
@@ -2088,13 +2278,16 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         initialContext={targetContextTokens}
         initialCatalogIds={customIds.split(",").map(id => id.trim()).filter(Boolean)}
         initialContextSizes={customCtxSizes}
+        contextOptions={configuredTargetContextOptions}
         onSubmit={(idList, ctxSizes) => {
           const selectedContexts = ctxSizes && ctxSizes.length > 0 ? ctxSizes : null;
           const derivedTargetContext = targetContextFromSelection(selectedContexts, targetedScope);
+          const targetPatch = derivedTargetContext === null
+            ? {}
+            : applyTargetContext(derivedTargetContext);
           setCustomIds(idList);
           setCustomModelPaths(null);
           setCustomCtxSizes(selectedContexts);
-          if (derivedTargetContext !== null) setTargetContextTokens(derivedTargetContext);
           setSelectedScopeNames([]);
           setCurrentPresetName("all");
           onSessionChange?.({
@@ -2102,7 +2295,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
             customIds: idList,
             customModelPaths: null,
             customCtxSizes: selectedContexts,
-            ...(derivedTargetContext !== null ? { targetContextTokens: derivedTargetContext } : {}),
+            ...targetPatch,
           });
           setPhase({ kind: "form" });
         }}

@@ -64,7 +64,7 @@ The boundary groups models; it does not score or order models inside a class.
 Recommendation linkage is explicit:
 
 ```text
-run_config_id = stable baseline placement identifier
+run_config_id = stable baseline run-config identifier
 workload_id   = baseline | prefill:<target_tokens> | kv-fill:<target_tokens>
 ```
 
@@ -92,20 +92,31 @@ provenance. For prefill this gates `workload_prompt_tokens`; for KV-fill it
 gates `kv_fill_cached_tokens`. The policy supplies no implicit tolerance.
 
 Guided target setup offers one of two input modes. `Recommended` maps the
-user-selected validation depth to this explicit contract:
+selected context capacity to this explicit contract:
 
 ```text
+maximumValidationDepthTokens =
+  contextCapacityTokens - contextReserveTokens - generatedTokens
+validationDepthTokens =
+  min(32000, maximumValidationDepthTokens)
 workload_id           = kv-fill:<validation_depth_tokens>
 parallelism           = 1
 primaryKvProfile      = f16
 minimumObservedTokens = max(1, validation_depth_tokens - 1024)
 ```
 
-All values are absolute token counts or exact run settings and remain in the
-target provenance. The 1024-token difference is the preset's planned evidence
-boundary, not a tolerance added by the winner policy. `Custom` records the
-user-selected workload, parallelism, primary KV, and minimum observed tokens
-instead.
+The default context reserve is 512 tokens and the default generated-token
+budget is 128; Guided Run reads their active configured values before deriving
+the maximum. Validation depth is therefore 32,000 tokens when it fits and is
+scaled down for smaller contexts. All values are absolute token counts or exact
+run settings and remain in the target provenance. Auto-derived validation and
+minimum evidence use `guided-run-recommended`; editing validation depth changes
+their provenance to `guided-run-explicit`. The 1024-token difference is the
+preset's planned evidence boundary, not a tolerance added by the winner policy.
+`Custom` also records the user-selected workload, parallelism, primary KV, and
+minimum observed tokens independently. When
+`contextCapacityTokens <= contextReserveTokens + generatedTokens`, no positive
+validation depth exists and the targeted run is invalid.
 
 Diagnostic benchmark scopes (`baseline`, `load-curves`, and `exhaustive`) do
 not request a canonical recommendation. Their report contract is:
@@ -186,15 +197,19 @@ one group's `no-winner` does not invalidate another group's result. Guided
 shallow capability or exact-identity evidence, or any failed or uncapturable
 deep stage, prevents final Layer 2 input and decision publication.
 
-All categories require every structurally eligible placement to carry every
+All categories require every structurally eligible run config to carry every
 required target workload. Anchor-only diagnostics do not satisfy full
-placement coverage. Missing coverage returns `no-winner`; failed workloads
+run-config coverage. Missing coverage returns `no-winner`; failed workloads
 propagate as evidence and cannot disappear during aggregation.
 
 For `right-sized`, exact total GGUF parameters define cross-model capability
-order. KV profile and target eval break placement ties only within the same
+order. KV profile and target eval break run-config ties only within the same
 model. Equal exact totals across different models return
 `ambiguous_top_candidates` rather than applying a cross-model quality proxy.
+Guided `optimize-model` preselects `best-balanced-config` and may be changed to
+`right-sized`, but it accepts one exact model, so only the within-model
+tie-breaks are reachable there. Guided `compare-models` uses
+`best-balanced-model`; it does not expose cross-model `right-sized` in V1.
 
 `best-balanced-config` is experimental and conservative. After target
 eligibility and absolute constraints are applied, it compares exact observed
@@ -223,13 +238,13 @@ union of those local frontiers and applies the same exact axes and dominance
 rule. A class emits `winner_model_selected` only when its final frontier belongs
 to one model; otherwise `ambiguous_model_tradeoff` retains the measured model
 alternatives. The policy never uses exact parameter totals to rank models inside
-the class. Incomplete placement coverage or balanced evidence blocks the class,
+the class. Incomplete run-config coverage or balanced evidence blocks the class,
 different primary KV identities return `target_identity_mismatch`, and any
 eligible f16/bf16 or q8 point in the class suppresses Q4 rescue points. An
 optional capability-class filter changes only which groups are evaluated.
 
 Balanced baseline/target identity requires the same present model path, KV
-identity, GPU-layer placement, and `n-cpu-moe` placement. The policy also
+identity, GPU-layer setting, and `n-cpu-moe` setting. The policy also
 requires one model and target scope across the compared candidates.
 
 A persisted configuration decision carries `session.bench_session_id` and
@@ -514,17 +529,17 @@ network read.
 The baseline row remains the launch payload; prefill and KV-fill rows never
 replace it. A baseline candidate becomes policy-eligible only when every
 required linked target workload is present and successful across the complete
-placement surface. Current diagnostic curves are attached to the largest valid
+run-config surface. Current diagnostic curves are attached to the largest valid
 context config for the model. Default targets are context-relative: one small prefill micro target
 plus 25/50/75/90% of the selected context for prefill, and the same ratios for
 KV-fill. Targets that collide with the context reserve or generated-token
 budget are dropped.
 
 `optimize-model` is distinct from those diagnostic curves. It accepts one exact
-model path/variant and one explicit prefill or KV-fill target. Every placement
-has exactly one baseline plus one target row, so `P` placements produce `2P`
-primary rows. The complete surface is executed fresh with full telemetry and
-without adaptive placement pruning. Target rows remain linked evidence for the
+model path/variant and one explicit prefill or KV-fill target. Every planned
+run config has exactly one baseline plus one target row, so `R` run configs
+produce `2R` primary rows. The complete surface is executed fresh with full
+telemetry and without adaptive run-config pruning. Target rows remain linked evidence for the
 baseline launch payload; they are not independent launchers.
 
 ### Prefill workload
@@ -553,9 +568,14 @@ kv_fill_cached_tokens = measured request timings.cache_n
 ```
 
 This field is the confirmation signal: it reports how much of the prepared
-prefix llama-server actually reused. `kv_fill_ms` is the unscored preparation
-request; official throughput and latency still come from the following measured
-stream. A KV-fill whose `kv_fill_cached_tokens` is missing or below the
+prefix llama-server actually reused. `kv_fill_ms` is the client-observed
+duration of the preparation request. It is not an official throughput metric,
+but Best-balanced uses its absolute duration as the KV-fill preparation-cost
+axis. Official `prompt_tps`, `eval_tps`, and latency still come from the
+following measured stream. Because that stream reuses the cached prefix, its
+`prompt_n` and `prompt_tps` describe only prompt work not served from cache;
+they do not describe throughput for filling the full target depth. A KV-fill
+whose `kv_fill_cached_tokens` is missing or below the
 target's explicit absolute `minimumObservedTokens` is unconfirmed and cannot
 satisfy required winner coverage. V1 does not invent a target-versus-cache
 tolerance: the target definition must provide the minimum and provenance, and
@@ -610,7 +630,7 @@ policy input. Either that primary baseline or its identity-matched required
 target row must carry direct `load_oom` or `cuda_kv_cache_oom` evidence. Rescue
 and source must match model, exact total GGUF parameters, model path, context,
 parallelism, and requested GPU layers;
-requested `n-cpu-moe` placement must also match when that axis is present;
+requested `n-cpu-moe` setting must also match when that axis is present;
 the source KV profile must rank above the rescue profile. Ambiguous, missing,
 unlinked, differently placed, or lower-quality sources do not authorize a
 rescue winner. If an eligible f16/bf16 or q8 primary remains available,

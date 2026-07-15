@@ -81,6 +81,56 @@ function New-ReportPublicationTempPath {
     return (Join-Path $Directory (".calibr-{0}-{1}.tmp" -f $Label, ([Guid]::NewGuid().ToString('N'))))
 }
 
+function Resolve-GuidedDecisionOutputPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $comparison = if ($env:OS -eq 'Windows_NT') {
+        [System.StringComparison]::OrdinalIgnoreCase
+    } else {
+        [System.StringComparison]::Ordinal
+    }
+    foreach ($canonicalPath in @($CALIBR_RECOMMENDATION, $CALIBR_REPORT, $CALIBR_REPORT_V2)) {
+        if ($canonicalPath -and $fullPath.Equals([System.IO.Path]::GetFullPath($canonicalPath), $comparison)) {
+            throw '-GuidedDecisionOutputPath cannot replace a canonical report artifact.'
+        }
+    }
+    if ($CALIBR_BATS_DIR) {
+        $separator = [System.IO.Path]::DirectorySeparatorChar
+        $batsRoot = [System.IO.Path]::GetFullPath($CALIBR_BATS_DIR).TrimEnd(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        ) + $separator
+        if ($fullPath.StartsWith($batsRoot, $comparison)) {
+            throw '-GuidedDecisionOutputPath cannot write inside the launcher directory.'
+        }
+    }
+    return $fullPath
+}
+
+function Write-GuidedDecisionOutput {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Json
+    )
+
+    $destination = Resolve-GuidedDecisionOutputPath -Path $Path
+    $directory = [System.IO.Path]::GetDirectoryName($destination)
+    if (-not $directory) {
+        throw '-GuidedDecisionOutputPath must include a parent directory.'
+    }
+    New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null
+    $temporary = New-ReportPublicationTempPath -Directory $directory -Label 'guided-decision'
+    try {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($temporary, $Json, $utf8NoBom)
+        Install-StagedReportArtifact -StagedPath $temporary -DestinationPath $destination
+    } finally {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    }
+    return $destination
+}
+
 function Get-UniqueReportArchivePath {
     param(
         [Parameter(Mandatory)][string]$ReportPath,
@@ -361,6 +411,14 @@ function Invoke-TsReportPayload {
         [AllowNull()]$guidedWinnerPolicyInput = $null,
         [AllowNull()]$guidedLayer2PolicyInput = $null
     )
+    # A Layer 2 decision links several exact benchmark sessions through its
+    # candidate rows. Attributing it to the chronologically latest deep stage
+    # would make that model look like the provenance owner of the campaign.
+    if ($null -ne $guidedLayer2PolicyInput) {
+        $benchSessionId = ''
+        $benchSessionStartedAt = ''
+        $recommendationSessionMode = 'guided-inventory'
+    }
     $script = Resolve-TsResultCoreScript
     if (-not $script) { return $null }
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
@@ -485,8 +543,18 @@ function Invoke-Report {
         [AllowNull()]$GuidedLayer2PolicyInput = $null,
         [string]$GuidedLayer2PolicyInputPath = "",
         [string]$ExpectedBenchSessionId = "",
-        [string]$ExpectedBenchSessionStartedAt = ""
+        [string]$ExpectedBenchSessionStartedAt = '',
+        [string]$GuidedDecisionOutputPath = ''
     )
+    if ($GuidedDecisionOutputPath -and $null -eq $GuidedWinnerPolicyInput) {
+        throw '-GuidedDecisionOutputPath requires an explicit GuidedWinnerPolicyInput.'
+    }
+    if ($GuidedDecisionOutputPath -and ($GuidedLayer2PolicyInputPath -or $null -ne $GuidedLayer2PolicyInput)) {
+        throw '-GuidedDecisionOutputPath is only valid for a single-model guided decision.'
+    }
+    if ($GuidedDecisionOutputPath) {
+        $GuidedDecisionOutputPath = Resolve-GuidedDecisionOutputPath -Path $GuidedDecisionOutputPath
+    }
     if ($GuidedLayer2PolicyInputPath -and $null -ne $GuidedLayer2PolicyInput) {
         throw 'Pass GuidedLayer2PolicyInput or GuidedLayer2PolicyInputPath, not both.'
     }
@@ -500,7 +568,11 @@ function Invoke-Report {
     }
 
     $cfg = Get-Config
-    Write-Host "=== report ===" -ForegroundColor Cyan
+    if ($GuidedDecisionOutputPath) {
+        Write-Host '=== recommendation decision ===' -ForegroundColor Cyan
+    } else {
+        Write-Host '=== report ===' -ForegroundColor Cyan
+    }
 
     $results = New-Object System.Collections.ArrayList
     Get-ChildItem $CALIBR_RESULTS_DIR -Filter "*.json" | Sort-Object Name | ForEach-Object {
@@ -638,6 +710,12 @@ function Invoke-Report {
     }
 
     $policyDecision = $reportPayload.policyDecision
+    if ($GuidedDecisionOutputPath) {
+        $policyJson = $policyDecision | ConvertTo-Json -Depth 20 -Compress
+        $decisionPath = Write-GuidedDecisionOutput -Path $GuidedDecisionOutputPath -Json $policyJson
+        Write-Host ('Decision output: {0}' -f $decisionPath) -ForegroundColor Green
+        return
+    }
     $decisionCategory = if ($policyDecision -and $policyDecision.category) {
         [string]$policyDecision.category
     } else {
@@ -798,5 +876,3 @@ function Invoke-Report {
     Write-Host "Report: $CALIBR_REPORT" -ForegroundColor Green
     Write-Host "Report V2: $CALIBR_REPORT_V2" -ForegroundColor Green
 }
-
-
