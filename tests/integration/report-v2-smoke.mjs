@@ -87,6 +87,13 @@ assert.match(measuredHtml, /id="measured-filter"/i);
 assert.match(measuredHtml, /data-sort-key="eval"/i);
 assert.match(measuredHtml, /data-column-toggle/i);
 assert.match(measuredHtml, /Visible columns/i);
+const hardwareHtml = elements.get("hardware-content").innerHTML;
+const reportStatusHtml = elements.get("report-status").innerHTML;
+assert.match(hardwareHtml, /Test GPU/i);
+assert.match(hardwareHtml, /8 GiB/i);
+assert.match(hardwareHtml, /24 GiB/i);
+assert.match(hardwareHtml, /class="hardware-list"/i);
+assert.match(reportStatusHtml, /Review alternatives/i);
 function renderV2(policyInput, dataInput, winnersInput = []) {
   const elements = new Map();
   const document = {

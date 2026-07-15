@@ -46,6 +46,37 @@ Describe "canonical report winner policy" {
         Assert-True ($single.StartsWith('['))
     }
 
+    It "keeps full history in V1 and emits the compact snapshot only in V2" {
+        Assert-True ($reportSource.Contains('$resJson = ConvertTo-ReportInlineJson -Json (ConvertTo-Json -InputObject @($reportPayload.rows)'))
+        Assert-True ($reportSource.Contains('$resJsonV2 = ConvertTo-ReportInlineJson -Json (ConvertTo-Json -InputObject $reportV2Rows'))
+        Assert-True ($reportSource.Contains('$policyJsonV2 = ConvertTo-ReportInlineJson -Json ($reportV2PolicyDecision'))
+        Assert-True ($reportSource -match '\$html = \$html\.Replace\("%%NOW%%", \$now\).*"%%DATA%%", \$resJson')
+        Assert-True ($reportSource -match '\$htmlV2 = \$htmlV2\.Replace\("%%NOW%%", \$now\).*"%%DATA%%", \$resJsonV2')
+    }
+
+    It "escapes inline script terminators without changing the JSON value" {
+        $raw = '{"model":"</script><script>alert(1)</script>&"}'
+        $safe = ConvertTo-ReportInlineJson -Json $raw
+        Assert-False ($safe.Contains('</script>'))
+        Assert-True ($safe.Contains('\u003c/script\u003e'))
+        Assert-True ($safe.Contains('\u0026'))
+        $roundTrip = $safe | ConvertFrom-Json
+        Assert-Equal '</script><script>alert(1)</script>&' $roundTrip.model
+    }
+
+    It "escapes every JSON payload before inserting it into either report" {
+        foreach ($assignment in @(
+            '$resJson = ConvertTo-ReportInlineJson',
+            '$cfgJson = ConvertTo-ReportInlineJson',
+            '$policyJson = ConvertTo-ReportInlineJson',
+            '$resJsonV2 = ConvertTo-ReportInlineJson',
+            '$policyJsonV2 = ConvertTo-ReportInlineJson',
+            '$winJson = ConvertTo-ReportInlineJson'
+        )) {
+            Assert-True ($reportSource.Contains($assignment)) "missing safe inline JSON assignment: $assignment"
+        }
+    }
+
     It "accepts only one complete latest-session ID" {
         $started = "2026-07-14T10:00:00.000Z"
         $consistent = Get-LatestReportSession @(

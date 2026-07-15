@@ -10,5 +10,9 @@ These notes describe the current product surface:
 - `report-experience.md` — historical HTML-report redesign rationale. Current
   recommendation behavior is defined by the canonical product contracts.
 
+- `mockv2.png` and `mockv2-white.png` - current dashboard layout references
+  for navigation, hardware context, and information density. They are visual
+  direction only; labels and claims must remain grounded in emitted data.
+
 The interactive TypeScript CLI is the user journey. PowerShell stage commands
 are implementation and maintenance surfaces, not a second primary workflow.

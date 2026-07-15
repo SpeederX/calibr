@@ -16,6 +16,35 @@ Describe "report V2 decision-first surface" {
         Assert-True ($template -match 'precomputed by the canonical TypeScript policy')
     }
 
+    It "ships a dark accessible screen theme with a light print contract" {
+        Assert-True ($template -match 'color-scheme:dark')
+        Assert-True ($template -match 'background:var\(--paper\)')
+        Assert-True ($template -match '@media \(prefers-reduced-motion:reduce\)')
+        Assert-True ($template -match '@media print')
+        Assert-True ($template -match 'color-scheme:light')
+        Assert-True ($template -match '\.help::after \{ position:fixed; inset:auto 16px 16px;')
+    }
+
+    It "renders the report as a real dashboard shell without fake application routes" {
+        Assert-True ($template -match 'class="app-shell"')
+        Assert-True ($template -match 'class="sidebar"')
+        Assert-True ($template -match 'id="hardware-content"')
+        Assert-True ($template -match 'id="report-status"')
+        Assert-True ($template -match 'id="main-content"')
+        Assert-Equal 6 ([regex]::Matches($template, '<a[^>]+data-report-nav').Count)
+        foreach ($label in @('Overview','Recommendations','Validation','Compare','Measurements','Run details')) {
+            Assert-True ($template.Contains('>' + $label + '</a>')) "missing dashboard navigation label $label"
+        }
+        Assert-False ($template -match '>Guided run</a>|>Models</a>|>Settings</a>')
+        Assert-True ($template -match 'function renderReportChrome')
+        Assert-True ($template -match 'class="hardware-list"')
+        Assert-True ($template -match 'aria-current')
+        Assert-True ($template -match 'syncActiveFromViewport')
+        Assert-True ($template -match 'addEventListener\("scrollend"')
+        Assert-True ($template -match '<button class=\\?"help')
+        Assert-False ($template -match 'role=\\?"img\\?" aria-label=\\?"[^"]*data-tip')
+    }
+
     It "uses accessible decision sections and keeps technical identifiers in details" {
         Assert-True ($template -match 'id="summary"')
         Assert-True ($template -match 'id="decision"')
@@ -109,6 +138,10 @@ Describe "report V2 decision-first surface" {
         Assert-True ($reportSource -match 'Report V2:')
         Assert-True ($reportSource -match '\$isLayer2Decision')
         Assert-True ($reportSource -match 'Write-Layer2ReportSummary -PolicyDecision')
+        Assert-True ($reportSource -match '\$reportPayload\.reportV2Rows')
+        Assert-True ($reportSource -match '\$reportPayload\.reportV2PolicyDecision')
+        Assert-True ($reportSource -match '\$resJsonV2')
+        Assert-True ($reportSource -match '\$policyJsonV2')
         Assert-True (
             $reportSource.IndexOf('if ($isLayer2Decision)') -lt
             $reportSource.IndexOf('elseif ($policyDecision -and $policyDecision.status -eq ''winner''')

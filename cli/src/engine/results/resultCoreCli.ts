@@ -185,6 +185,118 @@ function reportPolicyDecision(payload: ResultCorePayload): Record<string, unknow
   return { ...decision, session: recommendationSession(payload) };
 }
 
+function reportRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function reportString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function reportRowReferenceKey(row: Record<string, unknown>): string | null {
+  const id = reportString(row.id);
+  if (!id) return null;
+  return [
+    id,
+    reportString(row.bench_session_id),
+    reportString(row.bench_session_started_at),
+  ].join("\u001f");
+}
+
+function isLayer2ReportDecision(policy: Record<string, unknown>): boolean {
+  return policy.category === "best-balanced-model"
+    && policy.grouping === "capability-class"
+    && Array.isArray(policy.groups);
+}
+
+function linkedLayer2ReportRows(policy: Record<string, unknown>): Set<string> | null {
+  if (!isLayer2ReportDecision(policy)) return null;
+  const references = new Set<string>();
+  for (const groupValue of policy.groups as unknown[]) {
+    const group = reportRecord(groupValue);
+    const modelFrontiers = Array.isArray(group?.modelFrontiers) ? group.modelFrontiers : [];
+    for (const modelValue of modelFrontiers) {
+      const model = reportRecord(modelValue);
+      const localDecision = reportRecord(model?.localDecision);
+      const candidates = Array.isArray(localDecision?.candidates) ? localDecision.candidates : [];
+      for (const candidateValue of candidates) {
+        const candidate = reportRecord(candidateValue);
+        const inventory = reportRecord(candidate?.candidate);
+        const addRow = (value: unknown): void => {
+          const row = reportRecord(value);
+          if (!row) return;
+          const key = reportRowReferenceKey(row);
+          if (key) references.add(key);
+        };
+        addRow(inventory?.baseline);
+        const observedWorkloads = Array.isArray(candidate?.workloads) ? candidate.workloads : [];
+        for (const workloadValue of observedWorkloads) {
+          addRow(reportRecord(workloadValue)?.result);
+        }
+        const inventoryWorkloads = reportRecord(inventory?.workloads);
+        for (const workload of Object.values(inventoryWorkloads ?? {})) addRow(workload);
+      }
+    }
+  }
+  return references;
+}
+
+export function selectReportV2Rows(
+  rows: ReadonlyArray<Record<string, unknown>>,
+  policy: Record<string, unknown>,
+): Array<Record<string, unknown>> {
+  const layer2References = linkedLayer2ReportRows(policy);
+  let selected: Array<Record<string, unknown>>;
+  if (layer2References) {
+    selected = rows.filter((row) => {
+      const key = reportRowReferenceKey(row);
+      return key !== null && layer2References.has(key);
+    });
+  } else {
+    const session = reportRecord(policy.session) ?? {};
+    const sessionId = reportString(session.bench_session_id);
+    const startedAt = reportString(session.bench_session_started_at);
+    if (sessionId || startedAt) {
+      selected = rows.filter((row) =>
+        (!sessionId || reportString(row.bench_session_id) === sessionId)
+        && (!startedAt || reportString(row.bench_session_started_at) === startedAt));
+    } else {
+      const starts = rows
+        .map((row) => reportString(row.bench_session_started_at))
+        .filter(Boolean)
+        .sort();
+      const latest = starts.at(-1);
+      selected = latest
+        ? rows.filter((row) => reportString(row.bench_session_started_at) === latest)
+        : [...rows];
+    }
+  }
+  return selected.map((row) => {
+    const compact = { ...row };
+    delete compact.runs;
+    delete compact.telemetry;
+    return compact;
+  });
+}
+
+function compactReportV2Value(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(compactReportV2Value);
+  const record = reportRecord(value);
+  if (!record) return value;
+  const compact: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(record)) {
+    if (key === "runs" || key === "telemetry") continue;
+    compact[key] = compactReportV2Value(nested);
+  }
+  return compact;
+}
+
+export function compactReportV2Policy(policy: Record<string, unknown>): Record<string, unknown> {
+  return compactReportV2Value(policy) as Record<string, unknown>;
+}
+
 function readStdin(): Promise<string> {
   return new Promise((resolve) => {
     let data = "";
@@ -293,7 +405,9 @@ export function handleResultCorePayload(payload: ResultCorePayload): Record<stri
     const hardware = cfg.hardware && typeof cfg.hardware === "object"
       ? cfg.hardware as Record<string, unknown>
       : {};
-    hardware.system_ram_total_mib = Math.round(totalmem() / 1024 / 1024);
+    if (positiveNumber(hardware.system_ram_total_mib) === null) {
+      hardware.report_host_ram_total_mib = Math.round(totalmem() / 1024 / 1024);
+    }
     cfg.hardware = hardware;
     const rows = buildReportRows(payload.results, payload.vramTotalMib ?? 0, {
       vramBudgetMib: positiveNumber(payload.vramBudgetMib) ?? positiveNumber(hardware.vram_budget_mib),
@@ -309,12 +423,15 @@ export function handleResultCorePayload(payload: ResultCorePayload): Record<stri
         return failure(`guided Layer 2 policy input provenance mismatch: ${validation.error}`);
       }
     }
+    const policyDecision = reportPolicyDecision(payload);
     return {
       ok: true,
       result: {
         rows,
         cfg,
-        policyDecision: reportPolicyDecision(payload),
+        policyDecision,
+        reportV2Rows: selectReportV2Rows(rows, policyDecision),
+        reportV2PolicyDecision: compactReportV2Policy(policyDecision),
       },
     };
   }

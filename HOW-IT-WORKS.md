@@ -156,9 +156,12 @@ sets can spend substantial time here before token generation begins.
      each capability class;
    - preserve `no-winner` when constraints, target evidence, or full
      run-config coverage are missing;
-   - render the established diagnostics surface at `data/report.html` and the
-     decision-first V2 surface at `data/report-v2.html` from the same rows,
-     config, launchers, and precomputed policy decision;
+   - render the established full-history diagnostics surface at
+     `data/report.html` and the decision-first V2 dashboard at
+     `data/report-v2.html` from the same canonical rows, config, launchers,
+     and precomputed policy decision. V2 embeds only the result rows linked to
+     that session or comparison campaign; repeated run and telemetry blocks
+     are omitted from the standalone dashboard;
    - generate `data/bats/recommended.bat` or `recommended.sh` only
      when a configuration policy returns a unique winner. Multiple
      Best-balanced alternatives and all V1 capability-class model decisions
@@ -466,14 +469,25 @@ key removes that override and restores the default.
 
 ```text
 cli/                    TypeScript CLI and migrated runtime logic
+cli/src/reportV2/       modular TypeScript/CSS source for Report V2
+cli/scripts/build-report-v2.mjs
+                        standalone Report V2 template builder
 engine/workflow.ps1     unified raw workflow orchestration
 engine/*.ps1            adapter, platform, and internal stage modules
 calibr.ps1              raw engine entrypoint
 report.template.html    self-contained diagnostics report
-report.v2.template.html self-contained decision-first report
+report.v2.template.html generated self-contained dashboard report
 data/                   results, recommendation, and campaign inventories
 ```
 
-The report exposes per-model diagnostics and, for targeted scopes, a canonical session recommendation,
-and the raw measured rows. The older redesign snapshot under `architecture/ux`
-is historical and does not define current ranking or launcher behavior.
+The Report V2 source is type-checked separately and bundled with esbuild into
+one offline HTML template. CSS, JavaScript, and the report-sized brand assets
+are inlined, so opening the generated report does not require a local server or
+cross-origin file access. The generated template is checked in for the
+PowerShell adapter and npm package; edit the modular source, not the generated
+bundle.
+
+The report exposes per-model diagnostics and, for targeted scopes, a canonical
+session recommendation and its linked measured rows. Visual references under
+`architecture/ux` guide layout only and do not define ranking or launcher
+behavior.

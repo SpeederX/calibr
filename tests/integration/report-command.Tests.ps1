@@ -375,8 +375,9 @@ Describe "Invoke-Report end-to-end on canned data" {
             Assert-True ($html -match '"model_path"')         "DATA missing model_path"
             Assert-True ($html -match '"mmproj_path"')        "DATA missing mmproj_path"
         }
-        It "adds installed system RAM to the TypeScript-built report config" {
-            Assert-True ($html -match '"system_ram_total_mib":\d+') "CFG missing system RAM total"
+        It "labels report-host RAM separately when benchmark RAM provenance is absent" {
+            Assert-True ($html -match '"report_host_ram_total_mib":\d+') "CFG missing report-host RAM total"
+            Assert-False ($html -match '"system_ram_total_mib":\d+') "report host RAM must not masquerade as benchmark RAM"
         }
         It "embeds failure-classification fields (so the report explains why a config failed)" {
             Assert-True ($html -match '"failure_reason"')             "DATA missing failure_reason"

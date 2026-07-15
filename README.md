@@ -48,11 +48,13 @@ for a GitHub issue.
 - In targeted scopes, one recommendation category evaluated against explicit
   constraints, with a visible `no-winner` when required target evidence is
   missing.
-- A decision-first Report V2 at `data/report-v2.html`, opened by default from
-  the CLI, with target coverage, plain-language alternatives, selectable
-  two-option comparison, absolute summary values, a display-only radar view,
-  inline help, and sortable/filterable technical details. The established
-  diagnostics report remains available at `data/report.html`.
+- A decision-first Report V2 dashboard at `data/report-v2.html`, opened by
+  default from the CLI, with report navigation, recorded hardware at a glance,
+  target coverage, plain-language alternatives, selectable two-option
+  comparison, absolute summary values, a display-only radar view, inline help,
+  and sortable/filterable technical details. Its standalone HTML embeds only
+  the result snapshot linked to the current decision. The established
+  full-history diagnostics report remains available at `data/report.html`.
 - A canonical `data/bats/recommended.bat` launcher on Windows, or
   `recommended.sh` on Linux and macOS, when one unique winner exists. A
   `no-winner` decision, including a multi-option Best-balanced frontier,

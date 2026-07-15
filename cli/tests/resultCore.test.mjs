@@ -741,6 +741,28 @@ test("diagnostic report payload marks recommendation as not evaluated", () => {
   assert.deepEqual(out.result.policyDecision.constraintErrors, []);
 });
 
+test("report payload keeps benchmark RAM provenance separate from report-host RAM", () => {
+  const recordedCfg = cfg();
+  recordedCfg.hardware.system_ram_total_mib = 32768;
+  const recorded = handleResultCorePayload({
+    action:"report-payload",
+    cfg:recordedCfg,
+    results:[],
+  });
+  assert.equal(recorded.ok, true);
+  assert.equal(recorded.result.cfg.hardware.system_ram_total_mib, 32768);
+  assert.equal("report_host_ram_total_mib" in recorded.result.cfg.hardware, false);
+
+  const fallback = handleResultCorePayload({
+    action:"report-payload",
+    cfg:cfg(),
+    results:[],
+  });
+  assert.equal(fallback.ok, true);
+  assert.equal("system_ram_total_mib" in fallback.result.cfg.hardware, false);
+  assert.ok(fallback.result.cfg.hardware.report_host_ram_total_mib > 0);
+});
+
 test("explicit recommendation category without policy input remains invalid", () => {
   const out = handleResultCorePayload({
     action: "report-payload",

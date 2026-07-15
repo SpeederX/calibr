@@ -28,6 +28,21 @@ function Get-LatestReportSession {
     }
 }
 
+function ConvertTo-ReportInlineJson {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Json
+    )
+
+    $escaped = $Json.Replace('&', '\u0026')
+    $escaped = $escaped.Replace('<', '\u003c')
+    $escaped = $escaped.Replace('>', '\u003e')
+    $escaped = $escaped.Replace([string][char]0x2028, '\u2028')
+    $escaped = $escaped.Replace([string][char]0x2029, '\u2029')
+    return $escaped
+}
+
 function Get-ReportResultDedupeKey {
     param($Result)
 
@@ -814,13 +829,25 @@ function Invoke-Report {
     }
 
     # Build HTML (compact, self-contained)
-    $resJson = ConvertTo-Json -InputObject @($reportPayload.rows) -Depth 10 -Compress
-    $cfgJson = $reportPayload.cfg | ConvertTo-Json -Depth 10 -Compress
-    $policyJson = $policyDecision | ConvertTo-Json -Depth 20 -Compress
+    $resJson = ConvertTo-ReportInlineJson -Json (ConvertTo-Json -InputObject @($reportPayload.rows) -Depth 10 -Compress)
+    $cfgJson = ConvertTo-ReportInlineJson -Json ($reportPayload.cfg | ConvertTo-Json -Depth 10 -Compress)
+    $policyJson = ConvertTo-ReportInlineJson -Json ($policyDecision | ConvertTo-Json -Depth 20 -Compress)
+    $reportV2Rows = if ($reportPayload.PSObject.Properties.Name -contains 'reportV2Rows') {
+        @($reportPayload.reportV2Rows)
+    } else {
+        @($reportPayload.rows)
+    }
+    $reportV2PolicyDecision = if ($reportPayload.PSObject.Properties.Name -contains 'reportV2PolicyDecision') {
+        $reportPayload.reportV2PolicyDecision
+    } else {
+        $policyDecision
+    }
+    $resJsonV2 = ConvertTo-ReportInlineJson -Json (ConvertTo-Json -InputObject $reportV2Rows -Depth 10 -Compress)
+    $policyJsonV2 = ConvertTo-ReportInlineJson -Json ($reportV2PolicyDecision | ConvertTo-Json -Depth 20 -Compress)
     $winnerRecords = @($winners.GetEnumerator() | ForEach-Object {
         [ordered]@{ model=$_.Key; winner_id=$_.Value.id; bat=$launchName }
     })
-    $winJson = ConvertTo-Json -InputObject @($winnerRecords) -Depth 5 -Compress
+    $winJson = ConvertTo-ReportInlineJson -Json (ConvertTo-Json -InputObject @($winnerRecords) -Depth 5 -Compress)
 
     $now = (Get-Date).ToString("yyyy-MM-dd HH:mm")
     $templatePath = Join-Path $CALIBR_ROOT "report.template.html"
@@ -835,7 +862,7 @@ function Invoke-Report {
     $html = Get-Content $templatePath -Raw -Encoding UTF8
     $html = $html.Replace("%%NOW%%", $now).Replace("%%DATA%%", $resJson).Replace("%%WINNERS%%", $winJson).Replace("%%CFG%%", $cfgJson).Replace("%%POLICY%%", $policyJson)
     $htmlV2 = Get-Content $templateV2Path -Raw -Encoding UTF8
-    $htmlV2 = $htmlV2.Replace("%%NOW%%", $now).Replace("%%DATA%%", $resJson).Replace("%%WINNERS%%", $winJson).Replace("%%CFG%%", $cfgJson).Replace("%%POLICY%%", $policyJson)
+    $htmlV2 = $htmlV2.Replace("%%NOW%%", $now).Replace("%%DATA%%", $resJsonV2).Replace("%%WINNERS%%", $winJson).Replace("%%CFG%%", $cfgJson).Replace("%%POLICY%%", $policyJsonV2)
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $reportTempPath = New-ReportPublicationTempPath -Directory $CALIBR_DATA_DIR -Label 'report'
