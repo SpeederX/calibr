@@ -19,7 +19,14 @@ Describe "Get-ResetTargets" {
             ResultsDir      = $resultsDir
             CatalogFile     = Join-Path $root 'catalog.json'
             PlanFile        = Join-Path $root 'plan.json'
+            OptimizeModelInventoryFile = Join-Path $root 'optimize-model-inventory.json'
+            Layer2CampaignInventoryFile = Join-Path $root 'layer2-campaign-inventory.json'
+            Layer2PolicyInputFile = Join-Path $root 'layer2-policy-input.json'
             ReportFile      = Join-Path $root 'report.html'
+            ReportV2File    = Join-Path $root 'report-v2.html'
+            RecommendationFile = Join-Path $root 'recommendation.json'
+            RecommendedBat  = Join-Path $batsDir 'recommended.bat'
+            RecommendedSh   = Join-Path $batsDir 'recommended.sh'
             LogsDir         = $logsDir
             BatsDir         = $batsDir
             DownloadsFile   = Join-Path $root 'downloads.json'
@@ -58,6 +65,70 @@ Describe "Get-ResetTargets" {
         # 5 single-files (catalog, plan, report, downloads, localconfig)
         # PLUS 3 directories that exist (results, logs, bats) = 8 entries.
         Assert-Equal 8 $r.Count
+        Remove-Item -Recurse -Force $root
+    }
+    It "invalidates the persisted recommendation with results or report state" {
+        $root = _newTempRoot
+        $p = _pathsUnder $root
+        Set-Content -LiteralPath $p.RecommendationFile -Value '{}'
+        Set-Content -LiteralPath $p.RecommendedBat -Value '@echo off'
+        $r = Get-ResetTargets -Toggles @{ Results = $true } -Paths $p -ManagedFiles @()
+        Assert-True (@($r | ForEach-Object { $_.kind }) -contains 'recommendation')
+        Assert-True (@($r | ForEach-Object { $_.kind }) -contains 'recommended_launcher')
+        Remove-Item -Recurse -Force $root
+    }
+    It "invalidates optimize-model session coverage with results or plan state" {
+        $root = _newTempRoot
+        $p = _pathsUnder $root
+        Set-Content -LiteralPath $p.OptimizeModelInventoryFile -Value '{}'
+        $r = Get-ResetTargets -Toggles @{ Plan = $true } -Paths $p -ManagedFiles @()
+        Assert-True (@($r | ForEach-Object { $_.kind }) -contains 'optimize_inventory')
+        Remove-Item -Recurse -Force $root
+    }
+    It "includes both generated reports in the report bucket" {
+        $root = _newTempRoot
+        $p = _pathsUnder $root
+        Set-Content -LiteralPath $p.ReportFile -Value '<html>legacy</html>'
+        Set-Content -LiteralPath $p.ReportV2File -Value '<html>v2</html>'
+        $r = Get-ResetTargets -Toggles @{ Report = $true } -Paths $p -ManagedFiles @()
+        $kinds = @($r | ForEach-Object { $_.kind })
+        Assert-True ($kinds -contains 'report')
+        Assert-True ($kinds -contains 'report_v2')
+        Remove-Item -Recurse -Force $root
+    }
+    It "invalidates Layer 2 campaign state with results or plan state" {
+        foreach ($toggle in @('Results', 'Plan')) {
+            $root = _newTempRoot
+            $p = _pathsUnder $root
+            Set-Content -LiteralPath $p.Layer2CampaignInventoryFile -Value '{}'
+            Set-Content -LiteralPath $p.Layer2PolicyInputFile -Value '{}'
+            $r = Get-ResetTargets -Toggles @{ $toggle = $true } -Paths $p -ManagedFiles @()
+            $kinds = @($r | ForEach-Object { $_.kind })
+            Assert-True ($kinds -contains 'layer2_campaign_inventory') $toggle
+            Assert-True ($kinds -contains 'layer2_policy_input') $toggle
+            Remove-Item -Recurse -Force $root
+        }
+    }
+    It "preserves Layer 2 campaign input when only generated reports are reset" {
+        $root = _newTempRoot
+        $p = _pathsUnder $root
+        Set-Content -LiteralPath $p.Layer2CampaignInventoryFile -Value '{}'
+        Set-Content -LiteralPath $p.Layer2PolicyInputFile -Value '{}'
+        $r = Get-ResetTargets -Toggles @{ Report = $true } -Paths $p -ManagedFiles @()
+        $kinds = @($r | ForEach-Object { $_.kind })
+        Assert-False ($kinds -contains 'layer2_campaign_inventory')
+        Assert-False ($kinds -contains 'layer2_policy_input')
+        Remove-Item -Recurse -Force $root
+    }
+    It "accepts callers that do not provide the new optional reset paths" {
+        $root = _newTempRoot
+        $p = _pathsUnder $root
+        $p.Remove('ReportV2File')
+        $p.Remove('Layer2CampaignInventoryFile')
+        $p.Remove('Layer2PolicyInputFile')
+        Set-Content -LiteralPath $p.ReportFile -Value '<html></html>'
+        $r = Get-ResetTargets -Toggles @{ Results = $true; Plan = $true; Report = $true } -Paths $p -ManagedFiles @()
+        Assert-True (@($r | ForEach-Object { $_.kind }) -contains 'report')
         Remove-Item -Recurse -Force $root
     }
     It "lists each managed file individually when -DownloadedModels is on" {

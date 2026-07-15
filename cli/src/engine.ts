@@ -3,7 +3,14 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSyn
 import { basename, delimiter, dirname, join, resolve, parse as parsePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildReportRows } from "./engine/results/resultCore.js";
-import { groupWinners, isSafe as winnerIsSafe, type WinnerWithMeta } from "./engine/results/winnerPolicy.js";
+import {
+  evaluateGuidedLayer2Policy,
+  normalizeExactModelPath,
+  type GuidedLayer2PolicyInput,
+  type GuidedWinnerCandidate,
+  type GuidedWinnerConstraints,
+  type WinnerPolicyResult,
+} from "./engine/results/winnerPolicy.js";
 import { planCatalogIntake } from "./engine/catalog/modelIntake.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -82,6 +89,8 @@ export const CALIBR_LOGS_DIR = join(CALIBR_DATA_DIR, "logs");
 export const CALIBR_ACTION_TRACE = join(CALIBR_LOGS_DIR, "action-trace.jsonl");
 export const CALIBR_ACTION_TRACE_LOG = join(CALIBR_LOGS_DIR, "action-trace.log");
 export const CALIBR_REPORT = join(CALIBR_DATA_DIR, "report.html");
+export const CALIBR_REPORT_V2 = join(CALIBR_DATA_DIR, "report-v2.html");
+export const CALIBR_RECOMMENDATION = join(CALIBR_DATA_DIR, "recommendation.json");
 export const CALIBR_DEFAULT_CFG = join(ENGINE_ROOT, "config.default.json");
 export const CALIBR_LOCAL_CFG = defaultConfigPath();
 export const CALIBR_PS1 = join(ENGINE_ROOT, "calibr.ps1");
@@ -557,11 +566,20 @@ export interface Result {
   prompt_tps?: number;
   eval_tps?: number;
   vram_peak_mib?: number;
-  shared_peak_mib?: number;
+  shared_peak_mib?: number | null;
   wddm_vram_saturation?: number;
-  vram_flag_low_headroom?: boolean;
   wddm_flag_shared_pos?: boolean;
+  model_size_bytes?: number | null;
+  gguf_total_parameter_count?: number | null;
+  gguf_total_parameter_count_source?: string | null;
+  gguf_active_parameter_count?: number | null;
+  gguf_active_parameter_count_source?: string | null;
+  total_params_b?: number | null;
+  total_params_source?: string | null;
+  active_params_b?: number | null;
+  active_params_source?: string | null;
   capability_params_b?: number | null;
+  capability_params_source?: string | null;
   capability_class?: string | null;
   residency?: string | null;
   residency_reason?: string | null;
@@ -593,6 +611,8 @@ export interface Result {
   kv_eval_drop_pct?: number | null;
   kv_allocation_failure_domain?: "gpu" | "host" | "unknown" | null;
   fit_status?: string;
+  fit_status_source?: string | null;
+  fit_observation_delta?: string | null;
   failure_reason?: string | null;
   failure?: {
     phase: string;
@@ -613,6 +633,8 @@ export interface Result {
   mmap_rescue_alloc_bytes?: number | null;
   mmap_original_extra_args?: string | null;
   timestamp?: string;
+  bench_session_id?: string | null;
+  bench_session_started_at?: string | null;
   run_started_at?: string | null;
   run_ended_at?: string | null;
   run_duration_ms?: number | null;
@@ -708,31 +730,29 @@ export function readResults(): Result[] {
     vramDriverUsableMib: cfg.hardware?.vram_driver_usable_mib ?? null,
     vramBudgetSource: cfg.hardware?.vram_budget_source ?? null,
     sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? null,
-    sharedMinorUpperMib: cfg.wddm_detection?.shared_minor_upper_mib ?? null,
-    sharedPressureUpperMib: cfg.wddm_detection?.shared_pressure_upper_mib ?? null,
   }) as unknown as Result[];
 }
 
-// Same rule the engine uses: safety beats speed; among equally-safe, higher eval_tps wins.
-// Threshold matches calibr.ps1 winner picker: shared_peak_mib <= shared_delta_confirm_mib.
+// Display-only pressure threshold. The canonical winner policy does not use
+// this classifier or treat shared allocation as autonomous safety evidence.
 function sharedConfirmMib(cfg: Config): number {
   const v = cfg?.wddm_detection?.shared_delta_confirm_mib;
   return typeof v === "number" ? v : 500;
 }
 
-export function isSafe(r: Result, threshold: number): boolean {
-  return winnerIsSafe(r, threshold);
-}
-
-export type ResultStatus = "safe" | "wddm" | "high" | "fail" | "noload" | "na";
+export type ResultStatus = "clear" | "shared" | "correlated" | "pressure" | "fail" | "noload" | "na";
 
 export function classifyResult(r: Result, threshold: number): ResultStatus {
   if (r.ok) {
-    if ((r.shared_peak_mib ?? 0) > threshold
-      && r.residency !== "mixed-expected"
-      && r.residency !== "mixed-pressure") return "wddm";
-    if (r.residency === "vram-pressure" || r.resource_fit === "max-usage") return "high";
-    return "safe";
+    if (r.kv_pressure === "paging-correlated" || r.kv_pressure === "expected-oom") return "correlated";
+    if (r.residency === "vram-pressure"
+      || r.residency === "spill-risk"
+      || r.residency === "spill-confirmed"
+      || r.kv_pressure === "ram-pressure"
+      || r.resource_fit === "max-usage"
+      || r.resource_fit === "stretch") return "pressure";
+    if ((r.shared_peak_mib ?? 0) >= threshold) return "shared";
+    return "clear";
   }
   if (r.unsupported_architecture) return "na";
   if (r.ready === false) return "noload";
@@ -740,41 +760,498 @@ export function classifyResult(r: Result, threshold: number): ResultStatus {
 }
 
 export interface ModelGroup {
+  identityKey: string;
   model: string;
   series?: string;
-  winner: Result;
+  winner: Result | null;
+  reference: Result;
   configs: Result[];
   successCount: number;
   totalCount: number;
 }
 
-export function groupByModel(results: Result[], cfg?: Config): ModelGroup[] {
-  const threshold = sharedConfirmMib(cfg ?? loadConfig());
-  const groups = new Map<string, Result[]>();
-  for (const r of results) {
-    const key = r.model ?? r.id;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key)!.push(r);
+export type RecommendationBalancedAxisId =
+  | "targetEvalTps"
+  | "targetPreparationMs"
+  | "attributableVramMib"
+  | "ramUsedPeakMib"
+  | "sharedClass";
+
+export interface RecommendationBalancedAxes {
+  targetEvalTps: number;
+  targetPreparationMs: number;
+  targetPreparationSource: "server_prefill_ms" | "kv_fill_ms";
+  attributableVramMib: number;
+  attributableVramSource: "vram_process_peak_mib" | "vram_total_peak_mib_minus_baseline";
+  ramUsedPeakMib: number;
+  sharedPeakMib: number;
+  sharedClass: "below-material-shared" | "shared-allocated" | "pressure-evidence";
+}
+
+export interface RecommendationBalancedTradeoff {
+  againstRunConfigId: string;
+  betterOn: RecommendationBalancedAxisId[];
+  worseOn: RecommendationBalancedAxisId[];
+  equalOn: RecommendationBalancedAxisId[];
+}
+
+export interface RecommendationCandidate {
+  runConfigId?: string;
+  model?: string;
+  baseline?: Result | null;
+  workloads?: Record<string, Result | null | undefined>;
+  capabilityTotalParams?: number | null;
+  capabilitySource?: string | null;
+  inventoryStatusByWorkload?: Record<string, "observed" | "failed" | "planned" | "skipped" | "missing">;
+}
+
+export interface RecommendationCandidateDecision {
+  candidate?: RecommendationCandidate;
+  balancedAxes?: RecommendationBalancedAxes | null;
+  tradeoffs?: RecommendationBalancedTradeoff[];
+  dominatedByRunConfigIds?: string[];
+}
+
+export interface RecommendationLayer2ModelFrontier {
+  exactModelId?: string;
+  model?: string;
+  variant?: string | null;
+  modelPath?: string | null;
+  capabilityClass?: string;
+  capabilityTotalParams?: number | null;
+  capabilitySource?: string | null;
+  evidenceIssues?: string[];
+  candidateCount?: number;
+  primaryKvIdentities?: string[];
+  targetKvIdentities?: string[];
+  localDecision?: RecommendationDecision;
+  frontier?: RecommendationCandidateDecision[];
+}
+
+export interface RecommendationLayer2CapabilityGroup {
+  capabilityClass?: string;
+  status?: "winner" | "no-winner";
+  reason?: string;
+  candidateCount?: number;
+  modelCount?: number;
+  winnerModel?: string | null;
+  winnerVariant?: string | null;
+  winnerModelPath?: string | null;
+  winnerExactModelId?: string | null;
+  primaryKvIdentities?: string[];
+  targetKvIdentities?: string[];
+  modelFrontiers?: RecommendationLayer2ModelFrontier[];
+  evaluatedCandidates?: RecommendationCandidateDecision[];
+  frontier?: RecommendationCandidateDecision[];
+}
+
+export interface RecommendationDecision {
+  status?: "winner" | "no-winner" | "evaluated" | "invalid" | "not-evaluated";
+  reason?: string;
+  category?: string | null;
+  grouping?: "capability-class";
+  capabilityClassFilter?: string[] | null;
+  availableCapabilityClasses?: string[];
+  constraintErrors?: string[];
+  constraints?: Partial<GuidedWinnerConstraints>;
+  winner?: {
+    candidate?: RecommendationCandidate;
+  } | null;
+  candidates?: RecommendationCandidateDecision[];
+  balancedFrontier?: RecommendationCandidateDecision[];
+  groups?: RecommendationLayer2CapabilityGroup[];
+  session?: {
+    bench_session_id?: string | null;
+    bench_session_started_at?: string | null;
+    selection_mode?: "latest" | "guided-inventory" | null;
+  } | null;
+}
+
+function latestBenchSession(results: Result[]): { id: string; startedAt: string } | null {
+  const startedRows = results.filter((result) =>
+    typeof result.bench_session_started_at === "string" && result.bench_session_started_at.trim().length > 0);
+  const startedAt = startedRows.reduce((latest, result) => {
+    const current = String(result.bench_session_started_at).trim();
+    return current.localeCompare(latest) > 0 ? current : latest;
+  }, "");
+  if (!startedAt) return null;
+  const latestRows = startedRows.filter((result) => String(result.bench_session_started_at).trim() === startedAt);
+  const ids = latestRows.map((result) =>
+    typeof result.bench_session_id === "string" ? result.bench_session_id.trim() : "");
+  if (ids.some((id) => !id || id === "unknown")) return null;
+  const uniqueIds = new Set(ids);
+  return uniqueIds.size === 1 ? { id: ids[0]!, startedAt } : null;
+}
+
+function rejectPersistedRecommendation(
+  decision: RecommendationDecision,
+  reason: string,
+): RecommendationDecision {
+  const status = decision.category === "best-balanced-model" ? "invalid" : "no-winner";
+  return { ...decision, status, reason, winner: null };
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim();
+  return normalized.length > 0 ? normalized : null;
+}
+
+function recommendationCandidateIsLinked(
+  candidate: RecommendationCandidate | undefined,
+  rows: Result[],
+): boolean {
+  const runConfigId = nonEmptyString(candidate?.runConfigId);
+  if (!candidate || !runConfigId) return false;
+  const measuredRows = [
+    candidate.baseline ?? null,
+    ...Object.values(candidate.workloads ?? {}),
+  ].filter((result): result is Result => Boolean(result));
+  if (measuredRows.length === 0) return false;
+
+  return measuredRows.every((result) => {
+    const resultId = nonEmptyString(result.id);
+    if (!resultId) return false;
+    return rows.some((row) =>
+      row.id === resultId && nonEmptyString(row.run_config_id) === runConfigId);
+  });
+}
+
+function guidedRecommendationCandidatesAreLinked(
+  decision: RecommendationDecision,
+  rows: Result[],
+): boolean {
+  const candidates: Array<RecommendationCandidate | undefined> = [];
+  for (const entry of decision.candidates ?? []) candidates.push(entry.candidate);
+  if (decision.status === "winner") candidates.push(decision.winner?.candidate);
+  for (const entry of decision.balancedFrontier ?? []) candidates.push(entry.candidate);
+  return candidates.every((candidate) => recommendationCandidateIsLinked(candidate, rows));
+}
+
+const LAYER2_POLICY_ROW_FIELDS = [
+  "ok",
+  "workload_kind",
+  "row_role",
+  "control_kind",
+  "conditional_kind",
+  "conditional_source_id",
+  "eval_tps",
+  "server_prefill_ms",
+  "kv_fill_ms",
+  "vram_process_peak_mib",
+  "vram_total_peak_mib",
+  "vram_baseline_mib",
+  "ram_used_peak_mib",
+  "shared_peak_mib",
+  "headroom_mib",
+  "kv_pressure",
+  "ctx_size",
+  "requested_context_size",
+  "requested_parallel",
+  "requested_gpu_layers",
+  "requested_n_cpu_moe",
+  "requested_cache_type_k",
+  "requested_cache_type_v",
+  "extra_args",
+  "prefill_target_tokens",
+  "kv_fill_target_tokens",
+  "workload_prompt_tokens",
+  "kv_fill_cached_tokens",
+  "benchmark_scope",
+  "target_context_tokens",
+  "target_parallelism",
+  "target_workload_kind",
+  "target_tokens",
+  "target_minimum_observed_tokens",
+  "target_primary_kv_profile",
+  "placement_kv_profile",
+  "gguf_total_parameter_count",
+  "gguf_total_parameter_count_source",
+  "failure",
+  "failure_reason",
+  "error",
+] as const;
+
+function canonicalRecommendationExactModelId(value: string): string {
+  if (value.startsWith("unverified :: ")) return value;
+  const separator = " :: ";
+  const boundary = value.lastIndexOf(separator);
+  if (boundary < 1) return value;
+  const path = normalizeExactModelPath(value.slice(0, boundary));
+  const variant = normalizedRecommendationVariant(value.slice(boundary + separator.length));
+  return path && variant ? `${path}${separator}${variant}` : value;
+}
+
+function canonicalRecommendationValue(value: unknown, field: string | null = null): unknown {
+  if (value === undefined || value === null) return null;
+  if (Array.isArray(value)) return value.map((entry) => canonicalRecommendationValue(entry));
+  if (typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, entry]) => [key, canonicalRecommendationValue(entry, key)]));
+  }
+  if (typeof value === "string") {
+    if (field === "model_path" || field === "modelPath" || field === "winnerModelPath") {
+      return normalizeExactModelPath(value);
+    }
+    if (field === "variant" || field === "winnerVariant") {
+      return normalizedRecommendationVariant(value);
+    }
+    if (field === "exactModelId" || field === "winnerExactModelId") {
+      return canonicalRecommendationExactModelId(value);
+    }
+  }
+  if (typeof value === "number" && Object.is(value, -0)) return 0;
+  return value;
+}
+
+function canonicalRecommendationEqual(left: unknown, right: unknown): boolean {
+  return JSON.stringify(canonicalRecommendationValue(left))
+    === JSON.stringify(canonicalRecommendationValue(right));
+}
+
+function normalizedRecommendationPath(value: unknown): string | null {
+  const path = nonEmptyString(value);
+  return normalizeExactModelPath(path);
+}
+
+function normalizedRecommendationVariant(value: unknown): string | null {
+  return nonEmptyString(value)?.toLowerCase() ?? null;
+}
+
+function layer2RowIsLinked(
+  embedded: Result,
+  rows: Result[],
+  candidate: RecommendationCandidate,
+  runConfigId: string,
+  workloadId: string,
+  resourceFields: string[],
+): boolean {
+  const id = nonEmptyString(embedded.id);
+  const candidateModel = nonEmptyString(candidate.model);
+  if (!id || !candidateModel || !workloadId) return false;
+  const matches = rows.filter((row) =>
+    row.id === id
+    && nonEmptyString(row.run_config_id) === runConfigId
+    && nonEmptyString(row.workload_id) === workloadId);
+  if (matches.length !== 1) return false;
+  const current = matches[0]!;
+
+  if (nonEmptyString(embedded.run_config_id) !== runConfigId
+    || nonEmptyString(embedded.workload_id) !== workloadId
+    || nonEmptyString(embedded.model) !== candidateModel
+    || nonEmptyString(current.model) !== candidateModel) {
+    return false;
+  }
+  const embeddedPath = normalizedRecommendationPath(embedded.model_path);
+  const currentPath = normalizedRecommendationPath(current.model_path);
+  const embeddedVariant = normalizedRecommendationVariant(embedded.variant);
+  const currentVariant = normalizedRecommendationVariant(current.variant);
+  if (!embeddedPath || embeddedPath !== currentPath
+    || !embeddedVariant || embeddedVariant !== currentVariant) {
+    return false;
+  }
+
+  for (const field of ["bench_session_id", "bench_session_started_at", "target_fingerprint", "llama_server_version"]) {
+    const embeddedValue = nonEmptyString(embedded[field]);
+    const currentValue = nonEmptyString(current[field]);
+    if (!embeddedValue || embeddedValue !== currentValue
+      || ((field === "bench_session_id" || field === "llama_server_version") && embeddedValue === "unknown")) {
+      return false;
+    }
+  }
+
+  const comparedFields = new Set<string>([...LAYER2_POLICY_ROW_FIELDS, ...resourceFields]);
+  for (const field of comparedFields) {
+    if (!canonicalRecommendationEqual(embedded[field], current[field])) return false;
+  }
+  return true;
+}
+
+function layer2CandidateIsLinked(
+  candidate: RecommendationCandidate | undefined,
+  rows: Result[],
+  requiredWorkloadIds: string[],
+  resourceFields: string[],
+): boolean {
+  const runConfigId = nonEmptyString(candidate?.runConfigId);
+  const model = nonEmptyString(candidate?.model);
+  if (!candidate || !runConfigId || !model) return false;
+  const inventory = candidate.inventoryStatusByWorkload;
+  if (!inventory || typeof inventory !== "object" || !nonEmptyString(inventory.baseline)) return false;
+  for (const workloadId of requiredWorkloadIds) {
+    if (!nonEmptyString(inventory[workloadId])) return false;
+  }
+
+  const measuredRows: Array<{ result: Result; workloadId: string }> = [];
+  if (candidate.baseline) measuredRows.push({ result: candidate.baseline, workloadId: "baseline" });
+  for (const [workloadId, result] of Object.entries(candidate.workloads ?? {})) {
+    if (result) measuredRows.push({ result, workloadId });
+  }
+  if (measuredRows.length === 0) return false;
+  return measuredRows.every(({ result, workloadId }) => {
+    const status = inventory[workloadId];
+    return (status === "observed" || status === "failed")
+      && layer2RowIsLinked(result, rows, candidate, runConfigId, workloadId, resourceFields);
+  });
+}
+
+function layer2RecommendationCandidatesAreLinked(
+  decision: RecommendationDecision,
+  rows: Result[],
+): boolean {
+  if (!decision.constraints || !Array.isArray(decision.constraints.requiredWorkloads)
+    || !Array.isArray(decision.groups)) return false;
+  const requiredWorkloadIds = decision.constraints.requiredWorkloads
+    .map((workload) => nonEmptyString(workload.id))
+    .filter((id): id is string => id !== null);
+  const resourceFields = (decision.constraints.resourceConstraints ?? [])
+    .map((constraint) => nonEmptyString(constraint.field))
+    .filter((field): field is string => field !== null);
+  const candidates: Array<GuidedWinnerCandidate<WinnerPolicyResult>> = [];
+  const runConfigIds = new Set<string>();
+
+  for (const group of decision.groups) {
+    const modelFrontiers = group.modelFrontiers ?? [];
+    if (typeof group.modelCount !== "number" || group.modelCount !== modelFrontiers.length) return false;
+    const groupedCandidateCount = modelFrontiers.reduce((total, model) =>
+      total + (model.candidateCount ?? -1), 0);
+    if (typeof group.candidateCount !== "number" || group.candidateCount !== groupedCandidateCount) return false;
+
+    for (const model of modelFrontiers) {
+      const localDecision = model.localDecision;
+      const exactModelId = nonEmptyString(model.exactModelId);
+      const modelName = nonEmptyString(model.model);
+      const modelPath = normalizedRecommendationPath(model.modelPath);
+      const variant = normalizedRecommendationVariant(model.variant);
+      if (!localDecision || !exactModelId || !modelName || !modelPath || !variant
+        || !Array.isArray(model.evidenceIssues)) {
+        return false;
+      }
+      const localCandidates = localDecision.candidates ?? [];
+      if (typeof model.candidateCount !== "number" || model.candidateCount !== localCandidates.length) return false;
+      for (const entry of localCandidates) {
+        const candidate = entry.candidate;
+        const runConfigId = nonEmptyString(candidate?.runConfigId);
+        if (!candidate || !runConfigId || runConfigIds.has(runConfigId)
+          || nonEmptyString(candidate.model) !== modelName
+          || !layer2CandidateIsLinked(candidate, rows, requiredWorkloadIds, resourceFields)) {
+          return false;
+        }
+        const identityRow = candidate.baseline
+          ?? Object.values(candidate.workloads ?? {}).find((row): row is Result => Boolean(row))
+          ?? null;
+        if (!identityRow
+          || normalizedRecommendationPath(identityRow.model_path) !== modelPath
+          || normalizedRecommendationVariant(identityRow.variant) !== variant
+          || candidate.capabilityTotalParams !== model.capabilityTotalParams
+          || candidate.capabilitySource !== model.capabilitySource) {
+          return false;
+        }
+        runConfigIds.add(runConfigId);
+        candidates.push(candidate as GuidedWinnerCandidate<WinnerPolicyResult>);
+      }
+    }
+  }
+
+  const input: GuidedLayer2PolicyInput<WinnerPolicyResult> = {
+    category: "best-balanced-model",
+    constraints: decision.constraints as GuidedWinnerConstraints,
+    candidates,
+    capabilityClassFilter: (decision.capabilityClassFilter ?? null) as GuidedLayer2PolicyInput["capabilityClassFilter"],
+  };
+  const recomputed = evaluateGuidedLayer2Policy(input);
+  const { session: _session, ...persistedCore } = decision;
+  return canonicalRecommendationEqual(persistedCore, recomputed);
+}
+export function validateRecommendationSession(
+  decision: RecommendationDecision,
+  results: Result[],
+): RecommendationDecision {
+  if (decision.reason === "recommendation_not_generated"
+      || decision.reason === "recommendation_not_requested") return decision;
+  if (decision.category === "best-balanced-model") {
+    return layer2RecommendationCandidatesAreLinked(decision, results)
+      ? decision
+      : rejectPersistedRecommendation(decision, "recommendation_candidate_provenance_mismatch");
+  }
+  const persistedId = typeof decision.session?.bench_session_id === "string"
+    ? decision.session.bench_session_id.trim()
+    : "";
+  const persistedStartedAt = typeof decision.session?.bench_session_started_at === "string"
+    ? decision.session.bench_session_started_at.trim()
+    : "";
+  if (!persistedId || !persistedStartedAt) {
+    return rejectPersistedRecommendation(decision, "recommendation_session_provenance_missing");
+  }
+  if (decision.session?.selection_mode === "guided-inventory") {
+    const exactRows = results.filter((result) =>
+      result.bench_session_id === persistedId
+      && result.bench_session_started_at === persistedStartedAt);
+    return exactRows.length > 0 && guidedRecommendationCandidatesAreLinked(decision, exactRows)
+      ? decision
+      : rejectPersistedRecommendation(decision, "recommendation_session_mismatch");
+  }
+  const latest = latestBenchSession(results);
+  if (!latest) return rejectPersistedRecommendation(decision, "latest_session_provenance_missing");
+  if (persistedId !== latest.id || persistedStartedAt !== latest.startedAt) {
+    return rejectPersistedRecommendation(decision, "recommendation_session_mismatch");
+  }
+  return decision;
+}
+
+export function readRecommendationDecision(results: Result[] = readResults()): RecommendationDecision {
+  const decision = readJsonSafe<RecommendationDecision>(CALIBR_RECOMMENDATION, {
+    status: "no-winner",
+    reason: "recommendation_not_generated",
+    category: null,
+    constraintErrors: [],
+    winner: null,
+  });
+  return validateRecommendationSession(decision, results);
+}
+
+export function groupByModel(
+  results: Result[],
+  decision: RecommendationDecision = readRecommendationDecision(results),
+): ModelGroup[] {
+  const recommendedId = decision.status === "winner"
+    ? decision.winner?.candidate?.baseline?.id ?? decision.winner?.candidate?.runConfigId ?? null
+    : null;
+  const groups = new Map<string, { model: string; configs: Result[] }>();
+  for (const result of results) {
+    const model = nonEmptyString(result.model) ?? result.id;
+    const modelPath = normalizeExactModelPath(result.model_path);
+    const variant = normalizedRecommendationVariant(result.variant);
+    const identityKey = modelPath && variant
+      ? `exact\u0000${modelPath}\u0000${variant}`
+      : `legacy\u0000${model}`;
+    const current = groups.get(identityKey);
+    if (current) current.configs.push(result);
+    else groups.set(identityKey, { model, configs: [result] });
   }
   const out: ModelGroup[] = [];
-  for (const [model, configs] of groups) {
+  for (const [identityKey, { model, configs }] of groups) {
     const oks = configs.filter(c => c.ok);
     if (oks.length === 0) continue;
-    const winnerMap = groupWinners(oks, "safety", { confirmMib: threshold });
-    const winner = (winnerMap[model] ?? oks
-      .slice()
-      .sort((a, b) => (b.eval_tps ?? -1) - (a.eval_tps ?? -1))[0]) as WinnerWithMeta<Result>;
-    if (!winnerMap[model]) winner._fallback = true;
+    const reference = oks.slice().sort((a, b) => (b.eval_tps ?? -1) - (a.eval_tps ?? -1))[0]!;
+    const winner = recommendedId ? oks.find((result) => result.id === recommendedId) ?? null : null;
     out.push({
+      identityKey,
       model,
-      series: winner.series ?? configs.find(c => c.series)?.series,
+      series: winner?.series ?? reference.series ?? configs.find(c => c.series)?.series,
       winner,
+      reference,
       configs: configs.sort((a, b) => (b.eval_tps ?? -1) - (a.eval_tps ?? -1)),
       successCount: oks.length,
       totalCount: configs.length,
     });
   }
-  return out.sort((a, b) => (b.winner.eval_tps ?? 0) - (a.winner.eval_tps ?? 0));
+  return out.sort((a, b) => {
+    if (Boolean(a.winner) !== Boolean(b.winner)) return a.winner ? -1 : 1;
+    return (b.reference.eval_tps ?? 0) - (a.reference.eval_tps ?? 0);
+  });
 }
 
 export function getSharedThreshold(cfg?: Config): number {
@@ -840,11 +1317,17 @@ function injectNonInteractive(args: string[]): string[] {
   return [...args, "-NonInteractive"];
 }
 
-function redactEngineArgsForTrace(args: string[]): string[] {
+export function redactEngineArgsForTrace(args: string[]): string[] {
   const redacted = [...args];
   for (let i = 0; i < redacted.length - 1; i++) {
     if (redacted[i] === "-ScanPath" || redacted[i] === "-Destination") {
       redacted[i + 1] = "<model_folder_dir>";
+      i++;
+    } else if (redacted[i] === "-ModelPath") {
+      redacted[i + 1] = "<model_file>";
+      i++;
+    } else if (redacted[i] === "-ModelPathsJson") {
+      redacted[i + 1] = "<model_files_json>";
       i++;
     }
   }
@@ -1162,26 +1645,33 @@ export async function exportDoctor(extended: boolean): Promise<{ path?: string; 
  * false if the report has not been generated yet.
  */
 export function openReport(): boolean {
-  if (!existsSync(CALIBR_REPORT)) {
+  const report = preferredReportPath();
+  if (!report) {
     traceAction({
       flow: "results",
       action: "open report",
       status: "failed",
-      message: "results > open report failed: report.html is missing",
-      details: { report: CALIBR_REPORT },
+      message: "results > open report failed: no generated report is available",
+      details: { preferred: CALIBR_REPORT_V2, fallback: CALIBR_REPORT },
     });
     return false;
   }
-  const [cmd, args] = browserOpener(CALIBR_REPORT);
+  const [cmd, args] = browserOpener(report);
   const ok = launchDetached(cmd, args);
   traceAction({
     flow: "results",
     action: "open report",
     status: ok ? "completed" : "failed",
     message: `results > open report ${ok ? "launched" : "failed"}`,
-    details: { report: CALIBR_REPORT, command: cmd, args },
+    details: { report, command: cmd, args },
   });
   return ok;
+}
+
+export function preferredReportPath(): string | null {
+  if (existsSync(CALIBR_REPORT_V2)) return CALIBR_REPORT_V2;
+  if (existsSync(CALIBR_REPORT)) return CALIBR_REPORT;
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,6 +1692,12 @@ export interface CatalogEntry {
   target_dir: string;
   mmproj_file?: string;
   size_bytes: number;
+  sha256?: string | null;
+  gguf_metadata_catalog_sha256?: string | null;
+  gguf_total_parameter_count?: number | null;
+  gguf_total_parameter_count_source?: "gguf-tensor-shapes" | null;
+  gguf_expert_count?: number | null;
+  gguf_expert_tensor_bytes?: number | null;
   max_context?: number;
   notes?: string;
 }

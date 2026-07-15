@@ -12,10 +12,11 @@ Describe "report.template.html structure (v1.2 redesign)" {
     It "exists and is non-empty" {
         Assert-True ($tpl.Length -gt 1000) "template should have meaningful content"
     }
-    It "exposes the four placeholders Invoke-Report fills" {
+    It "exposes the five placeholders Invoke-Report fills" {
         Assert-True ($tpl -match '%%DATA%%')     "missing %%DATA%% placeholder"
         Assert-True ($tpl -match '%%WINNERS%%')  "missing %%WINNERS%% placeholder"
         Assert-True ($tpl -match '%%CFG%%')      "missing %%CFG%% placeholder"
+        Assert-True ($tpl -match '%%POLICY%%')   "missing %%POLICY%% placeholder"
         Assert-True ($tpl -match '%%NOW%%')      "missing %%NOW%% placeholder"
     }
     It "embeds the scatter section (kept from v1.1)" {
@@ -36,15 +37,29 @@ Describe "report.template.html structure (v1.2 redesign)" {
         Assert-True ($modelsIdx  -gt 0) "models list not found"
         Assert-True ($scatterIdx -lt $modelsIdx) "scatter should appear before models list in document order"
     }
-    It "exposes the filter selector with the four scoring profiles" {
-        Assert-True ($tpl -match 'class="filter-bar"')         "filter bar container missing"
-        Assert-True ($tpl -match 'data-filter="speed"')        "speed filter button missing"
-        Assert-True ($tpl -match 'data-filter="efficiency"')   "efficiency filter button missing"
-        Assert-True ($tpl -match 'data-filter="safety"')       "safety-balanced filter button missing"
-        Assert-True ($tpl -match 'data-filter="overall"')      "overall filter button missing"
-        Assert-True ($tpl -match 'const SCORERS = ')           "SCORERS registry missing"
-        Assert-True ($tpl -match 'function computeWinners')    "computeWinners function missing"
+    It "renders the canonical precomputed policy and no profile scorers" {
+        Assert-True ($tpl -match 'id="policy-bar"')             "policy status bar missing"
+        Assert-True ($tpl -match 'const POLICY_DECISION')       "policy decision payload missing"
+        Assert-True ($tpl -match 'precomputed TypeScript decision') "TypeScript ownership marker missing"
+        Assert-True ($tpl -match 'function computeWinners')     "policy decision adapter missing"
+        Assert-False ($tpl -match 'data-filter="speed"')        "legacy speed profile must be absent"
+        Assert-False ($tpl -match 'const SCORERS = ')           "legacy scorer registry must be absent"
     }
+    It "distinguishes diagnostic reports from failed recommendations" {
+        Assert-True ($tpl -match 'recommendation_not_requested') "diagnostic recommendation reason missing"
+        Assert-True ($tpl -match 'not evaluated') "diagnostic recommendation status missing"
+        Assert-True ($tpl -match 'no recommendation policy was requested or evaluated') "diagnostic explanation missing"
+    }
+    It "routes Layer 2 decisions to Report V2 without inventing a global no-winner" {
+        Assert-True ($tpl -match "decision.category === 'best-balanced-model'") "Layer 2 category detection missing"
+        Assert-True ($tpl -match "decision.grouping === 'capability-class'") "Layer 2 grouping detection missing"
+        Assert-True ($tpl -match 'independent model decisions by capability class') "Layer 2 legacy explanation missing"
+        Assert-True ($tpl -match 'Open Report V2 for winners and Pareto alternatives') "Report V2 handoff missing"
+    }
+    It "preserves the exclusive crawl eval floor operator" {
+        Assert-True ($tpl.Contains("profile === 'crawl' ? '> ' : '>= '")) "crawl must render as eval > 0"
+    }
+
     It "renders the models list as collapsible details/summary rows" {
         Assert-True ($tpl -match 'id="models-list"')                 "models-list container missing"
         Assert-True ($tpl -match 'details\.model-row')               "model-row CSS missing"
@@ -83,32 +98,44 @@ Describe "report.template.html structure (v1.2 redesign)" {
         Assert-True ($tpl -match '\.bar-row-ann')            "bar-row-ann CSS class missing"
         Assert-False ($tpl -match 'function renderBars\b')    "global renderBars should be removed"
     }
-    It "shows a collapsed Complete session leaderboard of winners per model" {
+    It "shows a collapsed leaderboard for the single global recommendation" {
         Assert-True ($tpl -match 'details class="card" id="leaderboard"') "leaderboard should be a collapsed card"
-        Assert-True ($tpl -match 'Complete session leaderboard')          "leaderboard title missing"
+        Assert-True ($tpl -match 'Canonical session recommendation')      "canonical recommendation title missing"
         Assert-True ($tpl -match 'id="leaderboard-tabs"')                 "leaderboard metric tabs missing"
         Assert-True ($tpl -match 'function renderLeaderboard')            "leaderboard renderer missing"
-        Assert-True ($tpl -match 'Object\.values\(currentWinners\)')      "leaderboard should plot winners per model"
+        Assert-True ($tpl -match 'Object\.values\(currentWinners\)')      "leaderboard should plot the canonical recommendation"
     }
-    It "supports client-side .bat generation for any config" {
-        Assert-True ($tpl -match 'function generateBatText')  "generateBatText function missing"
-        Assert-True ($tpl -match 'function downloadBat')      "downloadBat function missing"
-        Assert-True ($tpl -match 'data-cfg-id=')              "config-id data attribute missing on bat links"
+    It "links only the canonical engine-generated launcher" {
+        $source = Get-Content (Join-Path $labRoot "engine\report.ps1") -Raw
+        Assert-True ($tpl -match 'Canonical policy launcher') "canonical launcher label missing"
+        Assert-False ($tpl -match '&darr; bat')                "diagnostic rows must not expose alternate launchers"
+        Assert-False ($tpl -match 'function generateBatText')   "client-side per-row launcher generator must be absent"
+        Assert-True ($source -match 'hasMultipleBalancedAlternatives') "multi-config balanced frontier launcher gate missing"
+        Assert-True ($source -match 'no unique launcher') "balanced frontier launcher outcome missing"
+    }
+
+    It "renders balanced alternatives as a separate measured tradeoff surface" {
+        Assert-True ($tpl -match 'id="balanced-alternatives"') "balanced alternatives section missing"
+        Assert-True ($tpl -match 'id="balanced-alternatives-rows"') "balanced alternatives table missing"
+        Assert-True ($tpl -match 'function balancedAxesHtml') "absolute balanced-axis renderer missing"
+        Assert-True ($tpl -match 'function balancedTradeoffsHtml') "pairwise tradeoff renderer missing"
+        Assert-True ($tpl -match 'None is labelled as the unique winner') "non-unique recommendation wording missing"
     }
 
     It "keeps diagnostic workload results out of launcher winner selection" {
         $source = Get-Content (Join-Path $labRoot "engine\report.ps1") -Raw
-        Assert-True ($source -match "Test-WinnerEligible") "PowerShell winner filter must use row-role eligibility"
-        Assert-True ($tpl -match "isWinnerEligible") "browser winner policy must exclude diagnostic workloads"
+        Assert-True ($source -match "policyDecision") "PowerShell must consume the TypeScript policy decision"
+        Assert-False ($source -match "Test-WinnerEligible") "PowerShell must not rank rows"
+        Assert-True ($tpl -match "POLICY_DECISION") "browser must consume the precomputed decision"
     }
     It "shows vanilla llama.cpp controls without treating them as winners or launchers" {
         $source = Get-Content (Join-Path $labRoot "engine\report.ps1") -Raw
-        Assert-True ($source -match "row_role.*candidate") "PowerShell winner filter must exclude non-candidate row roles"
+        Assert-False ($source -match "row_role.*candidate") "PowerShell must not reimplement row eligibility"
         Assert-True ($tpl -match "function vanillaClaim") "vanilla uplift helper missing"
         Assert-True ($tpl -match "calibr made it usable") "loadability claim missing"
         Assert-True ($tpl -match "vanilla control") "control row label missing"
         Assert-True ($tpl -match "vanilla uses llama.cpp defaults") "vanilla launch-profile caveat missing"
-        Assert-True ($tpl -match 'isRealConfig\(c\)') "controls must not expose launcher downloads"
+        Assert-True ($tpl -match 'WINNERS_BY_MODEL') "only the canonical launcher lookup may expose a launcher"
     }
     It "separates matched-vanilla baselines and load-curve rows from the pickable config table" {
         Assert-True ($tpl -match 'function isVanillaMatched')    "matched-vanilla partition helper missing"
@@ -162,16 +189,15 @@ Describe "report.template.html structure (v1.2 redesign)" {
         Assert-True ($tpl -match 'scatter-dot\.is-winner')    "scatter winner styling missing"
         Assert-True ($tpl -match 'bar-row\.is-winner')        "bars winner styling missing"
     }
-    It "uses readable memory-risk badges in metric bars" {
+    It "uses a readable shared-allocation badge in metric bars" {
         Assert-False ($tpl -match 'WDDM\?')                   "ambiguous WDDM? badge should not be rendered"
-        Assert-True  ($tpl.Contains("[WDDM +"))               "confirmed WDDM shared-memory badge missing"
-        Assert-True  ($tpl.Contains("[VRAM "))                "high-VRAM saturation badge missing"
+        Assert-True  ($tpl.Contains("[shared +"))             "shared-allocation evidence badge missing"
     }
-    It "explains VRAM cliff and WDDM spill near the memory bars" {
+    It "explains VRAM pressure and shared allocation near the memory bars" {
         Assert-True ($tpl -match 'VRAM and WDDM explanation') "memory tooltip affordance missing"
         Assert-True ($tpl -match 'Fully in VRAM')             "fully-in-VRAM case missing"
         Assert-True ($tpl -match 'Near the cliff')            "near-cliff case missing"
-        Assert-True ($tpl -match 'Spill / paging')            "spill case missing"
+        Assert-True ($tpl -match 'Shared allocation')         "shared-allocation case missing"
         Assert-True ($tpl -match 'MoE note')                  "MoE memory note missing"
     }
     It "adds explainers to All results headers" {
@@ -182,7 +208,7 @@ Describe "report.template.html structure (v1.2 redesign)" {
         Assert-True ($tpl -match 'Prompt rel %')          "Prompt relative-percent header missing"
         Assert-True ($tpl -match 'Eval rel %')            "Eval relative-percent header missing"
         Assert-True ($tpl -match 'normalized within the currently visible rows') "relative-percent tooltip missing"
-        Assert-True ($tpl -match 'WDDM shared-memory growth') "Shared tooltip missing"
+        Assert-True ($tpl -match 'Material shared-memory growth') "Shared tooltip missing"
         Assert-True ($tpl -match 'one-time process start, model read, and backend initialization') "model-level cold-load explanation missing"
         Assert-True ($tpl -match 'Metric glossary') "metric glossary missing"
         Assert-True ($tpl -match 'Readable formula') "metric glossary formula column missing"
@@ -252,6 +278,8 @@ Describe "Invoke-Report end-to-end on canned data" {
     New-Item -ItemType Directory -Path (Join-Path $tmpData "results") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $tmpData "bats")    -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $tmpData "logs")    -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $tmpData "bats\legacy-model.bat") -Value '@echo off'
+    Set-Content -LiteralPath (Join-Path $tmpData "bats\legacy-model.sh") -Value '#!/usr/bin/env bash'
 
     $cannedResult = [ordered]@{
         id="T001_canned"; label="canned config"; model="cannedFam"; series="canned"; variant="Q4"; level="high"; sweep="context"
@@ -260,7 +288,7 @@ Describe "Invoke-Report end-to-end on canned data" {
         kv_cache_mib=50; ctx_size=16384
         extra_args="--ctx-size 16384 --gpu-layers 99 --cache-type-k q8_0 --cache-type-v q8_0"
         ok=$true; fit_status="success"; layers_offloaded="32/32"
-        wddm_vram_saturation=0.25; wddm_flag_shared_pos=$false; vram_flag_low_headroom=$false
+        wddm_vram_saturation=0.25; wddm_flag_shared_pos=$false
         timestamp="2026-04-26T12:00:00"
         # Phase F additions: extended metrics + paths for client-side bat generation
         ttft_sec=0.42; gpu_power_peak_w=120.0; gpu_temp_peak_c=65; gpu_util_avg_pct=92
@@ -363,9 +391,16 @@ Describe "Invoke-Report end-to-end on canned data" {
             Assert-True ($html -match 'id="scatter"')
             Assert-True ($html -match 'function renderScatter')
         }
-        It "preserves the filter selector after substitution (Phase F)" {
-            Assert-True ($html -match 'data-filter="speed"')        "filter buttons stripped"
-            Assert-True ($html -match 'function computeWinners')    "computeWinners function stripped"
+        It "preserves latest-session scope and canonical policy status after substitution" {
+            Assert-True ($html -match 'data-scope="latest"')       "latest-session scope button stripped"
+            Assert-True ($html -match 'id="policy-status"')        "canonical policy status stripped"
+            Assert-True ($html -match 'function computeWinners')    "computeWinners adapter stripped"
+        }
+        It "removes legacy per-model launchers when recommendation was not requested" {
+            Assert-True ($html -match '"status":"not-evaluated"') "diagnostic report must remain not evaluated"
+            Assert-True ($html -match '"reason":"recommendation_not_requested"') "diagnostic reason missing"
+            Assert-Equal 0 (@(Get-ChildItem (Join-Path $tmpData "bats") -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in @('.bat', '.sh') }).Count)
         }
     } finally {
         # Drop the env override and wipe the whole temp tree. With the

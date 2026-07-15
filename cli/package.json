@@ -1,7 +1,7 @@
 {
   "name": "calibr",
   "version": "0.1.8",
-  "description": "Find the fastest safe llama.cpp model and launch configuration for your hardware.",
+  "description": "Benchmark llama.cpp models and recommend measured configurations for your hardware.",
   "type": "module",
   "license": "MIT",
   "author": "SpeederX",

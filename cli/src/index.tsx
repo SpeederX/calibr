@@ -19,7 +19,7 @@ function usageText(): string {
   return [
     `calibr ${packageVersion()}`,
     "",
-    "Find the fastest safe llama.cpp model/configuration on your hardware.",
+    "Benchmark llama.cpp models and recommend measured configurations for your hardware.",
     "",
     "Usage:",
     "  calibr              open the interactive console",

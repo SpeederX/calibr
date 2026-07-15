@@ -441,7 +441,7 @@ async function runOne(
     vram_total_peak_mib: baseline.gpu_mem_mib,
     vram_process_peak_mib: null,
     vram_external_peak_mib: null,
-    shared_peak_mib: 0,
+    shared_peak_mib: null,
     load_sec: null,
     load_ms: null,
     ready: false,
@@ -597,7 +597,9 @@ async function runOne(
         system_page_reads_per_sec: sample.system_page_reads_per_sec >= 0 ? round(sample.system_page_reads_per_sec, 2) : null,
         system_pages_input_per_sec: sample.system_pages_input_per_sec >= 0 ? round(sample.system_pages_input_per_sec, 2) : null,
         pagefile_usage_pct: sample.pagefile_usage_pct >= 0 ? round(sample.pagefile_usage_pct, 2) : null,
-        shared_mib: Math.max(0, sample.shared_mib - sharedBaseline),
+        shared_mib: sample.shared_mib >= 0 && sharedBaseline >= 0
+          ? Math.max(0, sample.shared_mib - sharedBaseline)
+          : null,
         gpu_util_pct: sample.gpu_util_pct >= 0 ? sample.gpu_util_pct : null,
         cpu_util_pct: sample.cpu_util_pct >= 0 ? sample.cpu_util_pct : null,
         gpu_power_w: sample.gpu_power_w >= 0 ? sample.gpu_power_w : null,

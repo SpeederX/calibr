@@ -1,0 +1,107 @@
+. "$PSScriptRoot\..\harness.ps1"
+
+$labRoot = (Resolve-Path "$PSScriptRoot\..\..").Path
+$templatePath = Join-Path $labRoot "report.v2.template.html"
+$reportSource = Get-Content -LiteralPath (Join-Path $labRoot "engine\report.ps1") -Raw
+. (Join-Path $labRoot "engine\report.ps1")
+
+Describe "report V2 decision-first surface" {
+    $template = Get-Content -LiteralPath $templatePath -Raw
+
+    It "keeps a separate standalone template with the canonical payload placeholders" {
+        Assert-True (Test-Path -LiteralPath $templatePath)
+        foreach ($placeholder in @('%%DATA%%','%%WINNERS%%','%%CFG%%','%%POLICY%%','%%NOW%%')) {
+            Assert-True ($template.Contains($placeholder)) "missing $placeholder"
+        }
+        Assert-True ($template -match 'precomputed by the canonical TypeScript policy')
+    }
+
+    It "uses accessible decision sections and keeps technical identifiers in details" {
+        Assert-True ($template -match 'id="summary"')
+        Assert-True ($template -match 'id="decision"')
+        Assert-True ($template -match 'id="coverage"')
+        Assert-True ($template -match 'id="comparison"')
+        Assert-True ($template -match 'id="measured"')
+        Assert-True ($template -match 'Configuration details')
+        Assert-False ($template -match '>R[0-9]+<|>P[0-9]+<')
+    }
+
+    It "renders the exclusive crawl floor and inclusive higher usability floors" {
+        Assert-True ($template.Contains('constraints.evalFloorProfile === "crawl" ? "> " : ">= "'))
+    }
+
+    It "consumes the exact capability-class Layer 2 contract" {
+        Assert-True ($template -match 'policy\?\.groups')
+        Assert-True ($template -match 'ambiguous_model_tradeoff')
+        Assert-True ($template -match 'modelFrontiers')
+        Assert-True ($template -match 'winner_id === id')
+        Assert-False ($template -match 'item\?\.model === option\?\.model')
+    }
+
+    It "keeps exact Layer 2 identities, campaign provenance, and the launcher veto explicit" {
+        Assert-True ($template -match 'exactModelId')
+        Assert-True ($template -match 'winnerExactModelId')
+        Assert-True ($template -match 'modelPath')
+        Assert-True ($template -match 'variant')
+        Assert-True ($template -match 'linkedLayer2RowReferences')
+        Assert-True ($template -match 'Linked session')
+        Assert-True ($template -match 'model-comparison campaign')
+        Assert-True ($template.Contains('if (decision?._layer2 || IS_LAYER2) return "";'))
+        Assert-True ($template.Contains('launcherFor(option, decision)'))
+        Assert-True ($template.Contains('.option details code { display:block; min-width:0; max-width:100%; margin-top:4px; overflow-wrap:anywhere; word-break:break-word; white-space:pre-wrap; }'))
+        Assert-True ($template -match 'target_identity_mismatch')
+        Assert-True ($template -match 'Target identity mismatch')
+        Assert-True ($template -match 'modelEvidenceIssuesHtml')
+        Assert-True ($template -match 'exact_model_identity_missing')
+        Assert-True ($template -match 'exact_model_identity_mismatch')
+        Assert-True ($template -match 'capability_metadata_inconsistent')
+        Assert-True ($template -match 'Technical evidence codes')
+    }
+
+    It "is emitted alongside the established report" {
+        Assert-True ($reportSource -match 'report\.v2\.template\.html')
+        Assert-True ($reportSource -match '\$CALIBR_REPORT_V2')
+        Assert-True ($reportSource -match 'Report V2:')
+        Assert-True ($reportSource -match '\$isLayer2Decision')
+        Assert-True ($reportSource -match 'Write-Layer2ReportSummary -PolicyDecision')
+        Assert-True (
+            $reportSource.IndexOf('if ($isLayer2Decision)') -lt
+            $reportSource.IndexOf('elseif ($policyDecision -and $policyDecision.status -eq ''winner''')
+        )
+    }
+
+    It "reports Layer 2 groups without promising a global launcher" {
+        $policy = [pscustomobject]@{
+            groups = @(
+                [pscustomobject]@{
+                    capabilityClass = 'medium'
+                    status = 'winner'
+                    winnerModel = 'Qwen Medium'
+                    reason = 'winner_model_selected'
+                },
+                [pscustomobject]@{
+                    capabilityClass = 'large'
+                    status = 'no-winner'
+                    winnerModel = $null
+                    reason = 'ambiguous_model_tradeoff'
+                }
+            )
+        }
+
+        $output = & { Write-Layer2ReportSummary -PolicyDecision $policy } 6>&1 | Out-String
+        Assert-True ($output -match '2 capability group\(s\) evaluated') $output
+        Assert-True ($output -match '1 model winner, 1 no-winner') $output
+        Assert-True ($output -match 'no global launcher in V1') $output
+        Assert-True ($output -match 'medium: Qwen Medium') $output
+        Assert-True ($output -match 'large: no-winner \(ambiguous_model_tradeoff\)') $output
+    }
+
+    It "renders exact Layer 2 variants and vetoes matching WINNERS launchers without recomputing policy" {
+        $smoke = Join-Path $PSScriptRoot "report-v2-smoke.mjs"
+        $output = & node $smoke 2>&1 | Out-String
+        Assert-Equal 0 $LASTEXITCODE $output
+        Assert-True ($output -match 'OK: report V2 renders') $output
+    }
+}
+
+Exit-WithResults

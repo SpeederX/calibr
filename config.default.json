@@ -125,12 +125,8 @@
   "_comment_cap": "Global sanity ceiling for the context sweep. Any context_candidates entry with ctx above this value is silently dropped at plan time. Set to 0 to disable. Today's highest sample-set model (Qwen3.5/3.6) caps at 262144, so this is a no-op for the curated samples but guards against accidentally pushing huge ctx values that no current GGUF supports.",
 
   "wddm_detection": {
-    "eval_drop_threshold": 0.5,
-    "_comment_drop": "Within a model, if eval_tps < drop_threshold * max_eval_tps_for_model, flag as 'WDDM paging suspected'.",
     "enable_shared_mem_counter": true,
     "shared_delta_confirm_mib": 500,
-    "shared_minor_upper_mib": 1024,
-    "shared_pressure_upper_mib": 2048,
-    "_comment_counter": "Poll Windows Perf Counter '\\GPU Adapter Memory(*)\\Shared Usage' during bench. Only a delta (above baseline) greater than shared_delta_confirm_mib is considered a confirmed WDDM paging event -- smaller drifts are background noise from other GPU consumers (browser, Discord). shared_minor_upper_mib and shared_pressure_upper_mib split confirmed shared allocation into minor/pressure/high bands for reporting; high is anything above shared_pressure_upper_mib."
+    "_comment_counter": "Poll Windows Perf Counter '\\GPU Adapter Memory(*)\\Shared Usage' during bench. A delta at or above shared_delta_confirm_mib is material shared-allocation evidence, not autonomous proof of paging, spill, failure, or unsafety. Stronger claims require target-workload, allocation-failure, or direct paging evidence."
   }
 }

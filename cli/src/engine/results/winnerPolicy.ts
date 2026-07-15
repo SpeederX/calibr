@@ -1,12 +1,109 @@
-export type WinnerProfile = "speed" | "efficiency" | "safety" | "overall";
+export type GuidedWinnerCategory =
+  | "fastest-usable-eval"
+  | "right-sized"
+  | "best-balanced-config";
+
+export const GUIDED_CAPABILITY_CLASSES = [
+  "micro",
+  "small",
+  "medium",
+  "large",
+  "xlarge",
+  "frontier",
+  "unknown",
+] as const;
+
+export type GuidedCapabilityClass = typeof GUIDED_CAPABILITY_CLASSES[number];
+
+export function capabilityClassForTotalParamsB(paramsB: number | null): GuidedCapabilityClass {
+  if (paramsB === null || !Number.isFinite(paramsB) || paramsB <= 0) return "unknown";
+  if (paramsB < 3) return "micro";
+  if (paramsB < 7) return "small";
+  if (paramsB < 14) return "medium";
+  if (paramsB < 35) return "large";
+  if (paramsB < 70) return "xlarge";
+  return "frontier";
+}
+
+export const EVAL_FLOOR_PROFILE_VALUES = [
+  "crawl",
+  "slow",
+  "chat",
+  "fast-chat",
+  "coding-agent",
+  "ultra-fast",
+] as const;
+
+export type EvalFloorProfile = typeof EVAL_FLOOR_PROFILE_VALUES[number];
+
+export const EVAL_FLOOR_PROFILES: Readonly<Record<EvalFloorProfile, {
+  evalFloorTps: number;
+  unit: "tokens/s";
+  provenance: "maintainer-approved-v1-absolute-constraint";
+}>> = {
+  crawl: {
+    evalFloorTps: 0,
+    unit: "tokens/s",
+    provenance: "maintainer-approved-v1-absolute-constraint",
+  },
+  slow: {
+    evalFloorTps: 3,
+    unit: "tokens/s",
+    provenance: "maintainer-approved-v1-absolute-constraint",
+  },
+  chat: {
+    evalFloorTps: 7,
+    unit: "tokens/s",
+    provenance: "maintainer-approved-v1-absolute-constraint",
+  },
+  "fast-chat": {
+    evalFloorTps: 15,
+    unit: "tokens/s",
+    provenance: "maintainer-approved-v1-absolute-constraint",
+  },
+  "coding-agent": {
+    evalFloorTps: 40,
+    unit: "tokens/s",
+    provenance: "maintainer-approved-v1-absolute-constraint",
+  },
+  "ultra-fast": {
+    evalFloorTps: 100,
+    unit: "tokens/s",
+    provenance: "maintainer-approved-v1-absolute-constraint",
+  },
+};
+
+export function isEvalFloorProfile(value: unknown): value is EvalFloorProfile {
+  return typeof value === "string"
+    && EVAL_FLOOR_PROFILE_VALUES.includes(value as EvalFloorProfile);
+}
+
+export function evalTpsMeetsFloor(
+  observedEvalTps: number,
+  floor: number,
+  profile: EvalFloorProfile | "custom",
+): boolean {
+  if (!Number.isFinite(observedEvalTps) || !Number.isFinite(floor)) return false;
+  return profile === "crawl" ? observedEvalTps > 0 : observedEvalTps >= floor;
+}
 
 export interface WinnerPolicyResult {
   id?: string;
+  run_config_id?: string | null;
+  workload_id?: string | null;
   model?: string;
+  variant?: string | null;
+  model_path?: string | null;
   ok?: boolean;
   eval_tps?: number | null;
   gpu_power_peak_w?: number | null;
   shared_peak_mib?: number | null;
+  vram_process_peak_mib?: number | null;
+  vram_total_peak_mib?: number | null;
+  vram_baseline_mib?: number | null;
+  ram_used_peak_mib?: number | null;
+  server_prefill_ms?: number | null;
+  kv_fill_ms?: number | null;
   sweep?: string | null;
   fit_status?: string | null;
   fit_status_source?: string | null;
@@ -14,6 +111,8 @@ export interface WinnerPolicyResult {
   ctx_size?: number | null;
   extra_args?: string | null;
   workload_kind?: string | null;
+  conditional_kind?: string | null;
+  conditional_source_id?: string | null;
   control_kind?: string | null;
   row_role?: string | null;
   fair_control_target_id?: string | null;
@@ -21,82 +120,1489 @@ export interface WinnerPolicyResult {
   decode_usability?: string | null;
   kv_pressure?: string | null;
   kv_effective_residence?: string | null;
+  requested_context_size?: number | null;
+  requested_parallel?: number | null;
+  requested_gpu_layers?: number | null;
+  requested_n_cpu_moe?: number | null;
+  requested_cache_type_k?: string | null;
+  requested_cache_type_v?: string | null;
+  prefill_target_tokens?: number | null;
+  kv_fill_target_tokens?: number | null;
+  workload_prompt_tokens?: number | null;
+  kv_fill_cached_tokens?: number | null;
+  headroom_mib?: number | null;
+  failure?: {
+    cause?: string | null;
+    phase?: string | null;
+    evidence?: string | null;
+  } | null;
+  failure_reason?: string | null;
+  error?: string | null;
+  bench_session_id?: string | null;
+  bench_session_started_at?: string | null;
+  target_fingerprint?: string | null;
+  llama_server_version?: string | null;
   [key: string]: unknown;
 }
 
-export interface WinnerPolicyAnchors {
-  evalMax: number;
-  effMax: number;
+export interface GuidedRequiredWorkload {
+  id: string;
+  kind: "prefill" | "kv-fill";
+  targetTokens: number | null;
+  provenance: string | null;
+  minimumObservedTokens: number | null;
+  minimumObservedTokensProvenance: string | null;
 }
 
-export interface WinnerPolicyOptions {
-  confirmMib?: number;
-  anchors?: WinnerPolicyAnchors;
-  tieBandPct?: number;
+export interface GuidedAbsoluteResourceConstraint {
+  id: string;
+  workloadId: "baseline" | string;
+  field: string;
+  operator: ">=" | "<=" | "=";
+  value: number | null;
+  unit: string;
+  provenance: string | null;
 }
 
-export type WinnerWithMeta<T extends WinnerPolicyResult> = T & {
-  _score: number;
-  _fallback?: boolean;
-};
+export interface GuidedWinnerConstraints {
+  evalFloorTps: number | null;
+  evalFloorProfile?: EvalFloorProfile | "custom" | null;
+  evalFloorProvenance: string | null;
+  contextTokens: number | null;
+  contextProvenance: string | null;
+  parallelism: number | null;
+  parallelismProvenance: string | null;
+  requiredWorkloads: GuidedRequiredWorkload[];
+  rankingWorkloadId: string | null;
+  resourceConstraints?: GuidedAbsoluteResourceConstraint[];
+}
 
-const DEFAULT_CONFIRM_MIB = 500;
-const DEFAULT_TIE_BAND_PCT = 0.05;
+export interface GuidedWinnerCandidate<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  runConfigId: string;
+  model: string;
+  capabilityTotalParams: number | null;
+  capabilitySource: string | null;
+  baseline: T | null;
+  workloads: Record<string, T | null | undefined>;
+  inventoryStatusByWorkload?: Record<string, "observed" | "failed" | "planned" | "skipped" | "missing">;
+}
+
+export type WorkloadObservationStatus = "observed" | "missing" | "failed" | "invalid" | "unconfirmed";
+
+export interface GuidedWorkloadDecision<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  definition: GuidedRequiredWorkload;
+  status: WorkloadObservationStatus;
+  evalTps: number | null;
+  observedTokens: number | null;
+  result: T | null;
+  failure: string | null;
+}
+
+export type GuidedBalancedAxisId =
+  | "targetEvalTps"
+  | "targetPreparationMs"
+  | "attributableVramMib"
+  | "ramUsedPeakMib"
+  | "sharedClass";
+
+export type GuidedBalancedSharedClass =
+  | "below-material-shared"
+  | "shared-allocated"
+  | "pressure-evidence";
+
+export interface GuidedBalancedAxes {
+  targetEvalTps: number;
+  targetPreparationMs: number;
+  targetPreparationSource: "server_prefill_ms" | "kv_fill_ms";
+  attributableVramMib: number;
+  attributableVramSource: "vram_process_peak_mib" | "vram_total_peak_mib_minus_baseline";
+  ramUsedPeakMib: number;
+  sharedPeakMib: number;
+  sharedClass: GuidedBalancedSharedClass;
+}
+
+export interface GuidedBalancedTradeoff {
+  againstRunConfigId: string;
+  betterOn: GuidedBalancedAxisId[];
+  worseOn: GuidedBalancedAxisId[];
+  equalOn: GuidedBalancedAxisId[];
+}
+
+export type GuidedWinnerIneligibilityReason =
+  | "run_config_id_missing"
+  | "model_missing"
+  | "capability_total_missing"
+  | "capability_provenance_missing"
+  | "capability_provenance_invalid"
+  | "candidate_coverage_incomplete"
+  | "baseline_missing"
+  | "baseline_failed"
+  | "baseline_invalid"
+  | "baseline_eval_missing"
+  | "baseline_below_eval_floor"
+  | "context_missing"
+  | "context_mismatch"
+  | "parallelism_missing"
+  | "parallelism_mismatch"
+  | "required_workload_missing"
+  | "required_workload_failed"
+  | "required_workload_invalid"
+  | "required_workload_cache_unconfirmed"
+  | "required_workload_eval_missing"
+  | "required_workload_below_eval_floor"
+  | "ranking_workload_unavailable"
+  | "kv_profile_unknown"
+  | "q4_requires_rescue_evidence"
+  | "q4_primary_available"
+  | "balanced_model_mismatch"
+  | "balanced_target_identity_mismatch"
+  | `balanced_metric_missing:${GuidedBalancedAxisId}`
+  | `resource_constraint_missing:${string}`
+  | `resource_constraint_failed:${string}`;
+
+export interface GuidedWinnerEvidence {
+  code:
+    | "shared_allocation"
+    | "baseline_shared_pressure"
+    | "workload_shared_pressure"
+    | "paging_correlated"
+    | "headroom_observed"
+    | "workload_failure"
+    | "resource_constraint_observed";
+  source: "baseline" | string;
+  value: number | string | null;
+  unit: string | null;
+  detail: string | null;
+}
+
+export type WinnerKvProfile = "f16-bf16" | "q8" | "q4-rescue" | "unknown";
+
+export interface GuidedWinnerCandidateDecision<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  candidate: GuidedWinnerCandidate<T>;
+  eligible: boolean;
+  ineligibilityReasons: GuidedWinnerIneligibilityReason[];
+  baselineStatus: WorkloadObservationStatus;
+  baselineEvalTps: number | null;
+  workloads: GuidedWorkloadDecision<T>[];
+  rankingEvalTps: number | null;
+  capabilityTotalParams: number | null;
+  capabilitySource: string | null;
+  kvProfile: WinnerKvProfile;
+  kvRank: number;
+  rescueSourceKvIdentity: string | null;
+  evidence: GuidedWinnerEvidence[];
+  balancedAxes: GuidedBalancedAxes | null;
+  tradeoffs: GuidedBalancedTradeoff[];
+  dominatedByRunConfigIds: string[];
+}
+
+export interface GuidedWinnerPolicyInput<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  category: GuidedWinnerCategory;
+  constraints: GuidedWinnerConstraints;
+  candidates: Array<GuidedWinnerCandidate<T>>;
+}
+
+export type GuidedConstraintError =
+  | "eval_floor_missing"
+  | "eval_floor_profile_missing"
+  | "eval_floor_profile_mismatch"
+  | "eval_floor_provenance_missing"
+  | "context_missing"
+  | "context_provenance_missing"
+  | "parallelism_missing"
+  | "parallelism_provenance_missing"
+  | "required_workloads_missing"
+  | "required_workload_invalid"
+  | "required_workload_provenance_missing"
+  | "required_workload_minimum_missing"
+  | "required_workload_minimum_provenance_missing"
+  | "ranking_workload_missing"
+  | "ranking_workload_not_required"
+  | "resource_constraint_invalid"
+  | "resource_constraint_provenance_missing"
+  | "resource_constraint_percentage_not_supported"
+  | "resource_constraint_relative_not_supported";
+
+export interface GuidedWinnerPolicyDecision<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  status: "winner" | "no-winner";
+  reason:
+    | "winner_selected"
+    | "invalid_constraints"
+    | "no_eligible_candidate"
+    | "incomplete_candidate_coverage"
+    | "incomplete_balanced_evidence"
+    | "ambiguous_top_candidates"
+    | "ambiguous_balanced_tradeoff";
+  category: GuidedWinnerCategory;
+  constraints: GuidedWinnerConstraints;
+  constraintErrors: GuidedConstraintError[];
+  winner: GuidedWinnerCandidateDecision<T> | null;
+  candidates: Array<GuidedWinnerCandidateDecision<T>>;
+  balancedFrontier: Array<GuidedWinnerCandidateDecision<T>>;
+}
+
+export interface GuidedLayer2PolicyInput<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  category: "best-balanced-model";
+  constraints: GuidedWinnerConstraints;
+  candidates: Array<GuidedWinnerCandidate<T>>;
+  capabilityClassFilter?: GuidedCapabilityClass[] | null;
+}
+
+export type GuidedLayer2GroupReason =
+  | "winner_model_selected"
+  | "ambiguous_model_tradeoff"
+  | "invalid_constraints"
+  | "incomplete_candidate_coverage"
+  | "incomplete_balanced_evidence"
+  | "target_identity_mismatch"
+  | "capability_unavailable"
+  | "no_eligible_candidate"
+  | "no_candidates";
+
+export type GuidedLayer2ModelEvidenceIssue =
+  | "exact_model_identity_missing"
+  | "exact_model_identity_mismatch"
+  | "capability_metadata_inconsistent";
+
+export interface GuidedLayer2ModelFrontier<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  exactModelId: string;
+  model: string;
+  variant: string | null;
+  modelPath: string | null;
+  capabilityClass: GuidedCapabilityClass;
+  capabilityTotalParams: number | null;
+  capabilitySource: string | null;
+  evidenceIssues: GuidedLayer2ModelEvidenceIssue[];
+  candidateCount: number;
+  localDecision: GuidedWinnerPolicyDecision<T>;
+  primaryKvIdentities: string[];
+  targetKvIdentities: string[];
+  frontier: Array<GuidedWinnerCandidateDecision<T>>;
+}
+
+export interface GuidedLayer2CapabilityGroupDecision<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  capabilityClass: GuidedCapabilityClass;
+  status: "winner" | "no-winner";
+  reason: GuidedLayer2GroupReason;
+  candidateCount: number;
+  modelCount: number;
+  winnerModel: string | null;
+  winnerVariant: string | null;
+  winnerModelPath: string | null;
+  winnerExactModelId: string | null;
+  primaryKvIdentities: string[];
+  targetKvIdentities: string[];
+  modelFrontiers: Array<GuidedLayer2ModelFrontier<T>>;
+  evaluatedCandidates: Array<GuidedWinnerCandidateDecision<T>>;
+  frontier: Array<GuidedWinnerCandidateDecision<T>>;
+}
+
+export interface GuidedLayer2PolicyDecision<T extends WinnerPolicyResult = WinnerPolicyResult> {
+  category: "best-balanced-model";
+  grouping: "capability-class";
+  status: "evaluated" | "invalid";
+  reason: "capability_groups_evaluated" | "invalid_constraints";
+  constraints: GuidedWinnerConstraints;
+  constraintErrors: GuidedConstraintError[];
+  capabilityClassFilter: GuidedCapabilityClass[] | null;
+  availableCapabilityClasses: GuidedCapabilityClass[];
+  groups: Array<GuidedLayer2CapabilityGroupDecision<T>>;
+}
+
+const SHARED_ALLOCATION_EVIDENCE_MIB = 500;
+const SHARED_PRESSURE_EVIDENCE_MIB = 1024;
 
 function finiteNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function optionalFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function positiveInteger(value: unknown): number | null {
+  const number = optionalFiniteNumber(value);
+  return number !== null && number > 0 && Number.isInteger(number) ? number : null;
+}
+
+function nonEmpty(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function normalizeExactModelPath(value: unknown): string | null {
+  const path = nonEmpty(value);
+  if (!path) return null;
+  const slashNormalized = path.replaceAll("\\", "/");
+  const isUnc = slashNormalized.startsWith("//");
+  const collapsed = isUnc
+    ? "//" + slashNormalized.slice(2).replace(/\/{2,}/g, "/")
+    : slashNormalized.replace(/\/{2,}/g, "/");
+  const isWindowsDrive = /^[a-z]:($|\/)/i.test(collapsed);
+  return isWindowsDrive || isUnc ? collapsed.toLowerCase() : collapsed;
+}
+
+function normalizedVariant(value: unknown): string | null {
+  const variant = nonEmpty(value);
+  return variant ? variant.toLowerCase() : null;
+}
+
+export function validateGuidedWinnerConstraints(constraints: GuidedWinnerConstraints): GuidedConstraintError[] {
+  const errors = new Set<GuidedConstraintError>();
+  const floor = optionalFiniteNumber(constraints.evalFloorTps);
+  const profile = constraints.evalFloorProfile;
+  if (floor === null || floor < 0 || (floor === 0 && profile !== "crawl")) errors.add("eval_floor_missing");
+  if (profile !== "custom" && !isEvalFloorProfile(profile)) {
+    errors.add("eval_floor_profile_missing");
+  } else if (profile !== "custom" && floor !== null && floor !== EVAL_FLOOR_PROFILES[profile].evalFloorTps) {
+    errors.add("eval_floor_profile_mismatch");
+  }
+  if (!nonEmpty(constraints.evalFloorProvenance)) errors.add("eval_floor_provenance_missing");
+  if (positiveInteger(constraints.contextTokens) === null) errors.add("context_missing");
+  if (!nonEmpty(constraints.contextProvenance)) errors.add("context_provenance_missing");
+  if (positiveInteger(constraints.parallelism) === null) errors.add("parallelism_missing");
+  if (!nonEmpty(constraints.parallelismProvenance)) errors.add("parallelism_provenance_missing");
+
+  const required = Array.isArray(constraints.requiredWorkloads) ? constraints.requiredWorkloads : [];
+  if (required.length === 0) errors.add("required_workloads_missing");
+  const ids = new Set<string>();
+  for (const workload of required) {
+    const id = nonEmpty(workload?.id);
+    if (!id || ids.has(id) || (workload.kind !== "prefill" && workload.kind !== "kv-fill")
+      || positiveInteger(workload.targetTokens) === null) {
+      errors.add("required_workload_invalid");
+    }
+    if (id) ids.add(id);
+    if (!nonEmpty(workload?.provenance)) errors.add("required_workload_provenance_missing");
+    const minimumObservedTokens = positiveInteger(workload?.minimumObservedTokens);
+    if (minimumObservedTokens === null || (positiveInteger(workload?.targetTokens) ?? 0) < minimumObservedTokens) {
+      errors.add("required_workload_minimum_missing");
+    }
+    if (!nonEmpty(workload?.minimumObservedTokensProvenance)) {
+      errors.add("required_workload_minimum_provenance_missing");
+    }
+  }
+
+  const rankingWorkloadId = nonEmpty(constraints.rankingWorkloadId);
+  if (!rankingWorkloadId) errors.add("ranking_workload_missing");
+  else if (!ids.has(rankingWorkloadId)) errors.add("ranking_workload_not_required");
+
+  for (const resource of constraints.resourceConstraints ?? []) {
+    const validOperator = resource.operator === ">=" || resource.operator === "<=" || resource.operator === "=";
+    const validWorkload = resource.workloadId === "baseline" || ids.has(resource.workloadId);
+    if (!nonEmpty(resource.id) || !nonEmpty(resource.field) || !validOperator || !validWorkload
+      || optionalFiniteNumber(resource.value) === null || !nonEmpty(resource.unit)) {
+      errors.add("resource_constraint_invalid");
+    }
+    if (!nonEmpty(resource.provenance)) errors.add("resource_constraint_provenance_missing");
+    if (/%|percent|pct/i.test(String(resource.unit ?? "")) || /(?:^|_)pct(?:_|$)/i.test(String(resource.field ?? ""))) {
+      errors.add("resource_constraint_percentage_not_supported");
+    }
+    if (/(?:^|_)(?:ratio|fraction|saturation)(?:_|$)/i.test(String(resource.field ?? ""))
+      || /^(?:ratio|fraction|normalized|0\.\.1)$/i.test(String(resource.unit ?? "").trim())) {
+      errors.add("resource_constraint_relative_not_supported");
+    }
+  }
+  return [...errors];
+}
+
+function resultFailure(result: WinnerPolicyResult | null): string | null {
+  if (!result) return null;
+  const structuredCause = nonEmpty(result.failure?.cause);
+  const explicitReason = nonEmpty(result.failure_reason);
+  const error = nonEmpty(result.error);
+  if (result.ok === false) return structuredCause || explicitReason || error || "workload_failed";
+  if (structuredCause) return structuredCause;
+  if (error && /cudaMalloc|out of memory|failed to allocate/i.test(error)) return error;
+  if (String(result.kv_pressure ?? "").trim().toLowerCase() === "allocation-failed") {
+    return "kv_allocation_failed";
+  }
+  return null;
+}
+
+function resultContext(result: WinnerPolicyResult | null): number | null {
+  if (!result) return null;
+  const explicit = positiveInteger(result.requested_context_size);
+  return explicit ?? positiveInteger(ctxValue(result));
+}
+
+function resultParallelism(result: WinnerPolicyResult | null): number | null {
+  if (!result) return null;
+  const explicit = positiveInteger(result.requested_parallel);
+  if (explicit !== null) return explicit;
+  const match = String(result.extra_args ?? "").match(/(?:^|\s)(?:--parallel|-np)\s+(\d+)/);
+  return match ? positiveInteger(Number.parseInt(match[1], 10)) : null;
+}
+
+function resultGpuLayers(result: WinnerPolicyResult | null): number | null {
+  if (!result) return null;
+  const explicit = optionalFiniteNumber(result.requested_gpu_layers);
+  if (explicit !== null && explicit >= 0 && Number.isInteger(explicit)) return explicit;
+  const match = String(result.extra_args ?? "").match(/(?:^|\s)(?:--gpu-layers|-ngl)\s+(\d+)/);
+  return match ? optionalFiniteNumber(Number.parseInt(match[1], 10)) : null;
+}
+
+function resultCpuMoeLayers(result: WinnerPolicyResult | null): number | null {
+  if (!result) return null;
+  const explicit = optionalFiniteNumber(result.requested_n_cpu_moe);
+  if (explicit !== null && explicit >= 0 && Number.isInteger(explicit)) return explicit;
+  const match = String(result.extra_args ?? "").match(/(?:^|\s)(?:--n-cpu-moe|-ncmoe)\s+(\d+)/);
+  return match ? optionalFiniteNumber(Number.parseInt(match[1], 10)) : null;
+}
+
+function resultKvType(result: WinnerPolicyResult, side: "k" | "v"): string {
+  const explicit = side === "k" ? result.requested_cache_type_k : result.requested_cache_type_v;
+  if (nonEmpty(explicit)) return String(explicit).trim().toLowerCase();
+  const pattern = side === "k"
+    ? /(?:^|\s)(?:--cache-type-k|-ctk)\s+(\S+)/
+    : /(?:^|\s)(?:--cache-type-v|-ctv)\s+(\S+)/;
+  return String(result.extra_args ?? "").match(pattern)?.[1]?.toLowerCase() ?? "";
+}
+
+export function guidedKvProfile(result: WinnerPolicyResult | null): { profile: WinnerKvProfile; rank: number } {
+  if (!result) return { profile: "unknown", rank: 0 };
+  const classify = (value: string): WinnerKvProfile => {
+    if (!value || value === "f16" || value === "bf16") return "f16-bf16";
+    if (/^q8(?:_|$)/.test(value)) return "q8";
+    if (/^q4(?:_|$)/.test(value)) return "q4-rescue";
+    return "unknown";
+  };
+  const profiles = [classify(resultKvType(result, "k")), classify(resultKvType(result, "v"))];
+  if (profiles.includes("unknown")) return { profile: "unknown", rank: 0 };
+  if (profiles.includes("q4-rescue")) return { profile: "q4-rescue", rank: 1 };
+  if (profiles.includes("q8")) return { profile: "q8", rank: 2 };
+  return { profile: "f16-bf16", rank: 3 };
+}
+
+function workloadTargetTokens(result: WinnerPolicyResult, kind: GuidedRequiredWorkload["kind"]): number | null {
+  return kind === "prefill"
+    ? positiveInteger(result.prefill_target_tokens)
+    : positiveInteger(result.kv_fill_target_tokens);
+}
+
+function workloadObservedTokens(result: WinnerPolicyResult, kind: GuidedRequiredWorkload["kind"]): number | null {
+  return kind === "prefill"
+    ? positiveInteger(result.workload_prompt_tokens)
+    : positiveInteger(result.kv_fill_cached_tokens);
+}
+
+function observeRequiredWorkload<T extends WinnerPolicyResult>(
+  candidate: GuidedWinnerCandidate<T>,
+  definition: GuidedRequiredWorkload,
+): GuidedWorkloadDecision<T> {
+  const row = candidate.workloads[definition.id] ?? null;
+  if (!row) {
+    return { definition, status: "missing", evalTps: null, observedTokens: null, result: null, failure: null };
+  }
+  const failure = resultFailure(row);
+  if (failure) {
+    return {
+      definition,
+      status: "failed",
+      evalTps: optionalFiniteNumber(row.eval_tps),
+      observedTokens: workloadObservedTokens(row, definition.kind),
+      result: row,
+      failure,
+    };
+  }
+  const expectedTokens = positiveInteger(definition.targetTokens);
+  const minimumObservedTokens = positiveInteger(definition.minimumObservedTokens);
+  const observedTokens = workloadObservedTokens(row, definition.kind);
+  const valid = row.ok === true
+    && row.workload_kind === definition.kind
+    && expectedTokens !== null
+    && workloadTargetTokens(row, definition.kind) === expectedTokens;
+  if (valid && (minimumObservedTokens === null || observedTokens === null || observedTokens < minimumObservedTokens)) {
+    return {
+      definition,
+      status: "unconfirmed",
+      evalTps: optionalFiniteNumber(row.eval_tps),
+      observedTokens,
+      result: row,
+      failure: null,
+    };
+  }
+  return {
+    definition,
+    status: valid ? "observed" : "invalid",
+    evalTps: optionalFiniteNumber(row.eval_tps),
+    observedTokens,
+    result: row,
+    failure: null,
+  };
+}
+
+const BALANCED_AXIS_IDS: readonly GuidedBalancedAxisId[] = [
+  "targetEvalTps",
+  "targetPreparationMs",
+  "attributableVramMib",
+  "ramUsedPeakMib",
+  "sharedClass",
+];
+
+function sharedClassForPeak(sharedPeakMib: number): GuidedBalancedSharedClass {
+  if (sharedPeakMib < SHARED_ALLOCATION_EVIDENCE_MIB) return "below-material-shared";
+  if (sharedPeakMib < SHARED_PRESSURE_EVIDENCE_MIB) return "shared-allocated";
+  return "pressure-evidence";
+}
+
+function balancedSharedClassRank(value: GuidedBalancedSharedClass): number {
+  if (value === "below-material-shared") return 0;
+  if (value === "shared-allocated") return 1;
+  return 2;
+}
+
+function balancedAxesForWorkload<T extends WinnerPolicyResult>(
+  workload: GuidedWorkloadDecision<T> | null,
+): { axes: GuidedBalancedAxes | null; missing: GuidedBalancedAxisId[] } {
+  const row = workload?.status === "observed" ? workload.result : null;
+  if (!row || !workload) return { axes: null, missing: [...BALANCED_AXIS_IDS] };
+
+  const missing: GuidedBalancedAxisId[] = [];
+  const targetEvalTps = optionalFiniteNumber(workload.evalTps);
+  if (targetEvalTps === null || targetEvalTps < 0) missing.push("targetEvalTps");
+
+  const targetPreparationSource = workload.definition.kind === "prefill"
+    ? "server_prefill_ms"
+    : "kv_fill_ms";
+  const targetPreparationMs = optionalFiniteNumber(row[targetPreparationSource]);
+  if (targetPreparationMs === null || targetPreparationMs < 0) missing.push("targetPreparationMs");
+
+  const processVram = optionalFiniteNumber(row.vram_process_peak_mib);
+  const totalVram = optionalFiniteNumber(row.vram_total_peak_mib);
+  const baselineVram = optionalFiniteNumber(row.vram_baseline_mib);
+  let attributableVramMib: number | null = null;
+  let attributableVramSource: GuidedBalancedAxes["attributableVramSource"] | null = null;
+  if (processVram !== null && processVram >= 0) {
+    attributableVramMib = processVram;
+    attributableVramSource = "vram_process_peak_mib";
+  } else if (totalVram !== null && totalVram >= 0 && baselineVram !== null && baselineVram >= 0) {
+    attributableVramMib = Math.max(0, totalVram - baselineVram);
+    attributableVramSource = "vram_total_peak_mib_minus_baseline";
+  } else {
+    missing.push("attributableVramMib");
+  }
+
+  const ramUsedPeakMib = optionalFiniteNumber(row.ram_used_peak_mib);
+  if (ramUsedPeakMib === null || ramUsedPeakMib < 0) missing.push("ramUsedPeakMib");
+  const sharedPeakMib = optionalFiniteNumber(row.shared_peak_mib);
+  if (sharedPeakMib === null || sharedPeakMib < 0) missing.push("sharedClass");
+
+  if (missing.length > 0 || targetEvalTps === null || targetPreparationMs === null
+    || attributableVramMib === null || attributableVramSource === null
+    || ramUsedPeakMib === null || sharedPeakMib === null) {
+    return { axes: null, missing };
+  }
+  return {
+    axes: {
+      targetEvalTps,
+      targetPreparationMs,
+      targetPreparationSource,
+      attributableVramMib,
+      attributableVramSource,
+      ramUsedPeakMib,
+      sharedPeakMib,
+      sharedClass: sharedClassForPeak(sharedPeakMib),
+    },
+    missing: [],
+  };
+}
+
+function normalizedKvIdentity(result: WinnerPolicyResult | null): string {
+  if (!result) return "";
+  const normalize = (value: string): string => !value || value === "f16" ? "f16" : value;
+  return `${normalize(resultKvType(result, "k"))}/${normalize(resultKvType(result, "v"))}`;
+}
+
+function balancedTargetMatchesBaseline<T extends WinnerPolicyResult>(
+  candidate: GuidedWinnerCandidate<T>,
+  target: T | null,
+): boolean {
+  const baseline = candidate.baseline;
+  if (!baseline || !target) return false;
+  if (normalizedKvIdentity(baseline) !== normalizedKvIdentity(target)) return false;
+  const baselinePath = normalizeExactModelPath(baseline.model_path);
+  const targetPath = normalizeExactModelPath(target.model_path);
+  if (!baselinePath || !targetPath || baselinePath !== targetPath) return false;
+  if (normalizedVariant(baseline.variant) !== normalizedVariant(target.variant)) return false;
+  const targetModel = nonEmpty(target.model);
+  if (targetModel && targetModel !== candidate.model) return false;
+  const baselineGpuLayers = resultGpuLayers(baseline);
+  const targetGpuLayers = resultGpuLayers(target);
+  if (baselineGpuLayers !== targetGpuLayers) return false;
+  const baselineCpuMoeLayers = resultCpuMoeLayers(baseline);
+  const targetCpuMoeLayers = resultCpuMoeLayers(target);
+  return baselineCpuMoeLayers === targetCpuMoeLayers;
+}
+
+function addResultEvidence(
+  out: GuidedWinnerEvidence[],
+  result: WinnerPolicyResult | null,
+  source: "baseline" | string,
+): void {
+  if (!result) return;
+  const shared = optionalFiniteNumber(result.shared_peak_mib);
+  if (shared !== null && shared >= SHARED_ALLOCATION_EVIDENCE_MIB) {
+    out.push({
+      code: "shared_allocation",
+      source,
+      value: shared,
+      unit: "MiB",
+      detail: "Material shared allocation is retained as neutral evidence and is not an autonomous veto.",
+    });
+  }
+  if (shared !== null && shared >= SHARED_PRESSURE_EVIDENCE_MIB) {
+    out.push({
+      code: source === "baseline" ? "baseline_shared_pressure" : "workload_shared_pressure",
+      source,
+      value: shared,
+      unit: "MiB",
+      detail: source === "baseline"
+        ? "Baseline shared allocation is pressure/spill-risk evidence and requires target-workload confirmation."
+        : "Target-workload shared allocation is evidence, not an autonomous safety failure.",
+    });
+  }
+  const headroom = optionalFiniteNumber(result.headroom_mib);
+  if (headroom !== null) {
+    out.push({
+      code: "headroom_observed",
+      source,
+      value: headroom,
+      unit: "MiB",
+      detail: "Observed headroom is retained as evidence and is not an autonomous veto.",
+    });
+  }
+  if (String(result.kv_pressure ?? "").trim().toLowerCase() === "paging-correlated") {
+    out.push({
+      code: "paging_correlated",
+      source,
+      value: "paging-correlated",
+      unit: "label",
+      detail: "Paging correlation is measured evidence; the explicit absolute constraints remain authoritative.",
+    });
+  }
+  const failure = resultFailure(result);
+  if (failure) {
+    out.push({
+      code: "workload_failure",
+      source,
+      value: failure,
+      unit: "label",
+      detail: nonEmpty(result.failure?.evidence),
+    });
+  }
+}
+
+function constraintPassed(observed: number, constraint: GuidedAbsoluteResourceConstraint): boolean {
+  const expected = constraint.value as number;
+  if (constraint.operator === ">=") return observed >= expected;
+  if (constraint.operator === "<=") return observed <= expected;
+  return observed === expected;
+}
+
+export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
+  candidate: GuidedWinnerCandidate<T>,
+  constraints: GuidedWinnerConstraints,
+  category: GuidedWinnerCategory,
+): GuidedWinnerCandidateDecision<T> {
+  const reasons = new Set<GuidedWinnerIneligibilityReason>();
+  const evidence: GuidedWinnerEvidence[] = [];
+  const floor = optionalFiniteNumber(constraints.evalFloorTps);
+  const profile = constraints.evalFloorProfile;
+  const expectedContext = positiveInteger(constraints.contextTokens);
+  const expectedParallelism = positiveInteger(constraints.parallelism);
+  const baseline = candidate.baseline;
+  const baselineFailure = resultFailure(baseline);
+  let baselineStatus: WorkloadObservationStatus = "observed";
+
+  if (Object.values(candidate.inventoryStatusByWorkload ?? {}).some((status) =>
+    status !== "observed" && status !== "failed")) {
+    reasons.add("candidate_coverage_incomplete");
+  }
+
+  if (!nonEmpty(candidate.runConfigId)) reasons.add("run_config_id_missing");
+  if (!nonEmpty(candidate.model)) reasons.add("model_missing");
+  const capabilityTotalParams = optionalFiniteNumber(candidate.capabilityTotalParams);
+  const capabilitySource = nonEmpty(candidate.capabilitySource);
+  if (category === "right-sized") {
+    if (capabilityTotalParams === null || capabilityTotalParams <= 0) reasons.add("capability_total_missing");
+    if (!capabilitySource) reasons.add("capability_provenance_missing");
+    else if (capabilitySource !== "gguf-tensor-shapes") reasons.add("capability_provenance_invalid");
+  }
+
+  if (!baseline) {
+    baselineStatus = "missing";
+    reasons.add("baseline_missing");
+  } else if (baselineFailure) {
+    baselineStatus = "failed";
+    reasons.add("baseline_failed");
+  } else if (baseline.ok !== true || String(baseline.workload_kind ?? "baseline") !== "baseline"
+    || rowRole(baseline) !== "candidate") {
+    baselineStatus = "invalid";
+    reasons.add("baseline_invalid");
+  }
+
+  const baselineEvalTps = optionalFiniteNumber(baseline?.eval_tps);
+  if (baselineStatus === "observed") {
+    if (baselineEvalTps === null) reasons.add("baseline_eval_missing");
+    else if (floor !== null && profile && !evalTpsMeetsFloor(baselineEvalTps, floor, profile)) {
+      reasons.add("baseline_below_eval_floor");
+    }
+  }
+
+  const requiredWorkloads = Array.isArray(constraints.requiredWorkloads) ? constraints.requiredWorkloads : [];
+  const workloadDecisions = requiredWorkloads.map((definition) =>
+    observeRequiredWorkload(candidate, definition));
+  for (const workload of workloadDecisions) {
+    if (workload.status === "missing") reasons.add("required_workload_missing");
+    else if (workload.status === "failed") reasons.add("required_workload_failed");
+    else if (workload.status === "invalid") reasons.add("required_workload_invalid");
+    else if (workload.status === "unconfirmed") reasons.add("required_workload_cache_unconfirmed");
+    else if (workload.evalTps === null) reasons.add("required_workload_eval_missing");
+    else if (floor !== null && profile && !evalTpsMeetsFloor(workload.evalTps, floor, profile)) {
+      reasons.add("required_workload_below_eval_floor");
+    }
+  }
+
+  const rows = [
+    { id: "baseline", result: baseline },
+    ...workloadDecisions.map((workload) => ({ id: workload.definition.id, result: workload.result })),
+  ];
+  for (const { result } of rows) {
+    if (!result) continue;
+    const observedContext = resultContext(result);
+    if (observedContext === null) reasons.add("context_missing");
+    else if (expectedContext !== null && observedContext !== expectedContext) reasons.add("context_mismatch");
+    const observedParallelism = resultParallelism(result);
+    if (observedParallelism === null) reasons.add("parallelism_missing");
+    else if (expectedParallelism !== null && observedParallelism !== expectedParallelism) reasons.add("parallelism_mismatch");
+  }
+
+  const rankingWorkloadId = nonEmpty(constraints.rankingWorkloadId);
+  const rankingWorkload = workloadDecisions.find((workload) => workload.definition.id === rankingWorkloadId) ?? null;
+  const rankingEvalTps = rankingWorkload?.status === "observed" ? rankingWorkload.evalTps : null;
+  if (rankingEvalTps === null) reasons.add("ranking_workload_unavailable");
+  const kv = guidedKvProfile(rankingWorkload?.result ?? baseline);
+  if ((category === "right-sized" || category === "best-balanced-config") && kv.profile === "unknown") {
+    reasons.add("kv_profile_unknown");
+  }
+  addResultEvidence(evidence, baseline, "baseline");
+  for (const workload of workloadDecisions) {
+    addResultEvidence(evidence, workload.result, workload.definition.id);
+  }
+
+  for (const resource of constraints.resourceConstraints ?? []) {
+    const row = resource.workloadId === "baseline"
+      ? baseline
+      : candidate.workloads[resource.workloadId] ?? null;
+    const observed = row ? optionalFiniteNumber(row[resource.field]) : null;
+    if (observed === null) {
+      reasons.add(`resource_constraint_missing:${resource.id}`);
+      continue;
+    }
+    evidence.push({
+      code: "resource_constraint_observed",
+      source: resource.workloadId,
+      value: observed,
+      unit: resource.unit,
+      detail: `${resource.field} ${resource.operator} ${String(resource.value)}`,
+    });
+    if (!constraintPassed(observed, resource)) {
+      reasons.add(`resource_constraint_failed:${resource.id}`);
+    }
+  }
+
+  const balancedObservation = category === "best-balanced-config"
+    ? balancedAxesForWorkload(rankingWorkload)
+    : { axes: null, missing: [] as GuidedBalancedAxisId[] };
+  if (category === "best-balanced-config" && reasons.size === 0) {
+    for (const axis of balancedObservation.missing) reasons.add(`balanced_metric_missing:${axis}`);
+    if (balancedObservation.missing.length === 0
+      && !balancedTargetMatchesBaseline(candidate, rankingWorkload?.result ?? null)) {
+      reasons.add("balanced_target_identity_mismatch");
+    }
+  }
+
+  return {
+    candidate,
+    eligible: reasons.size === 0,
+    ineligibilityReasons: [...reasons],
+    baselineStatus,
+    baselineEvalTps,
+    workloads: workloadDecisions,
+    rankingEvalTps,
+    capabilityTotalParams,
+    capabilitySource,
+    kvProfile: kv.profile,
+    kvRank: kv.rank,
+    rescueSourceKvIdentity: null,
+    evidence,
+    balancedAxes: balancedObservation.axes,
+    tradeoffs: [],
+    dominatedByRunConfigIds: [],
+  };
+}
+
+interface VerifiedQ4Rescue {
+  verified: boolean;
+  sourceKvIdentity: string | null;
+}
+
+function verifiedQ4Rescue<T extends WinnerPolicyResult>(
+  decision: GuidedWinnerCandidateDecision<T>,
+  allCandidates: Array<GuidedWinnerCandidate<T>>,
+  constraints: GuidedWinnerConstraints,
+): VerifiedQ4Rescue {
+  if (decision.kvProfile !== "q4-rescue") return { verified: true, sourceKvIdentity: null };
+  const baseline = decision.candidate.baseline;
+  if (!baseline || String(baseline.conditional_kind ?? "").trim().toLowerCase() !== "kv_rescue") {
+    return { verified: false, sourceKvIdentity: null };
+  }
+  const sourceId = nonEmpty(baseline.conditional_source_id);
+  if (!sourceId) return { verified: false, sourceKvIdentity: null };
+  const sources = allCandidates.filter((candidate) => nonEmpty(candidate.baseline?.id) === sourceId);
+  if (sources.length !== 1) return { verified: false, sourceKvIdentity: null };
+  const source = sources[0]!;
+  const sourceBaseline = source.baseline;
+  if (!sourceBaseline) return { verified: false, sourceKvIdentity: null };
+
+  const rankingWorkloadId = nonEmpty(constraints.rankingWorkloadId);
+  const rankingDefinition = constraints.requiredWorkloads.find((workload) =>
+    nonEmpty(workload.id) === rankingWorkloadId) ?? null;
+  const rankingRow = rankingWorkloadId ? source.workloads[rankingWorkloadId] ?? null : null;
+  const directCapacityFailure = [
+    { row: sourceBaseline, isRankingWorkload: false },
+    { row: rankingRow, isRankingWorkload: true },
+  ].find(({ row, isRankingWorkload }) => {
+    if (!row) return false;
+    const failure = resultFailure(row);
+    if (failure !== "load_oom" && failure !== "cuda_kv_cache_oom") return false;
+    if (isRankingWorkload) {
+      if (!rankingDefinition
+        || row.workload_kind !== rankingDefinition.kind
+        || workloadTargetTokens(row, rankingDefinition.kind) !== positiveInteger(rankingDefinition.targetTokens)) {
+        return false;
+      }
+      const rowWorkloadId = nonEmpty(row.workload_id);
+      if (rowWorkloadId && rowWorkloadId !== rankingWorkloadId) return false;
+    }
+    return balancedTargetMatchesBaseline(source, row)
+      && resultContext(row) === resultContext(sourceBaseline)
+      && resultParallelism(row) === resultParallelism(sourceBaseline);
+  });
+  if (!directCapacityFailure) return { verified: false, sourceKvIdentity: null };
+
+  const candidatePath = normalizeExactModelPath(baseline.model_path);
+  const sourcePath = normalizeExactModelPath(sourceBaseline.model_path);
+  if (!candidatePath || candidatePath !== sourcePath) return { verified: false, sourceKvIdentity: null };
+  if (normalizedVariant(baseline.variant) !== normalizedVariant(sourceBaseline.variant)) {
+    return { verified: false, sourceKvIdentity: null };
+  }
+  if (source.model !== decision.candidate.model
+    || source.capabilityTotalParams !== decision.candidate.capabilityTotalParams
+    || source.capabilitySource !== decision.candidate.capabilitySource) {
+    return { verified: false, sourceKvIdentity: null };
+  }
+  const sourceFingerprint = nonEmpty(sourceBaseline.target_fingerprint);
+  const rescueFingerprint = nonEmpty(baseline.target_fingerprint);
+  if ((sourceFingerprint || rescueFingerprint) && sourceFingerprint !== rescueFingerprint) {
+    return { verified: false, sourceKvIdentity: null };
+  }
+  if (resultContext(sourceBaseline) !== resultContext(baseline)
+    || resultParallelism(sourceBaseline) !== resultParallelism(baseline)
+    || resultGpuLayers(sourceBaseline) !== resultGpuLayers(baseline)
+    || resultCpuMoeLayers(sourceBaseline) !== resultCpuMoeLayers(baseline)
+    || resultGpuLayers(baseline) === null) {
+    return { verified: false, sourceKvIdentity: null };
+  }
+  const sourceKv = guidedKvProfile(sourceBaseline);
+  return sourceKv.rank > decision.kvRank
+    ? { verified: true, sourceKvIdentity: normalizedKvIdentity(sourceBaseline) }
+    : { verified: false, sourceKvIdentity: null };
+}
+
+function withIneligibilityReason<T extends WinnerPolicyResult>(
+  decision: GuidedWinnerCandidateDecision<T>,
+  reason: GuidedWinnerIneligibilityReason,
+): GuidedWinnerCandidateDecision<T> {
+  return {
+    ...decision,
+    eligible: false,
+    ineligibilityReasons: [...new Set<GuidedWinnerIneligibilityReason>([
+      ...decision.ineligibilityReasons,
+      reason,
+    ])],
+  };
+}
+
+function balancedAxisComparison(
+  left: GuidedBalancedAxes,
+  right: GuidedBalancedAxes,
+  axis: GuidedBalancedAxisId,
+): number {
+  const leftValue = axis === "sharedClass" ? balancedSharedClassRank(left.sharedClass) : left[axis];
+  const rightValue = axis === "sharedClass" ? balancedSharedClassRank(right.sharedClass) : right[axis];
+  if (leftValue === rightValue) return 0;
+  if (axis === "targetEvalTps") return leftValue > rightValue ? 1 : -1;
+  return leftValue < rightValue ? 1 : -1;
+}
+
+function balancedTradeoff(
+  left: GuidedWinnerCandidateDecision,
+  right: GuidedWinnerCandidateDecision,
+): GuidedBalancedTradeoff {
+  const betterOn: GuidedBalancedAxisId[] = [];
+  const worseOn: GuidedBalancedAxisId[] = [];
+  const equalOn: GuidedBalancedAxisId[] = [];
+  for (const axis of BALANCED_AXIS_IDS) {
+    const comparison = balancedAxisComparison(left.balancedAxes!, right.balancedAxes!, axis);
+    if (comparison > 0) betterOn.push(axis);
+    else if (comparison < 0) worseOn.push(axis);
+    else equalOn.push(axis);
+  }
+  return {
+    againstRunConfigId: right.candidate.runConfigId,
+    betterOn,
+    worseOn,
+    equalOn,
+  };
+}
+
+function balancedDominates(
+  left: GuidedWinnerCandidateDecision,
+  right: GuidedWinnerCandidateDecision,
+): boolean {
+  if (!left.balancedAxes || !right.balancedAxes) return false;
+  const comparisons = BALANCED_AXIS_IDS.map((axis) =>
+    balancedAxisComparison(left.balancedAxes!, right.balancedAxes!, axis));
+  return comparisons.every((comparison) => comparison >= 0)
+    && comparisons.some((comparison) => comparison > 0);
+}
+
+function balancedScopeMismatch<T extends WinnerPolicyResult>(
+  candidates: Array<GuidedWinnerCandidateDecision<T>>,
+  rankingWorkloadId: string,
+): { model: boolean; target: boolean } {
+  const models = new Set(candidates.map((decision) => decision.candidate.model));
+  const modelPaths = new Set<string>();
+  const kvIdentities = new Set<string>();
+  for (const decision of candidates) {
+    const workload = decision.workloads.find((item) => item.definition.id === rankingWorkloadId);
+    const row = workload?.result ?? null;
+    const modelPath = nonEmpty(row?.model_path) ?? nonEmpty(decision.candidate.baseline?.model_path);
+    if (modelPath) modelPaths.add(modelPath);
+    kvIdentities.add(normalizedKvIdentity(row));
+  }
+  return {
+    model: models.size > 1,
+    target: modelPaths.size > 1 || kvIdentities.size > 1,
+  };
+}
+
+function decorateBalancedCandidates<T extends WinnerPolicyResult>(
+  candidates: Array<GuidedWinnerCandidateDecision<T>>,
+): Array<GuidedWinnerCandidateDecision<T>> {
+  return candidates.map((candidate) => {
+    if (!candidate.eligible || !candidate.balancedAxes) return candidate;
+    const peers = candidates.filter((other) => other !== candidate && other.eligible && other.balancedAxes);
+    return {
+      ...candidate,
+      tradeoffs: peers.map((other) => balancedTradeoff(candidate, other)),
+      dominatedByRunConfigIds: peers
+        .filter((other) => balancedDominates(other, candidate))
+        .map((other) => other.candidate.runConfigId),
+    };
+  });
+}
+
+interface PreparedLayer2Model<T extends WinnerPolicyResult> {
+  exactModelId: string;
+  identityKey: string;
+  model: string;
+  variant: string | null;
+  modelPath: string | null;
+  capabilityClass: GuidedCapabilityClass;
+  capabilityTotalParams: number | null;
+  capabilitySource: string | null;
+  evidenceIssues: GuidedLayer2ModelEvidenceIssue[];
+  candidates: Array<GuidedWinnerCandidate<T>>;
+}
+
+interface CandidateExactModelIdentity {
+  exactModelId: string;
+  identityKey: string;
+  model: string;
+  variant: string | null;
+  modelPath: string | null;
+  evidenceIssues: GuidedLayer2ModelEvidenceIssue[];
+}
+
+function candidateRows<T extends WinnerPolicyResult>(candidate: GuidedWinnerCandidate<T>): T[] {
+  return [
+    candidate.baseline,
+    ...Object.values(candidate.workloads),
+  ].filter((row): row is T => Boolean(row));
+}
+
+function exactModelIdentity<T extends WinnerPolicyResult>(
+  candidate: GuidedWinnerCandidate<T>,
+): CandidateExactModelIdentity {
+  const rows = candidateRows(candidate);
+  const model = nonEmpty(candidate.model) ?? "";
+  const normalizedPaths = rows.map((row) => normalizeExactModelPath(row.model_path));
+  const paths = new Set(normalizedPaths.filter((path): path is string => path !== null));
+  const variants = new Set(rows
+    .map((row) => normalizedVariant(row.variant))
+    .filter((variant): variant is string => variant !== null));
+  const rowModels = new Set(rows
+    .map((row) => nonEmpty(row.model))
+    .filter((rowModel): rowModel is string => rowModel !== null));
+  const evidenceIssues = new Set<GuidedLayer2ModelEvidenceIssue>();
+
+  if (rows.length === 0 || paths.size === 0 || variants.size === 0) {
+    evidenceIssues.add("exact_model_identity_missing");
+  }
+  if (paths.size > 1 || normalizedPaths.some((path) => path === null)
+    || variants.size > 1 || rowModels.size > 1
+    || [...rowModels].some((rowModel) => rowModel !== model)) {
+    evidenceIssues.add("exact_model_identity_mismatch");
+  }
+
+  const normalizedPath = paths.size === 1 ? [...paths][0]! : null;
+  const modelPath = normalizedPath
+    ? nonEmpty(rows.find((row) => normalizeExactModelPath(row.model_path) === normalizedPath)?.model_path)
+    : null;
+  const normalizedModelVariant = variants.size === 1 ? [...variants][0]! : "";
+  const variant = normalizedModelVariant
+    ? nonEmpty(rows.find((row) => normalizedVariant(row.variant) === normalizedModelVariant)?.variant)
+    : null;
+  const verified = normalizedPath !== null && evidenceIssues.size === 0;
+  const identityKey = verified
+    ? normalizedPath + "\u0000" + normalizedModelVariant
+    : "invalid\u0000" + candidate.runConfigId;
+  const exactModelId = verified
+    ? modelPath + (variant ? " :: " + variant : "")
+    : "unverified :: " + candidate.runConfigId;
+  return {
+    exactModelId,
+    identityKey,
+    model,
+    variant,
+    modelPath,
+    evidenceIssues: [...evidenceIssues],
+  };
+}
+
+function prepareLayer2Models<T extends WinnerPolicyResult>(
+  candidates: Array<GuidedWinnerCandidate<T>>,
+): Array<PreparedLayer2Model<T>> {
+  const grouped = new Map<string, {
+    identities: CandidateExactModelIdentity[];
+    candidates: Array<GuidedWinnerCandidate<T>>;
+  }>();
+  for (const candidate of candidates) {
+    const identity = exactModelIdentity(candidate);
+    const current = grouped.get(identity.identityKey);
+    if (current) {
+      current.identities.push(identity);
+      current.candidates.push(candidate);
+    } else {
+      grouped.set(identity.identityKey, { identities: [identity], candidates: [candidate] });
+    }
+  }
+
+  return [...grouped.values()].map(({ identities, candidates: modelCandidates }) => {
+    const first = identities[0]!;
+    const evidenceIssues = new Set(identities.flatMap((identity) => identity.evidenceIssues));
+    const models = new Set(identities.map((identity) => identity.model));
+    const variants = new Set(identities.map((identity) => normalizedVariant(identity.variant) ?? ""));
+    const paths = new Set(identities.map((identity) => normalizeExactModelPath(identity.modelPath) ?? ""));
+    if (models.size !== 1 || variants.size !== 1 || paths.size !== 1) {
+      evidenceIssues.add("exact_model_identity_mismatch");
+    }
+
+    const capabilityRows = modelCandidates.map((candidate) => ({
+      total: optionalFiniteNumber(candidate.capabilityTotalParams),
+      source: nonEmpty(candidate.capabilitySource),
+    }));
+    const verifiedCapabilities = capabilityRows.filter((capability) =>
+      capability.source === "gguf-tensor-shapes"
+      && capability.total !== null
+      && capability.total > 0);
+    const capabilityIdentities = new Set(capabilityRows.map((capability) =>
+      (capability.source ?? "") + "\u0000" + String(capability.total ?? "")));
+    const allVerified = verifiedCapabilities.length === capabilityRows.length;
+    if (capabilityRows.length > 1
+      && (capabilityIdentities.size !== 1
+        || (verifiedCapabilities.length > 0 && !allVerified))) {
+      evidenceIssues.add("capability_metadata_inconsistent");
+    }
+    const capability = allVerified && capabilityIdentities.size === 1
+      ? verifiedCapabilities[0]!
+      : null;
+    const capabilityClass = capability
+      ? capabilityClassForTotalParamsB(capability.total! / 1e9)
+      : "unknown";
+
+    return {
+      exactModelId: first.exactModelId,
+      identityKey: first.identityKey,
+      model: first.model,
+      variant: first.variant,
+      modelPath: first.modelPath,
+      capabilityClass,
+      capabilityTotalParams: capability?.total ?? null,
+      capabilitySource: capability?.source ?? null,
+      evidenceIssues: [...evidenceIssues],
+      candidates: modelCandidates,
+    };
+  }).sort((left, right) =>
+    left.model.localeCompare(right.model)
+    || (left.variant ?? "").localeCompare(right.variant ?? "")
+    || (left.modelPath ?? "").localeCompare(right.modelPath ?? ""));
+}
+
+function orderedCapabilityClasses(classes: Iterable<GuidedCapabilityClass>): GuidedCapabilityClass[] {
+  const selected = new Set(classes);
+  return GUIDED_CAPABILITY_CLASSES.filter((capabilityClass) => selected.has(capabilityClass));
+}
+
+function targetKvIdentitiesForFrontier<T extends WinnerPolicyResult>(
+  frontier: Array<GuidedWinnerCandidateDecision<T>>,
+  rankingWorkloadId: string | null,
+): string[] {
+  if (!rankingWorkloadId) return [];
+  const identities = frontier
+    .filter((candidate) => candidate.eligible)
+    .map((candidate) => candidate.workloads
+      .find((workload) => workload.definition.id === rankingWorkloadId)?.result ?? null)
+    .map((result) => normalizedKvIdentity(result))
+    .filter((identity) => identity.length > 0);
+  return [...new Set(identities)].sort();
+}
+
+function primaryKvIdentitiesForFrontier<T extends WinnerPolicyResult>(
+  frontier: Array<GuidedWinnerCandidateDecision<T>>,
+  rankingWorkloadId: string | null,
+): string[] {
+  if (!rankingWorkloadId) return [];
+  const identities = frontier
+    .filter((candidate) => candidate.eligible)
+    .map((candidate) => {
+      if (candidate.kvProfile === "q4-rescue") return candidate.rescueSourceKvIdentity ?? "";
+      const target = candidate.workloads
+        .find((workload) => workload.definition.id === rankingWorkloadId)?.result ?? null;
+      return normalizedKvIdentity(target);
+    })
+    .filter((identity) => identity.length > 0);
+  return [...new Set(identities)].sort();
+}
+
+function modelFrontiersForCapabilityClass<T extends WinnerPolicyResult>(
+  capabilityClass: GuidedCapabilityClass,
+  constraints: GuidedWinnerConstraints,
+  models: Array<PreparedLayer2Model<T>>,
+): Array<GuidedLayer2ModelFrontier<T>> {
+  return models.map((prepared) => {
+    const localDecision = evaluateGuidedWinnerPolicy({
+      category: "best-balanced-config",
+      constraints,
+      candidates: prepared.candidates,
+    });
+    const rankingWorkloadId = nonEmpty(constraints.rankingWorkloadId);
+    return {
+      exactModelId: prepared.exactModelId,
+      model: prepared.model,
+      variant: prepared.variant,
+      modelPath: prepared.modelPath,
+      capabilityClass,
+      capabilityTotalParams: prepared.capabilityTotalParams,
+      capabilitySource: prepared.capabilitySource,
+      evidenceIssues: prepared.evidenceIssues,
+      candidateCount: prepared.candidates.length,
+      localDecision,
+      primaryKvIdentities: primaryKvIdentitiesForFrontier(
+        localDecision.balancedFrontier,
+        rankingWorkloadId,
+      ),
+      targetKvIdentities: targetKvIdentitiesForFrontier(
+        localDecision.balancedFrontier,
+        rankingWorkloadId,
+      ),
+      frontier: localDecision.balancedFrontier,
+    };
+  });
+}
+
+function evaluateLayer2CapabilityGroup<T extends WinnerPolicyResult>(
+  capabilityClass: GuidedCapabilityClass,
+  constraints: GuidedWinnerConstraints,
+  constraintErrors: GuidedConstraintError[],
+  models: Array<PreparedLayer2Model<T>>,
+): GuidedLayer2CapabilityGroupDecision<T> {
+  const modelFrontiers = modelFrontiersForCapabilityClass(capabilityClass, constraints, models);
+  const localFrontier = modelFrontiers.flatMap((model) => model.frontier);
+  const primaryAvailable = localFrontier.some((candidate) =>
+    candidate.eligible && candidate.kvProfile !== "q4-rescue");
+  const admittedCandidates = primaryAvailable
+    ? localFrontier.map((candidate) => candidate.eligible && candidate.kvProfile === "q4-rescue"
+      ? withIneligibilityReason(candidate, "q4_primary_available")
+      : candidate)
+    : localFrontier;
+  const evaluatedCandidates = decorateBalancedCandidates(admittedCandidates);
+  const frontier = evaluatedCandidates.filter((candidate) =>
+    candidate.eligible && candidate.balancedAxes && candidate.dominatedByRunConfigIds.length === 0);
+  const rankingWorkloadId = nonEmpty(constraints.rankingWorkloadId);
+  const primaryKvIdentities = primaryKvIdentitiesForFrontier(evaluatedCandidates, rankingWorkloadId);
+  const targetKvIdentities = targetKvIdentitiesForFrontier(evaluatedCandidates, rankingWorkloadId);
+  const candidateCount = models.reduce((total, model) => total + model.candidates.length, 0);
+  const base = {
+    capabilityClass,
+    candidateCount,
+    modelCount: modelFrontiers.length,
+    winnerModel: null,
+    winnerVariant: null,
+    winnerModelPath: null,
+    winnerExactModelId: null,
+    primaryKvIdentities,
+    targetKvIdentities,
+    modelFrontiers,
+    evaluatedCandidates,
+    frontier,
+  };
+
+  if (constraintErrors.length > 0) {
+    return { ...base, status: "no-winner", reason: "invalid_constraints" };
+  }
+  if (candidateCount === 0) {
+    return { ...base, status: "no-winner", reason: "no_candidates" };
+  }
+  if (modelFrontiers.some((model) => model.localDecision.reason === "incomplete_candidate_coverage")) {
+    return { ...base, status: "no-winner", reason: "incomplete_candidate_coverage" };
+  }
+  if (modelFrontiers.some((model) =>
+    model.evidenceIssues.length > 0
+    || model.localDecision.reason === "incomplete_balanced_evidence")) {
+    return { ...base, status: "no-winner", reason: "incomplete_balanced_evidence" };
+  }
+  if (capabilityClass === "unknown") {
+    return { ...base, status: "no-winner", reason: "capability_unavailable" };
+  }
+  if (primaryKvIdentities.length > 1 || targetKvIdentities.length > 1) {
+    return {
+      ...base,
+      status: "no-winner",
+      reason: "target_identity_mismatch",
+      frontier: [],
+    };
+  }
+  if (frontier.length === 0) {
+    return { ...base, status: "no-winner", reason: "no_eligible_candidate" };
+  }
+
+  const ownerByCandidate = new Map<GuidedWinnerCandidate<T>, GuidedLayer2ModelFrontier<T>>();
+  for (const model of modelFrontiers) {
+    for (const candidate of model.localDecision.candidates) {
+      ownerByCandidate.set(candidate.candidate, model);
+    }
+  }
+  const frontierModels = new Set(frontier
+    .map((candidate) => ownerByCandidate.get(candidate.candidate)?.exactModelId)
+    .filter((exactModelId): exactModelId is string => Boolean(exactModelId)));
+  if (frontierModels.size !== 1) {
+    return { ...base, status: "no-winner", reason: "ambiguous_model_tradeoff" };
+  }
+  const winner = modelFrontiers.find((model) => model.exactModelId === [...frontierModels][0]) ?? null;
+  if (!winner) {
+    return { ...base, status: "no-winner", reason: "incomplete_balanced_evidence" };
+  }
+  return {
+    ...base,
+    status: "winner",
+    reason: "winner_model_selected",
+    winnerModel: winner.model,
+    winnerVariant: winner.variant,
+    winnerModelPath: winner.modelPath,
+    winnerExactModelId: winner.exactModelId,
+  };
+}
+
+export function evaluateGuidedLayer2Policy<T extends WinnerPolicyResult>(
+  input: GuidedLayer2PolicyInput<T>,
+): GuidedLayer2PolicyDecision<T> {
+  const constraintErrors = validateGuidedWinnerConstraints(input.constraints);
+  const models = prepareLayer2Models(input.candidates);
+  const modelsByClass = new Map<GuidedCapabilityClass, Array<PreparedLayer2Model<T>>>();
+  for (const model of models) {
+    modelsByClass.set(model.capabilityClass, [...(modelsByClass.get(model.capabilityClass) ?? []), model]);
+  }
+  const availableCapabilityClasses = orderedCapabilityClasses(modelsByClass.keys());
+  const capabilityClassFilter = input.capabilityClassFilter === undefined || input.capabilityClassFilter === null
+    ? null
+    : orderedCapabilityClasses(input.capabilityClassFilter);
+  const groupedClasses = capabilityClassFilter ?? availableCapabilityClasses;
+  const groups = groupedClasses.map((capabilityClass) => evaluateLayer2CapabilityGroup(
+    capabilityClass,
+    input.constraints,
+    constraintErrors,
+    modelsByClass.get(capabilityClass) ?? [],
+  ));
+  return {
+    category: "best-balanced-model",
+    grouping: "capability-class",
+    status: constraintErrors.length > 0 ? "invalid" : "evaluated",
+    reason: constraintErrors.length > 0 ? "invalid_constraints" : "capability_groups_evaluated",
+    constraints: input.constraints,
+    constraintErrors,
+    capabilityClassFilter,
+    availableCapabilityClasses,
+    groups,
+  };
+}
+function fastestUsableOrder<T extends WinnerPolicyResult>(
+  left: GuidedWinnerCandidateDecision<T>,
+  right: GuidedWinnerCandidateDecision<T>,
+): number {
+  return (right.rankingEvalTps ?? -Infinity) - (left.rankingEvalTps ?? -Infinity);
+}
+
+function rightSizedOrder<T extends WinnerPolicyResult>(
+  left: GuidedWinnerCandidateDecision<T>,
+  right: GuidedWinnerCandidateDecision<T>,
+): number {
+  const capability = (right.capabilityTotalParams ?? -Infinity) - (left.capabilityTotalParams ?? -Infinity);
+  if (capability !== 0) return capability;
+  if (left.candidate.model === right.candidate.model && left.kvRank !== right.kvRank) {
+    return right.kvRank - left.kvRank;
+  }
+  if (left.candidate.model === right.candidate.model) {
+    return (right.rankingEvalTps ?? -Infinity) - (left.rankingEvalTps ?? -Infinity);
+  }
+  return 0;
+}
+
+function equivalentTopCandidates<T extends WinnerPolicyResult>(
+  category: Exclude<GuidedWinnerCategory, "best-balanced-config">,
+  left: GuidedWinnerCandidateDecision<T>,
+  right: GuidedWinnerCandidateDecision<T>,
+): boolean {
+  if (category === "fastest-usable-eval") return left.rankingEvalTps === right.rankingEvalTps;
+  if (left.capabilityTotalParams !== right.capabilityTotalParams) return false;
+  if (left.candidate.model !== right.candidate.model) return true;
+  return left.kvRank === right.kvRank && left.rankingEvalTps === right.rankingEvalTps;
+}
+
+export function evaluateGuidedWinnerPolicy<T extends WinnerPolicyResult>(
+  input: GuidedWinnerPolicyInput<T>,
+): GuidedWinnerPolicyDecision<T> {
+  const constraintErrors = validateGuidedWinnerConstraints(input.constraints);
+  let candidates = input.candidates.map((candidate) => {
+    const decision = evaluateGuidedWinnerCandidate(candidate, input.constraints, input.category);
+    const rescue = verifiedQ4Rescue(decision, input.candidates, input.constraints);
+    if (rescue.verified) {
+      return { ...decision, rescueSourceKvIdentity: rescue.sourceKvIdentity };
+    }
+    return withIneligibilityReason(decision, "q4_requires_rescue_evidence");
+  });
+  const base = () => ({
+    category: input.category,
+    constraints: input.constraints,
+    constraintErrors,
+    candidates,
+    balancedFrontier: [] as Array<GuidedWinnerCandidateDecision<T>>,
+  });
+
+  if (constraintErrors.length > 0) {
+    return { ...base(), status: "no-winner", reason: "invalid_constraints", winner: null };
+  }
+
+  const incompleteCoverage = candidates.some((candidate) => {
+    if (candidate.ineligibilityReasons.includes("candidate_coverage_incomplete")) return true;
+    const coverageGap = candidate.ineligibilityReasons.includes("required_workload_missing")
+      || candidate.ineligibilityReasons.includes("required_workload_cache_unconfirmed");
+    if (!coverageGap) return false;
+    return candidate.ineligibilityReasons.every((reason) =>
+      reason === "required_workload_missing"
+      || reason === "required_workload_cache_unconfirmed"
+      || reason === "ranking_workload_unavailable");
+  });
+  if (incompleteCoverage) {
+    return { ...base(), status: "no-winner", reason: "incomplete_candidate_coverage", winner: null };
+  }
+
+  if (input.category === "best-balanced-config") {
+    const isBalancedEvidenceReason = (reason: GuidedWinnerIneligibilityReason): boolean =>
+      reason === "balanced_target_identity_mismatch"
+      || reason.startsWith("balanced_metric_missing:");
+    const incompleteBalancedEvidence = candidates.some((candidate) => {
+      const hasIncompleteEvidence = candidate.ineligibilityReasons.some(isBalancedEvidenceReason);
+      return hasIncompleteEvidence && candidate.ineligibilityReasons.every(isBalancedEvidenceReason);
+    });
+    if (incompleteBalancedEvidence) {
+      return { ...base(), status: "no-winner", reason: "incomplete_balanced_evidence", winner: null };
+    }
+
+    const primaryAvailable = candidates.some((candidate) =>
+      candidate.eligible && candidate.kvProfile !== "q4-rescue");
+    if (primaryAvailable) {
+      candidates = candidates.map((candidate) =>
+        candidate.eligible && candidate.kvProfile === "q4-rescue"
+          ? withIneligibilityReason(candidate, "q4_primary_available")
+          : candidate);
+    }
+
+    const eligibleBeforeScope = candidates.filter((candidate) => candidate.eligible);
+    if (eligibleBeforeScope.length === 0) {
+      return { ...base(), status: "no-winner", reason: "no_eligible_candidate", winner: null };
+    }
+
+    const rankingWorkloadId = nonEmpty(input.constraints.rankingWorkloadId)!;
+    const scopeMismatch = balancedScopeMismatch(eligibleBeforeScope, rankingWorkloadId);
+    if (scopeMismatch.model || scopeMismatch.target) {
+      candidates = candidates.map((candidate) => {
+        if (!candidate.eligible) return candidate;
+        return withIneligibilityReason(
+          candidate,
+          scopeMismatch.model ? "balanced_model_mismatch" : "balanced_target_identity_mismatch",
+        );
+      });
+      return { ...base(), status: "no-winner", reason: "incomplete_balanced_evidence", winner: null };
+    }
+
+    candidates = decorateBalancedCandidates(candidates);
+    const balancedFrontier = candidates.filter((candidate) =>
+      candidate.eligible && candidate.balancedAxes && candidate.dominatedByRunConfigIds.length === 0);
+    const balancedBase = { ...base(), balancedFrontier };
+    if (balancedFrontier.length === 1) {
+      return {
+        ...balancedBase,
+        status: "winner",
+        reason: "winner_selected",
+        winner: balancedFrontier[0],
+      };
+    }
+    return {
+      ...balancedBase,
+      status: "no-winner",
+      reason: "ambiguous_balanced_tradeoff",
+      winner: null,
+    };
+  }
+
+  const order = input.category === "fastest-usable-eval" ? fastestUsableOrder : rightSizedOrder;
+  const eligible = candidates.filter((candidate) => candidate.eligible).sort(order);
+  if (eligible.length === 0) {
+    return { ...base(), status: "no-winner", reason: "no_eligible_candidate", winner: null };
+  }
+  if (eligible[1] && equivalentTopCandidates(input.category, eligible[0], eligible[1])) {
+    return { ...base(), status: "no-winner", reason: "ambiguous_top_candidates", winner: null };
+  }
+  return { ...base(), status: "winner", reason: "winner_selected", winner: eligible[0] };
 }
 
 export function ctxValue(result: WinnerPolicyResult): number {
   if (result.ctx_size !== null && result.ctx_size !== undefined) return finiteNumber(result.ctx_size);
   const match = String(result.extra_args ?? "").match(/--ctx-size\s+(\d+)/);
   return match ? Number(match[1]) : 0;
-}
-
-export function kvQualityValue(result: WinnerPolicyResult): number {
-  const args = String(result.extra_args ?? "");
-  const quality = (kv: string): number => {
-    const normalized = kv.toLowerCase();
-    const numMatch = normalized.match(/^q(\d+)(?:_(\d+))?/);
-    if (numMatch) return Number(numMatch[1]) * 10 + Number(numMatch[2] ?? 0);
-    if (normalized === "f16" || normalized === "bf16") return 160;
-    if (normalized === "f32") return 320;
-    return 0;
-  };
-  const k = quality(args.match(/--cache-type-k\s+(\S+)/)?.[1] ?? "");
-  const v = quality(args.match(/--cache-type-v\s+(\S+)/)?.[1] ?? "");
-  if (k > 0 && v > 0) return 0.6 * k + 0.4 * v;
-  return Math.max(k, v);
-}
-
-export function isSafe(result: WinnerPolicyResult, confirmMib = DEFAULT_CONFIRM_MIB): boolean {
-  const kvPressure = String(result.kv_pressure ?? "").trim().toLowerCase();
-  if (kvPressure === "allocation-failed" || kvPressure === "expected-oom" || kvPressure === "paging-correlated") {
-    return false;
-  }
-  if (result.sweep === "moe-cpu" && result.fit_status_source !== "llama.cpp") return true;
-  if (result.fit_status === "failed_but_running") return false;
-  return finiteNumber(result.shared_peak_mib) <= confirmMib;
-}
-
-export function kvStabilityRank(result: WinnerPolicyResult): number {
-  const pressure = String(result.kv_pressure ?? "").trim().toLowerCase();
-  switch (pressure) {
-    case "":
-    case "low":
-      return 4;
-    case "not-measured":
-      return 3;
-    case "ram-pressure":
-      return 2;
-    case "paging-correlated":
-    case "expected-oom":
-      return 1;
-    case "allocation-failed":
-      return 0;
-    default:
-      return 3;
-  }
 }
 
 export function rowRole(result: WinnerPolicyResult): "candidate" | "raw_control" | "fair_control" | "diagnostic" {
@@ -117,242 +1623,4 @@ export function rowRole(result: WinnerPolicyResult): "candidate" | "raw_control"
 
 export function isWinnerEligible(result: WinnerPolicyResult): boolean {
   return rowRole(result) === "candidate";
-}
-
-export function measurementConfidence(result: WinnerPolicyResult): string {
-  return typeof result.measurement_confidence === "string"
-    ? result.measurement_confidence.trim().toLowerCase()
-    : "";
-}
-
-export function decodeUsability(result: WinnerPolicyResult): string {
-  return typeof result.decode_usability === "string"
-    ? result.decode_usability.trim().toLowerCase()
-    : "";
-}
-
-export function isUsabilityWinnerEligible(result: WinnerPolicyResult): boolean {
-  const usability = decodeUsability(result);
-  return usability === ""
-    || usability === "slow"
-    || usability === "chat"
-    || usability === "fast-chat"
-    || usability === "coding-agent"
-    || usability === "ultra-fast";
-}
-
-export function isKvWinnerEligible(result: WinnerPolicyResult): boolean {
-  const pressure = String(result.kv_pressure ?? "").trim().toLowerCase();
-  return pressure !== "allocation-failed"
-    && pressure !== "expected-oom"
-    && pressure !== "paging-correlated";
-}
-
-export function isNormalWinnerEligible(result: WinnerPolicyResult): boolean {
-  if (!isWinnerEligible(result)) return false;
-  if (!isUsabilityWinnerEligible(result)) return false;
-  if (!isKvWinnerEligible(result)) return false;
-  const confidence = measurementConfidence(result);
-  return confidence === "" || confidence === "reliable" || confidence === "noisy";
-}
-
-export function isLimitedWinnerFallbackEligible(result: WinnerPolicyResult): boolean {
-  return isWinnerEligible(result)
-    && isUsabilityWinnerEligible(result)
-    && isKvWinnerEligible(result)
-    && measurementConfidence(result) === "limited";
-}
-
-export function computeAnchors(results: WinnerPolicyResult[]): WinnerPolicyAnchors {
-  const ok = results.filter((r) => r.ok && isNormalWinnerEligible(r));
-  const evalMax = Math.max(1, ...ok.map((r) => finiteNumber(r.eval_tps)));
-  const effs = ok
-    .filter((r) => finiteNumber(r.gpu_power_peak_w) > 0)
-    .map((r) => finiteNumber(r.eval_tps) / finiteNumber(r.gpu_power_peak_w));
-  const effMax = effs.length > 0 ? Math.max(1, ...effs) : 1;
-  return { evalMax, effMax };
-}
-
-export function winnerScore(
-  result: WinnerPolicyResult,
-  profile: WinnerProfile,
-  options: WinnerPolicyOptions = {},
-): number {
-  const evalTps = finiteNumber(result.eval_tps);
-  const power = finiteNumber(result.gpu_power_peak_w);
-  const anchors = options.anchors ?? { evalMax: 1, effMax: 1 };
-
-  switch (profile) {
-    case "speed":
-      return evalTps;
-    case "efficiency":
-      return power > 0 ? evalTps / power : -Infinity;
-    case "safety":
-      return evalTps;
-    case "overall": {
-      const speedPart = evalTps / Math.max(1, anchors.evalMax);
-      const safetyPart = isSafe(result, options.confirmMib ?? DEFAULT_CONFIRM_MIB) ? 1 : 0;
-      const efficiencyPart = power > 0
-        ? (evalTps / power) / Math.max(1, anchors.effMax)
-        : 0;
-      return 0.5 * speedPart + 0.3 * safetyPart + 0.2 * efficiencyPart;
-    }
-  }
-}
-
-function lowerMemoryTieBreak(candidate: WinnerPolicyResult, current: WinnerPolicyResult): boolean {
-  const candidateShared = finiteNumber(candidate.shared_peak_mib);
-  const currentShared = finiteNumber(current.shared_peak_mib);
-  if (candidateShared !== currentShared) return candidateShared < currentShared;
-
-  const candidateVram = finiteNumber(candidate.vram_peak_mib, Number.MAX_SAFE_INTEGER);
-  const currentVram = finiteNumber(current.vram_peak_mib, Number.MAX_SAFE_INTEGER);
-  if (candidateVram !== currentVram) return candidateVram < currentVram;
-
-  return finiteNumber(candidate.eval_tps, -1) > finiteNumber(current.eval_tps, -1);
-}
-
-export function isBetterWinner(
-  candidate: WinnerPolicyResult,
-  current: WinnerPolicyResult | null | undefined,
-  profile: WinnerProfile,
-  options: WinnerPolicyOptions = {},
-): boolean {
-  if (!current) return true;
-
-  if (profile !== "safety") {
-    return winnerScore(candidate, profile, options) > winnerScore(current, profile, options);
-  }
-
-  const confirmMib = options.confirmMib ?? DEFAULT_CONFIRM_MIB;
-  const candidateSafe = isSafe(candidate, confirmMib);
-  const currentSafe = isSafe(current, confirmMib);
-  if (candidateSafe !== currentSafe) return candidateSafe;
-
-  const candidateEval = finiteNumber(candidate.eval_tps, -1);
-  const currentEval = finiteNumber(current.eval_tps, -1);
-  const bestEval = Math.max(candidateEval, currentEval);
-  const tieBandPct = options.tieBandPct ?? DEFAULT_TIE_BAND_PCT;
-  if (bestEval > 0 && Math.abs(candidateEval - currentEval) / bestEval > tieBandPct) {
-    return candidateEval > currentEval;
-  }
-
-  const candidateKv = kvQualityValue(candidate);
-  const currentKv = kvQualityValue(current);
-  if (candidateKv !== currentKv) return candidateKv > currentKv;
-
-  const candidateKvStability = kvStabilityRank(candidate);
-  const currentKvStability = kvStabilityRank(current);
-  if (candidateKvStability !== currentKvStability) return candidateKvStability > currentKvStability;
-
-  const candidateCtx = ctxValue(candidate);
-  const currentCtx = ctxValue(current);
-  if (candidateCtx !== currentCtx) return candidateCtx > currentCtx;
-
-  return lowerMemoryTieBreak(candidate, current);
-}
-
-export function groupWinners<T extends WinnerPolicyResult>(
-  results: T[],
-  profile: WinnerProfile,
-  options: WinnerPolicyOptions = {},
-): Record<string, WinnerWithMeta<T>> {
-  const byModel: Record<string, WinnerWithMeta<T>> = {};
-  const normalFallbacks: Record<string, WinnerWithMeta<T>> = {};
-  const limitedByModel: Record<string, WinnerWithMeta<T>> = {};
-  const limitedFallbacks: Record<string, WinnerWithMeta<T>> = {};
-
-  for (const result of results) {
-    if (!result.ok || !isWinnerEligible(result)) continue;
-    const model = String(result.model ?? result.id ?? "");
-    if (!model) continue;
-
-    const normalEligible = isNormalWinnerEligible(result);
-    const limitedEligible = isLimitedWinnerFallbackEligible(result);
-    if (!normalEligible && !limitedEligible) continue;
-
-    const score = winnerScore(result, profile, options);
-    if (normalEligible && score > -Infinity && isBetterWinner(result, byModel[model], profile, options)) {
-      byModel[model] = { ...result, _score: score };
-    } else if (limitedEligible && score > -Infinity && isBetterWinner(result, limitedByModel[model], profile, options)) {
-      limitedByModel[model] = { ...result, _score: score };
-    }
-
-    const speedScore = winnerScore(result, "speed", options);
-    if (normalEligible && isBetterWinner(result, normalFallbacks[model], "speed", options)) {
-      normalFallbacks[model] = { ...result, _score: speedScore };
-    } else if (limitedEligible && isBetterWinner(result, limitedFallbacks[model], "speed", options)) {
-      limitedFallbacks[model] = { ...result, _score: speedScore };
-    }
-  }
-
-  for (const [model, fallback] of Object.entries(normalFallbacks)) {
-    if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
-  }
-  for (const [model, fallback] of Object.entries(limitedByModel)) {
-    if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
-  }
-  for (const [model, fallback] of Object.entries(limitedFallbacks)) {
-    if (!byModel[model]) byModel[model] = { ...fallback, _fallback: true };
-  }
-  return byModel;
-}
-
-export function createReportWinnerPolicySource(): string {
-  const functions = [
-    finiteNumber,
-    ctxValue,
-    kvQualityValue,
-    isSafe,
-    rowRole,
-    isWinnerEligible,
-    measurementConfidence,
-    decodeUsability,
-    isUsabilityWinnerEligible,
-    isKvWinnerEligible,
-    isNormalWinnerEligible,
-    isLimitedWinnerFallbackEligible,
-    kvStabilityRank,
-    computeAnchors,
-    winnerScore,
-    lowerMemoryTieBreak,
-    isBetterWinner,
-    groupWinners,
-  ].map((fn) => fn.toString()).join("\n\n");
-
-  return `// BEGIN GENERATED WINNER POLICY - source: cli/src/winnerPolicy.ts
-const DEFAULT_CONFIRM_MIB = ${DEFAULT_CONFIRM_MIB};
-const DEFAULT_TIE_BAND_PCT = ${DEFAULT_TIE_BAND_PCT};
-const CONFIRM_MIB = (CFG.wddm_detection && CFG.wddm_detection.shared_delta_confirm_mib)
-  ? +CFG.wddm_detection.shared_delta_confirm_mib : DEFAULT_CONFIRM_MIB;
-
-${functions}
-
-const SCORERS = {
-  speed: {
-    label: 'Speed',
-    desc: 'Raw highest eval tokens/s. Ignores power, WDDM paging, and near-tie context preference.',
-    score: d => winnerScore(d, 'speed', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
-  },
-  efficiency: {
-    label: 'Efficiency',
-    desc: 'Tokens per watt. Best perf/W (requires GPU power data).',
-    score: d => winnerScore(d, 'efficiency', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
-  },
-  safety: {
-    label: 'Safety-balanced',
-    desc: 'Safe configs first; within 5% eval speed, prefer better KV cache quality, then cleaner KV pressure, then larger context, then lower shared/VRAM use.',
-    score: d => winnerScore(d, 'safety', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
-  },
-  overall: {
-    label: 'Overall',
-    desc: 'Weighted: 50% speed + 30% safety (no paging) + 20% efficiency. Normalized against the run\\'s best of each.',
-    score: d => winnerScore(d, 'overall', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
-  },
-};
-
-function computeWinners(filter) {
-  return groupWinners(VIEW, filter, { confirmMib: CONFIRM_MIB, anchors: ANCHORS });
-}
-// END GENERATED WINNER POLICY`;
 }

@@ -22,6 +22,13 @@ function Merge-GgufShardMetadata {
         architecture = $null
         context_length = $null
         block_count = $null
+        total_parameter_count = 0
+        total_parameter_count_source = "gguf-tensor-shapes"
+        active_parameter_count = 0
+        active_parameter_count_source = $null
+        expert_parameter_count = 0
+        expert_count = $null
+        expert_used_count = $null
         tensor_count = 0
         tensor_data_offset = $null
         tensor_bytes = 0
@@ -30,12 +37,48 @@ function Merge-GgufShardMetadata {
         block_tensor_bytes = @()
     }
     $blocks = @{}
+    $allHaveTotalParams = $true
+    $allHaveActiveParams = $true
+    $allHaveExpertParams = $true
+    $expertCountSeen = $false
+    $expertUsedCountSeen = $false
+    $expertCountsMatch = $true
+    $expertUsedCountsMatch = $true
     foreach ($shard in @($ShardFiles)) {
         $part = Get-GgufHeaderMetadata -Path $shard.FullName
         if (-not $merged.architecture -and $part.architecture) { $merged.architecture = $part.architecture }
         if (-not $merged.context_length -and $part.context_length) { $merged.context_length = $part.context_length }
         if (-not $merged.block_count -and $part.block_count) { $merged.block_count = $part.block_count }
         if (-not $merged.tensor_data_offset -and $part.tensor_data_offset) { $merged.tensor_data_offset = $part.tensor_data_offset }
+        if ($part.total_parameter_count -and $part.total_parameter_count_source -eq "gguf-tensor-shapes") {
+            $merged.total_parameter_count += [int64]$part.total_parameter_count
+        } else {
+            $allHaveTotalParams = $false
+        }
+        if ($part.active_parameter_count -and $part.active_parameter_count_source) {
+            $merged.active_parameter_count += [int64]$part.active_parameter_count
+            if (-not $merged.active_parameter_count_source) { $merged.active_parameter_count_source = $part.active_parameter_count_source }
+            if ($merged.active_parameter_count_source -ne $part.active_parameter_count_source) { $allHaveActiveParams = $false }
+        } else {
+            $allHaveActiveParams = $false
+        }
+        if ($part.expert_parameter_count) {
+            $merged.expert_parameter_count += [int64]$part.expert_parameter_count
+        } else {
+            $allHaveExpertParams = $false
+        }
+        if (-not $expertCountSeen) {
+            $merged.expert_count = $part.expert_count
+            $expertCountSeen = $true
+        } elseif ($part.expert_count -ne $merged.expert_count) {
+            $expertCountsMatch = $false
+        }
+        if (-not $expertUsedCountSeen) {
+            $merged.expert_used_count = $part.expert_used_count
+            $expertUsedCountSeen = $true
+        } elseif ($part.expert_used_count -ne $merged.expert_used_count) {
+            $expertUsedCountsMatch = $false
+        }
         $merged.tensor_count += [int]$part.tensor_count
         $merged.tensor_bytes += [int64]$(if ($part.tensor_bytes) { $part.tensor_bytes } else { 0 })
         $merged.global_tensor_bytes += [int64]$(if ($part.global_tensor_bytes) { $part.global_tensor_bytes } else { 0 })
@@ -50,6 +93,17 @@ function Merge-GgufShardMetadata {
     $merged.block_tensor_bytes = @($blocks.Keys | Sort-Object | ForEach-Object {
         @{ block = [int]$_; bytes = [int64]$blocks[$_].bytes; expert_bytes = [int64]$blocks[$_].expert_bytes }
     })
+    if (-not $allHaveTotalParams) {
+        $merged.total_parameter_count = $null
+        $merged.total_parameter_count_source = $null
+    }
+    if (-not $allHaveActiveParams) {
+        $merged.active_parameter_count = $null
+        $merged.active_parameter_count_source = $null
+    }
+    if (-not $allHaveExpertParams) { $merged.expert_parameter_count = $null }
+    if (-not $expertCountsMatch) { $merged.expert_count = $null }
+    if (-not $expertUsedCountsMatch) { $merged.expert_used_count = $null }
     return $merged
 }
 
@@ -92,10 +146,6 @@ function Get-ModelMetadata {
     # MoE heuristics: -A\d+B (active params) or explicit MoE/Mixtral
     $is_moe = ($model -match 'A\d+B' -or $model -match 'MoE' -or $model -match 'Mixtral')
 
-    # Param count in billions (best-effort)
-    $params_b = 0
-    if ($model -match '(\d+\.?\d*)B') { $params_b = [double]$Matches[1] }
-
     # Sibling mmproj (prefer F16 < BF16 < F32)
     $mmproj = $null
     $mmCand = Get-ChildItem $file.Directory.FullName -Filter "mmproj-*.gguf" -ErrorAction SilentlyContinue
@@ -116,12 +166,14 @@ function Get-ModelMetadata {
     }
     $curated = Get-CuratedMetadataForFile -FileName $file.Name
     [int64]$sizeBytes = ($shards | Measure-Object -Property Length -Sum).Sum
+    $params_b = if ($gguf.total_parameter_count) { [double]$gguf.total_parameter_count / 1e9 } else { 0 }
 
     return @{
         role       = "model"
         path       = $file.FullName
         name       = $file.Name
         size_bytes = $sizeBytes
+        model_size_bytes = $sizeBytes
         size_mib   = [int]($sizeBytes / 1MB)
         shard_count = $shards.Count
         shard_paths = @($shards | ForEach-Object { $_.FullName })
@@ -129,12 +181,20 @@ function Get-ModelMetadata {
         series     = $series
         variant    = $variant
         params_b   = $params_b
+        params_b_source = $gguf.total_parameter_count_source
         is_moe     = $is_moe
         mmproj     = $mmproj
         dir        = $file.Directory.FullName
         gguf_architecture = $gguf.architecture
         gguf_context_length = $gguf.context_length
         gguf_block_count = $gguf.block_count
+        gguf_total_parameter_count = $gguf.total_parameter_count
+        gguf_total_parameter_count_source = $gguf.total_parameter_count_source
+        gguf_active_parameter_count = $gguf.active_parameter_count
+        gguf_active_parameter_count_source = $gguf.active_parameter_count_source
+        gguf_expert_parameter_count = $gguf.expert_parameter_count
+        gguf_expert_count = $gguf.expert_count
+        gguf_expert_used_count = $gguf.expert_used_count
         gguf_tensor_count = $gguf.tensor_count
         gguf_tensor_data_offset = $gguf.tensor_data_offset
         gguf_tensor_bytes = $gguf.tensor_bytes

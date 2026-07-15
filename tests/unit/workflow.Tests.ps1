@@ -72,6 +72,175 @@ Describe "Workflow benchmark scope by source" {
         Assert-Equal $false $script:catalogWorkflowCalled
     }
 }
+Describe "Workflow catalog report provenance" {
+    It "skips the final report when catalog intake produces no new benchmark session" {
+        $oldSession = Get-Variable -Scope Script -Name BENCH_SESSION_ID -ErrorAction SilentlyContinue
+        $oldStarted = Get-Variable -Scope Script -Name BENCH_SESSION_STARTED_AT -ErrorAction SilentlyContinue
+        $script:reportCalled = $false
+        function Ensure-WorkflowEngine {}
+        function Ensure-WorkflowScanPath {}
+        function Invoke-CatalogWorkflow {}
+        function Invoke-WorkflowReport { $script:reportCalled = $true }
+        function Resolve-WorkflowCatalogScope {
+            return @{
+                entries = @([pscustomobject]@{ id = 'entry-a'; model = 'Model A' })
+                planning_policy = (New-PlanningPolicy)
+            }
+        }
+        try {
+            $script:BENCH_SESSION_ID = 'historical-session'
+            $script:BENCH_SESSION_STARTED_AT = '2026-07-14T10:00:00.000Z'
+            $script:FetchCatalog = $true
+            $script:ContextSizes = ''
+            $script:WorkloadSweep = 'baseline'
+
+            Invoke-All
+
+            Assert-Equal $false $script:reportCalled
+        } finally {
+            if ($oldSession) { $script:BENCH_SESSION_ID = $oldSession.Value }
+            else { Remove-Variable -Scope Script -Name BENCH_SESSION_ID -ErrorAction SilentlyContinue }
+            if ($oldStarted) { $script:BENCH_SESSION_STARTED_AT = $oldStarted.Value }
+            else { Remove-Variable -Scope Script -Name BENCH_SESSION_STARTED_AT -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It "publishes the final report only when a current-session result exists" {
+        $oldResults = $script:CALIBR_RESULTS_DIR
+        $oldSession = Get-Variable -Scope Script -Name BENCH_SESSION_ID -ErrorAction SilentlyContinue
+        $oldStarted = Get-Variable -Scope Script -Name BENCH_SESSION_STARTED_AT -ErrorAction SilentlyContinue
+        $tmpResults = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-workflow-session-{0}" -f [guid]::NewGuid().ToString('N'))
+        $script:CALIBR_RESULTS_DIR = $tmpResults
+        $script:reportCalled = $false
+        $script:capturedReportSession = $null
+        function Ensure-WorkflowEngine {}
+        function Ensure-WorkflowScanPath {}
+        function Invoke-CatalogWorkflow {
+            $script:BENCH_SESSION_ID = 'current-session'
+            $script:BENCH_SESSION_STARTED_AT = '2026-07-15T10:00:00.000Z'
+            [ordered]@{
+                id = 'result-a'
+                bench_session_id = $script:BENCH_SESSION_ID
+                bench_session_started_at = $script:BENCH_SESSION_STARTED_AT
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:CALIBR_RESULTS_DIR 'result-a.json') -Encoding UTF8
+        }
+        function Invoke-WorkflowReport {
+            param($PlanningPolicy, $BenchSessionId, $BenchSessionStartedAt)
+            $script:reportCalled = $true
+            $script:capturedReportSession = "$BenchSessionId|$BenchSessionStartedAt"
+        }
+        function Resolve-WorkflowCatalogScope {
+            return @{
+                entries = @([pscustomobject]@{ id = 'entry-a'; model = 'Model A' })
+                planning_policy = (New-PlanningPolicy)
+            }
+        }
+        try {
+            New-Item -ItemType Directory -Path $tmpResults -Force | Out-Null
+            [ordered]@{
+                id = 'historical'
+                bench_session_id = 'historical-session'
+                bench_session_started_at = '2026-07-14T10:00:00.000Z'
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $tmpResults 'historical.json') -Encoding UTF8
+            $script:BENCH_SESSION_ID = 'historical-session'
+            $script:BENCH_SESSION_STARTED_AT = '2026-07-14T10:00:00.000Z'
+            $script:FetchCatalog = $true
+            $script:ContextSizes = ''
+            $script:WorkloadSweep = 'baseline'
+
+            Invoke-All
+
+            Assert-Equal $true $script:reportCalled
+            Assert-Equal 'current-session|2026-07-15T10:00:00.000Z' $script:capturedReportSession
+        } finally {
+            $script:CALIBR_RESULTS_DIR = $oldResults
+            if ($oldSession) { $script:BENCH_SESSION_ID = $oldSession.Value }
+            else { Remove-Variable -Scope Script -Name BENCH_SESSION_ID -ErrorAction SilentlyContinue }
+            if ($oldStarted) { $script:BENCH_SESSION_STARTED_AT = $oldStarted.Value }
+            else { Remove-Variable -Scope Script -Name BENCH_SESSION_STARTED_AT -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $tmpResults -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe "Workflow local report provenance" {
+    It "skips the final report when a local bench cycle creates no new result session" {
+        $oldSession = Get-Variable -Scope Script -Name BENCH_SESSION_ID -ErrorAction SilentlyContinue
+        $oldStarted = Get-Variable -Scope Script -Name BENCH_SESSION_STARTED_AT -ErrorAction SilentlyContinue
+        $script:reportCalled = $false
+        function Ensure-WorkflowEngine {}
+        function Invoke-WorkflowBenchCycle { return $true }
+        function Invoke-WorkflowReport { $script:reportCalled = $true }
+        try {
+            $script:BENCH_SESSION_ID = 'historical-session'
+            $script:BENCH_SESSION_STARTED_AT = '2026-07-14T10:00:00.000Z'
+            $script:FetchCatalog = $false
+            $script:ContextSizes = ''
+            $script:WorkloadSweep = 'baseline'
+
+            Invoke-All
+
+            Assert-Equal $false $script:reportCalled
+        } finally {
+            if ($oldSession) { $script:BENCH_SESSION_ID = $oldSession.Value }
+            else { Remove-Variable -Scope Script -Name BENCH_SESSION_ID -ErrorAction SilentlyContinue }
+            if ($oldStarted) { $script:BENCH_SESSION_STARTED_AT = $oldStarted.Value }
+            else { Remove-Variable -Scope Script -Name BENCH_SESSION_STARTED_AT -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It "publishes the final report only when the local cycle writes a current-session result" {
+        $oldResults = $script:CALIBR_RESULTS_DIR
+        $oldSession = Get-Variable -Scope Script -Name BENCH_SESSION_ID -ErrorAction SilentlyContinue
+        $oldStarted = Get-Variable -Scope Script -Name BENCH_SESSION_STARTED_AT -ErrorAction SilentlyContinue
+        $tmpResults = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-local-session-{0}" -f [guid]::NewGuid().ToString('N'))
+        $script:CALIBR_RESULTS_DIR = $tmpResults
+        $script:reportCalled = $false
+        $script:capturedReportSession = $null
+        function Ensure-WorkflowEngine {}
+        function Invoke-WorkflowBenchCycle {
+            $script:BENCH_SESSION_ID = 'current-local-session'
+            $script:BENCH_SESSION_STARTED_AT = '2026-07-15T11:00:00.000Z'
+            [ordered]@{
+                id = 'local-result'
+                bench_session_id = $script:BENCH_SESSION_ID
+                bench_session_started_at = $script:BENCH_SESSION_STARTED_AT
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:CALIBR_RESULTS_DIR 'local-result.json') -Encoding UTF8
+            return $true
+        }
+        function Invoke-WorkflowReport {
+            param($PlanningPolicy, $BenchSessionId, $BenchSessionStartedAt)
+            $script:reportCalled = $true
+            $script:capturedReportSession = "$BenchSessionId|$BenchSessionStartedAt"
+        }
+        try {
+            New-Item -ItemType Directory -Path $tmpResults -Force | Out-Null
+            [ordered]@{
+                id = 'historical'
+                bench_session_id = 'historical-session'
+                bench_session_started_at = '2026-07-14T10:00:00.000Z'
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $tmpResults 'historical.json') -Encoding UTF8
+            $script:BENCH_SESSION_ID = 'historical-session'
+            $script:BENCH_SESSION_STARTED_AT = '2026-07-14T10:00:00.000Z'
+            $script:FetchCatalog = $false
+            $script:ContextSizes = ''
+            $script:WorkloadSweep = 'baseline'
+
+            Invoke-All
+
+            Assert-Equal $true $script:reportCalled
+            Assert-Equal 'current-local-session|2026-07-15T11:00:00.000Z' $script:capturedReportSession
+        } finally {
+            $script:CALIBR_RESULTS_DIR = $oldResults
+            if ($oldSession) { $script:BENCH_SESSION_ID = $oldSession.Value }
+            else { Remove-Variable -Scope Script -Name BENCH_SESSION_ID -ErrorAction SilentlyContinue }
+            if ($oldStarted) { $script:BENCH_SESSION_STARTED_AT = $oldStarted.Value }
+            else { Remove-Variable -Scope Script -Name BENCH_SESSION_STARTED_AT -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $tmpResults -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 
 Describe "Workflow empty local-folder handling" {
     It "bench cycle exits cleanly before plan/bench/report when discover finds no models" {
@@ -173,6 +342,115 @@ Describe "Workflow dynamic diagnostic scope" {
             }
             Remove-Item -LiteralPath $tmpCatalog,$tmpPlan -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    It "preserves run config linkage on dynamic MoE workload clones" {
+        $origPlan = $script:CALIBR_PLAN
+        $origResults = $script:CALIBR_RESULTS_DIR
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-workload-link-{0}" -f [guid]::NewGuid().ToString('N'))
+        $tmpPlan = Join-Path $tmp "plan.json"
+        $tmpResults = Join-Path $tmp "results"
+        New-Item -ItemType Directory -Path $tmpResults -Force | Out-Null
+        $script:CALIBR_PLAN = $tmpPlan
+        $script:CALIBR_RESULTS_DIR = $tmpResults
+
+        $source = [pscustomobject]@{
+            id = "Gemma_Q4__ncpumoe_25"
+            run_config_id = "Gemma_Q4__ncpumoe_25"
+            workload_id = "baseline"
+            model = "Gemma"; variant = "Q4"; model_path = "gemma.gguf"
+            sweep = "moe-cpu"; row_role = "candidate"; workload_kind = "baseline"
+            label = "Gemma Q4 @ ncpumoe=25"
+            extra_args = "--ctx-size 8192 --n-cpu-moe 25"
+            prefill_target_tokens = 0; kv_fill_target_tokens = 0
+        }
+        ConvertTo-Json -InputObject @($source) -Depth 10 | Out-File -Encoding utf8 $tmpPlan
+        @{ id = $source.id; ok = $true; eval_tps = 12.5 } |
+            ConvertTo-Json -Depth 10 |
+            Out-File -Encoding utf8 (Join-Path $tmpResults "$($source.id).json")
+
+        function Get-Config {
+            return @{
+                bench = @{ n_predict = 128 }
+                planning = @{
+                    workload_sweeps = @{
+                        prefill_micro_tokens = @(2048)
+                        context_reserve_tokens = 512
+                    }
+                }
+            }
+        }
+
+        try {
+            $added = @(Add-MoeWorkloadDiagnostics -PlanningPolicy @{ workload_sweep = "prefill" })
+            Assert-Equal 1 $added.Count
+            $plan = @(Get-Content $tmpPlan -Raw | ConvertFrom-Json | ForEach-Object { $_ })
+            $diagnostic = @($plan | Where-Object { $_.workload_kind -eq "prefill" })[0]
+            Assert-Equal $source.run_config_id $diagnostic.run_config_id
+            Assert-Equal "prefill:2048" $diagnostic.workload_id
+            Assert-Equal $source.id $diagnostic.diagnostic_source_id
+        } finally {
+            $script:CALIBR_PLAN = $origPlan
+            $script:CALIBR_RESULTS_DIR = $origResults
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe "Workflow optimize-model report handoff" {
+    It "defers compare-models shallow report publication to the outer campaign" {
+        $script:reportCalled = $false
+        function Invoke-Report { $script:reportCalled = $true }
+
+        Invoke-WorkflowReport `
+            -PlanningPolicy @{ benchmark_scope = 'compare-models' } `
+            -BenchSessionId 'shallow-session' `
+            -BenchSessionStartedAt '2026-07-15T12:00:00.000Z'
+
+        Assert-Equal $false $script:reportCalled
+    }
+
+    It "passes the session-scoped guided policy input to report" {
+        $script:capturedGuidedInput = $null
+        $script:capturedReportSession = $null
+        $script:BENCH_SESSION_ID = 'session-1'
+        $script:BENCH_SESSION_STARTED_AT = '2026-07-14T10:00:00.000Z'
+        function Get-OptimizeModelGuidedWinnerPolicyInput {
+            param([string]$ExpectedBenchSessionId)
+            return @{ category = 'right-sized'; session = $ExpectedBenchSessionId }
+        }
+        function Invoke-Report {
+            param($GuidedWinnerPolicyInput, $ExpectedBenchSessionId, $ExpectedBenchSessionStartedAt)
+            $script:capturedGuidedInput = $GuidedWinnerPolicyInput
+            $script:capturedReportSession = "$ExpectedBenchSessionId|$ExpectedBenchSessionStartedAt"
+        }
+
+        Invoke-WorkflowReport `
+            -PlanningPolicy @{ benchmark_scope = 'optimize-model' } `
+            -BenchSessionId 'session-1' `
+            -BenchSessionStartedAt '2026-07-14T10:00:00.000Z'
+
+        Assert-Equal 'right-sized' $script:capturedGuidedInput.category
+        Assert-Equal 'session-1' $script:capturedGuidedInput.session
+        Assert-Equal 'session-1|2026-07-14T10:00:00.000Z' $script:capturedReportSession
+    }
+
+    It "pins ordinary workflow reports without guided policy input" {
+        $script:capturedGuidedInput = 'unset'
+        $script:capturedReportSession = $null
+        function Invoke-Report {
+            param($GuidedWinnerPolicyInput, $ExpectedBenchSessionId, $ExpectedBenchSessionStartedAt)
+            $script:capturedGuidedInput = $GuidedWinnerPolicyInput
+            $script:capturedReportSession = "$ExpectedBenchSessionId|$ExpectedBenchSessionStartedAt"
+        }
+
+        Invoke-WorkflowReport `
+            -PlanningPolicy @{ benchmark_scope = 'baseline' } `
+            -BenchSessionId 'diagnostic-session' `
+            -BenchSessionStartedAt '2026-07-15T12:00:00.000Z'
+
+        Assert-Equal $null $script:capturedGuidedInput
+        Assert-Equal 'diagnostic-session|2026-07-15T12:00:00.000Z' $script:capturedReportSession
     }
 }
 

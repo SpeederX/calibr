@@ -23,6 +23,39 @@ test("renders models, the context-size set and the submit row", async () => {
   unmount();
 });
 
+test("targeted selection exposes one explicit target context", async () => {
+  const { lastFrame, unmount } = render(
+    React.createElement(CustomScopeView, {
+      onSubmit: () => {},
+      onCancel: () => {},
+      singleContext: true,
+      initialContext: 65536,
+    })
+  );
+  await tick();
+  const f = lastFrame();
+  assert.match(f, /pick models \+ target context/);
+  assert.match(f, /target context \(select one\)/);
+  assert.equal((f.match(/\[x\]/g) ?? []).length, 1);
+  assert.match(f, /@ 64k/);
+  unmount();
+});
+test("targeted selection does not silently choose the first of multiple contexts", async () => {
+  const { lastFrame, unmount } = render(
+    React.createElement(CustomScopeView, {
+      onSubmit: () => {},
+      onCancel: () => {},
+      singleContext: true,
+      initialContext: null,
+      initialContextSizes: [16384, 32768, 65536, 131072, 262144],
+    })
+  );
+  await tick();
+  const frame = lastFrame();
+  assert.equal((frame.match(/\[x\]/g) ?? []).length, 0);
+  assert.match(frame, /@ no context/);
+  unmount();
+});
 test("'/' enters search mode and live-narrows the catalog", async () => {
   const { lastFrame, stdin, unmount } = render(
     React.createElement(CustomScopeView, { onSubmit: () => {}, onCancel: () => {} })
@@ -38,6 +71,59 @@ test("'/' enters search mode and live-narrows the catalog", async () => {
   unmount();
 });
 
+test("restores previously applied model and context selections", async () => {
+  const { lastFrame, unmount } = render(
+    React.createElement(CustomScopeView, {
+      onSubmit: () => {},
+      onCancel: () => {},
+      initialCatalogIds: ["qwen3.5-0.8b-q8", "qwen3.5-0.8b-q4xl"],
+      initialContextSizes: [16384, 65536],
+    })
+  );
+  await tick();
+  const frame = lastFrame();
+  assert.match(frame, /\[x\] qwen3\.5-0\.8b-q8/);
+  assert.match(frame, /\[x\] qwen3\.5-0\.8b-q4xl/);
+  assert.equal((frame.match(/\[x\]/g) ?? []).length, 4);
+  unmount();
+});
+test("structured choices preserve exact local values and restore selection", async () => {
+  const localPaths = [
+    String.raw`D:\calibr_models\Qwen, 4B.gguf`,
+    String.raw`D:\calibr models\Gemma 2B.gguf`,
+  ];
+  let submitted = null;
+  const { lastFrame, stdin, unmount } = render(
+    React.createElement(CustomScopeView, {
+      modelChoices: [
+        { value: localPaths[0], label: "Qwen, 4B.gguf", searchText: localPaths[0], sizeBytes: 2 * 1024 ** 3, meta: "local" },
+        { value: localPaths[1], label: "Gemma 2B.gguf", searchText: localPaths[1], sizeBytes: 3 * 1024 ** 3, meta: "local" },
+      ],
+      initialSelectedValues: [localPaths[0]],
+      initialContextSizes: [16384],
+      allowSavePreset: false,
+      backLabel: "back to local models",
+      onSubmitValues: (values, contexts) => { submitted = { values, contexts }; },
+      onCancel: () => {},
+    })
+  );
+  await tick();
+  const frame = lastFrame();
+  assert.match(frame, /\[x\] Qwen, 4B\.gguf/);
+  assert.equal((frame.match(/\[x\]/g) ?? []).length, 2);
+  assert.match(frame, /back to local models/);
+  assert.doesNotMatch(frame, /save preset/);
+
+  // Two choices + five contexts place Apply at index seven.
+  for (let i = 0; i < 7; i++) {
+    stdin.write("\x1B[B");
+    await tick(5);
+  }
+  stdin.write("\r");
+  await tick(30);
+  assert.deepEqual(submitted, { values: [localPaths[0]], contexts: [16384] });
+  unmount();
+});
 test("back to tiers is an explicit action distinct from guided-run cancel", async () => {
   let back = false;
   let cancel = false;

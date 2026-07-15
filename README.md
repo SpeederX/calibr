@@ -8,8 +8,8 @@
 `calibr` is a guided local-LLM recommender for GGUF models served by
 [llama.cpp](https://github.com/ggml-org/llama.cpp). It discovers or downloads
 candidate models, generates launch configurations, probes real memory fit,
-runs measured `llama-server` workloads, and produces ready-to-use launchers
-for the winning eligible configurations.
+runs measured `llama-server` workloads, and produces one ready-to-use launcher
+when the selected campaign has a winning eligible configuration.
 
 The best-validated path is NVIDIA CUDA on Windows, including detection of the
 silent WDDM VRAM-to-RAM paging cliff. Linux is supported across NVIDIA, AMD, and
@@ -42,12 +42,19 @@ for a GitHub issue.
 - Evidence about whether the configuration loaded, served the requested
   workload, stayed inside the usable memory budget, or crossed a spill or
   pressure boundary.
-- Winner views for speed, safety-balanced operation, efficiency, and overall
-  performance.
-- An HTML report with per-model results, comparison controls, load curves, and
-  measured timelines.
-- A ready launcher in `data/bats/{model}.bat` on Windows or
-  `data/bats/{model}.sh` on Linux and macOS.
+- Diagnostic scopes that publish measurements without pretending a
+  recommendation was attempted (`not-evaluated / recommendation_not_requested`).
+- In targeted scopes, one recommendation category evaluated against explicit
+  constraints, with a visible `no-winner` when required target evidence is
+  missing.
+- A decision-first Report V2 at `data/report-v2.html`, opened by default from
+  the CLI, with target coverage, plain-language alternatives, absolute
+  trade-offs, and technical details kept on demand. The established diagnostics
+  report remains available at `data/report.html`.
+- A canonical `data/bats/recommended.bat` launcher on Windows, or
+  `recommended.sh` on Linux and macOS, when one unique winner exists. A
+  `no-winner` decision, including a multi-option Best-balanced frontier,
+  removes generated launchers instead of preserving a stale choice.
 - Retained command and stderr logs for runs that need diagnosis.
 
 The recommendation is the best measured eligible configuration in the selected
@@ -57,11 +64,15 @@ exhaustively searched.
 ## How it works
 
 1. **Discover.** `calibr` scans a local folder or rotates through a curated
-   catalog of GGUF models. Catalog downloads happen one model at a time, so the
-   required disk working set is bounded.
+   catalog of GGUF models. With automatic cleanup, catalog downloads happen one
+   model at a time and disk use stays close to the largest active download.
+   Keep-all retention requires space for the full pending model set. An
+   `optimize-model` catalog run always keeps its selected model so a generated
+   launcher cannot point to a deleted file.
 2. **Calibrate fit.** Before the expensive benchmark, bounded load-only probes
-   find useful allocation anchors. Dense models are probed around the highest
-   non-spilling GPU-layer boundary. MoE models probe `--n-cpu-moe` placement
+   find useful allocation anchors. Dense models are probed around a measured
+   load-fit boundary inside the configured memory budget. MoE models probe
+   `--n-cpu-moe` placement
    and then benchmark beyond the load-fit anchor because expert activation can
    change runtime behavior.
 3. **Measure.** Viable candidates run through `llama-server` with token-exact
@@ -69,13 +80,17 @@ exhaustively searched.
    with RAM, process memory, VRAM/shared memory, power, temperature, utilization,
    disk reads, load behavior, and a streaming run timeline when the platform
    exposes those signals.
-4. **Recommend.** Failed or ineligible configurations remain visible, while
-   winner policies select among the measured eligible results and generate the
-   launcher.
+4. **Recommend.** Failed or ineligible configurations remain visible.
+   Configuration policies emit at most one global recommendation and launcher
+   when every required target is measured. Best-balanced can instead expose
+   multiple non-dominated alternatives. Multi-model campaigns emit one
+   independent model decision per capability class and no global launcher.
 
 Primary context candidates use `q8_0` for both K and V cache. A symmetric
 `q4_0` candidate is a conditional capacity rescue at the same context, not the
-default response to a larger context. `calibr` inspects the active
+default response to a larger context. It runs only when the matching primary
+baseline or target workload fails with direct load/KV-allocation OOM evidence.
+`calibr` inspects the active
 `llama-server --help` before running so unsupported required arguments fail
 early and optional cache requests can fall back explicitly.
 
@@ -84,38 +99,136 @@ when the campaign has a comparable context. Controls use the same request and
 repetition policy but do not become winners or launchers. This keeps throughput
 comparisons separate from the recommendation itself.
 
-### Recommendation profiles
+### Recommendation contract
 
-- **Speed:** highest measured eval throughput. It deliberately ignores spill
-  and power.
-- **Safety-balanced:** fastest candidate that passes the configured safety and
-  resource-fit gates. Within near-ties it prefers better KV quality and cleaner
-  pressure evidence. This is the default launcher policy.
-- **Efficiency:** best measured tokens per watt when power telemetry exists.
-- **Overall:** weighted view across measured speed, safety, and efficiency.
+Guided `baseline`, `load-curves`, and `exhaustive` are diagnostic scopes. They
+do not ask for a recommendation category or eval floor, generate no launcher,
+and report `not-evaluated / recommendation_not_requested` rather than a failed
+constraint set.
 
-"Safe" is an evidence label, not an absolute hardware guarantee. On Windows it
-uses observed WDDM shared-memory growth and degradation/failure evidence; on
-AMD/Linux the equivalent spill signal is GTT when `radeontop` is available.
+Targeted `optimize-model` and `compare-models` keep the recommendation category
+separate from its constraints:
+
+- **fastest-usable-eval:** ranks eligible measured candidates by the selected
+  target workload's eval throughput.
+- **right-sized:** experimental; selects the highest-capability eligible model
+  before applying KV-quality and target-eval tie-breaks within the same model.
+  Equal total parameters across different models return
+  `no-winner / ambiguous_top_candidates`; calibr does not invent a cross-model
+  quality tie-break.
+- **best-balanced-config:** experimental and conservative; after normal target
+  eligibility, keeps the Pareto frontier that maximizes target eval throughput
+  while minimizing target preparation time, attributable VRAM, system RAM, and
+  the absolute shared-allocation class. It uses no weighted score, percentage
+  tolerance, or headroom veto. One non-dominated config is the winner; multiple
+  alternatives return `no-winner / ambiguous_balanced_tradeoff` and no
+  launcher.
+- **best-balanced-model:** experimental; groups exact model paths by GGUF
+  total-parameter capability class, compares the union of their complete local
+  Best-balanced frontiers, and names a class winner only when one model owns
+  that frontier. Otherwise it shows the measured model alternatives. It does
+  not apply a weighted score or rank models by exact parameter count inside a
+  class.
+
+The eval floor is an explicit absolute constraint, not a category. The
+selectable usability profiles are `crawl` (>0 eval tokens/s), `slow` (>=3),
+`chat` (>=7), `fast-chat` (>=15), `coding-agent` (>=40), and
+`ultra-fast` (>=100); `unusable` is not winner-eligible. New targeted
+Guided Run sessions preselect `chat` and record it explicitly. The policy
+contract also requires context, parallelism, required target workloads, and
+provenance. The `optimize-model` Guided Run
+captures those values explicitly and measures the selected target at every
+placement. Missing target rows or required balanced axes return `no-winner`
+rather than promoting a baseline-only result.
+
+For `optimize-model` and `compare-models`, target setup starts on
+`Recommended`. The user chooses context capacity and validation depth; calibr
+sets a `kv-fill` workload, parallelism `1`, and primary KV `f16`, then records
+the absolute minimum cached evidence as
+`max(1, validation depth - 1024)` tokens. Switching target setup to `Custom`
+exposes workload, parallelism, primary KV, and minimum evidence as independent
+inputs. When a custom model selection contains exactly one context, calibr uses
+it to seed the target context; the value remains editable before the run. With
+multiple selected contexts, context capacity reports the conflict until the
+user chooses one of them or enters another value. Validation depth remains an
+explicit input and is not inferred from the selected contexts.
+
+`optimize-model` resolves exactly one model path/variant and one target:
+context, parallelism, `prefill` or `kv-fill`, target tokens, minimum observed
+tokens, and primary KV profile. For `P` placements it plans exactly `2P`
+primary rows: one baseline and one selected-target row for each placement. It
+disables adaptive placement pruning, forces a fresh run, and requires full
+telemetry. Session, build, row identity, and a fingerprint of the target
+contract are checked before recommendation input is reconstructed.
+The model selector shows each catalog variant separately; for local folders it
+selects the exact GGUF file rather than an ambiguous model name.
+The exact-model picker shows the filename, GGUF topology (`MoE`, `dense`, or
+`unknown`), total GGUF size across all shards, and the capability class derived
+from the exact GGUF total-parameter count. Missing or unverified metadata
+remains `unknown`.
+
+`compare-models` uses the same explicit target. Its shallow phase fixes
+context, parallelism, and primary KV while preserving the normal adaptive
+baseline placement sweep. It does not choose a shallow winner: shortlisting is
+performed independently per capability group, and every shortlisted model
+receives a fresh `optimize-model` curve. The final report compares those
+inventory-backed frontiers inside their capability class. A class filter is
+optional; grouping by class remains the default. With a local-folder source,
+its custom scope is an exact GGUF multi-selection: reopening the picker keeps
+the applied choices, and the selected file paths are passed to the engine
+without collapsing them to model names.
+
+Guided `compare-models` V1 publishes Layer 2 input only after every shortlisted
+model has a captured deep curve. Missing exact capability/identity evidence or
+any deep-stage failure stops the campaign without publishing partial class
+decisions. Once the campaign is complete, each capability class is evaluated
+independently.
+
+Capability ranking uses the total parameter count derived from GGUF tensor
+shapes. For validated MoE adapters, active parameter count is emitted
+separately and does not replace total parameters in the ranking. File size and
+model names are not capability proxies.
+
+Memory labels are per-row evidence, not absolute hardware guarantees. On
+Windows they use observed WDDM shared-memory growth plus target-workload,
+paging, or failure evidence; on AMD/Linux the equivalent allocation signal is
+GTT when `radeontop` is available. VRAM headroom is evidence and never an
+autonomous veto. Shared-memory growth from a baseline-only run is not by itself
+proof of spill or failure.
 See [METRICS.md](METRICS.md) for formulas, clock ownership, eligibility rules,
 and interpretation limits.
 
 ## Running a campaign
 
-`guided run` exposes two independent controls:
+`guided run` exposes independent controls:
 
 - **Model scope:** `low`, `middle`, `high`, `ultra`, or `all` determines which
   catalog models participate. A local-folder run uses the GGUF files found in
   the selected directory instead.
-- **Benchmark scope:** `baseline` runs the fit calibration and
-  winner-eligible configs. `baseline + load curves` adds prefill and KV-fill
-  diagnostics to the empirical speed winner. `exhaustive` also disables the
-  adaptive early stop for the speed curve.
+- **Benchmark scope:** `baseline` runs the fast measurement path but does not
+  auto-promote a recommendation. `baseline + load curves` adds prefill and
+  KV-fill diagnostics; target recommendation coverage still has to be complete
+  across every structurally eligible placement. `exhaustive` also disables the
+  adaptive early stop for the baseline speed curve. `optimize-model` selects
+  one exact model and runs the full baseline-plus-target placement curve needed
+  by the winner policy. `compare-models` runs a target-aligned shallow baseline
+  sweep across the selected model scope, keeps every model with at least one
+  candidate above the eval floor, then runs the complete target curve for every
+  survivor. It is substantially deeper than baseline but avoids a full matrix
+  over every context, KV profile, workload, and placement.
+- **Recommendation category:** `fastest-usable-eval`, experimental
+  `right-sized`, experimental `best-balanced-config`, or the
+  `best-balanced-model` category selected by `compare-models`.
+- **Eval floor:** one explicit usability lower boundary: `crawl` (>0 eval
+  tokens/s), `slow` (>=3), `chat` (>=7), `fast-chat` (>=15),
+  `coding-agent` (>=40), or `ultra-fast` (>=100). New targeted sessions
+  preselect `chat`.
 
 The default starter path uses the `low` model scope and automatically cleans up
-catalog downloads after each model. You can instead keep all downloads, the
-current top three, or the current winner. Files that were already in a local
-folder remain user-owned and are never removed by campaign cleanup.
+catalog downloads after each model. You can instead keep all downloads. Files
+that were already in a local folder remain user-owned and are never removed by
+campaign cleanup. Catalog-backed `optimize-model` always uses keep-all for the
+selected model.
 
 If `llama-server` is missing, guided run can download a compatible official
 llama.cpp release, scan for existing binaries, or use a manually configured

@@ -23,11 +23,17 @@ test("parseModelIdentity falls back to unknown variant", () => {
 
 const READABLE = {
   architecture: "qwen3moe", block_count: 48, context_length: 40960, tensor_count: 579,
+  total_parameter_count: 30500000000, total_parameter_count_source: "gguf-tensor-shapes",
+  active_parameter_count: null, active_parameter_count_source: null,
+  expert_parameter_count: null, expert_count: 128, expert_used_count: 8,
   tensor_data_offset: 1000, tensor_bytes: 18550716416, global_tensor_bytes: 430290944,
   expert_tensor_bytes: 17553162240, block_tensor_bytes: [],
 };
 const UNREADABLE = {
   architecture: null, block_count: null, context_length: null, tensor_count: 0,
+  total_parameter_count: null, total_parameter_count_source: null,
+  active_parameter_count: null, active_parameter_count_source: null,
+  expert_parameter_count: null, expert_count: null, expert_used_count: null,
   tensor_data_offset: null, tensor_bytes: null, global_tensor_bytes: null,
   expert_tensor_bytes: null, block_tensor_bytes: [],
 };
@@ -56,6 +62,10 @@ test("intakeModel: present + matching signature -> ok with metadata", async () =
   });
   assert.equal(res.ok, true);
   assert.equal(res.metadata.model, "Qwen3-30B-A3B");
+  assert.equal(res.metadata.params_b, 30.5);             // GGUF shapes, not the 30B filename label
+  assert.equal(res.metadata.params_b_source, "gguf-tensor-shapes");
+  assert.equal(res.metadata.model_size_bytes, 18800000000);
+  assert.equal(res.metadata.gguf_total_parameter_count, 30500000000);
   assert.equal(res.metadata.is_moe, true);              // A3B heuristic + experts
   assert.equal(res.metadata.gguf_expert_tensor_bytes, 17553162240);
   assert.equal(res.metadata.path, "/models/Qwen3-30B-A3B/Qwen3-30B-A3B-Q4_K_M.gguf");

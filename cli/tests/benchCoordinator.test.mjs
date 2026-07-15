@@ -142,6 +142,64 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
     assert.equal(out.runs[0].telemetry[0].process_working_set_mib, 2048);
     assert.equal(out.runs[0].telemetry[0].process_virtual_bytes_mib, 8192);
     assert.equal(out.runs[0].telemetry[0].process_disk_read_bytes, 1048576);
+    assert.equal(out.runs[0].shared_peak_mib, null);
+    assert.equal(out.result.shared_peak_mib, null);
+    assert.equal(out.result.wddm_flag_shared_pos, null);
+    assert.ok(out.runs[0].telemetry.every((point) => point.shared_mib === null));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runBenchCoordinator preserves a genuinely observed zero shared delta", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-shared-zero-"));
+  try {
+    const out = await runBenchCoordinator({
+      item: {
+        id: "shared-zero",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 16",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        hardware: { vram_total_mib: 8192 },
+        wddm_detection: { shared_delta_confirm_mib: 500 },
+        bench: { prompt: "hi", n_predict: 8, port: 18080, wait_sec_ready: 1, warmup: false },
+      },
+      runs: 1,
+      minimalPolling: false,
+      eventFile: join(root, "events.log"),
+      logFile: join(root, "bench.log"),
+    }, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => child(),
+      waitReady: async () => ({ ready: true, loadMs: 100, reason: "ready" }),
+      collectSample: async () => metricSample({ shared_mib: 0 }),
+      runHttp: async () => ({
+        ok: true,
+        status: 200,
+        total_request_ms: 1000,
+        timings: {
+          prompt_n: 10,
+          prompt_per_second: 100,
+          prompt_ms: 100,
+          predicted_n: 8,
+          predicted_per_second: 40,
+          predicted_ms: 200,
+        },
+        ttfr_ms: 80,
+        e2e_ttft_ms: 90,
+        latency_total_request_ms: 300,
+      }),
+      sleep: async () => {},
+    });
+
+    assert.equal(out.ok, true);
+    assert.equal(out.runs[0].shared_peak_mib, 0);
+    assert.equal(out.result.shared_peak_mib, 0);
+    assert.equal(out.result.wddm_flag_shared_pos, false);
+    assert.ok(out.runs[0].telemetry.every((point) => point.shared_mib === 0));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

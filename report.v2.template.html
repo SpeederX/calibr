@@ -1,0 +1,842 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>calibr report V2</title>
+<style>
+  :root {
+    --ink:#17202a; --muted:#5b6570; --line:#d8dde3; --paper:#ffffff;
+    --soft:#f4f6f8; --header:#1d252d; --accent:#147d4f; --accent-soft:#eaf6f0;
+    --warn:#9a5a00; --warn-soft:#fff4dd; --bad:#a33131; --bad-soft:#fff0f0;
+    --info:#225c9b; --info-soft:#edf4fb;
+  }
+  * { box-sizing:border-box; }
+  html { scroll-behavior:smooth; }
+  body { margin:0; background:var(--paper); color:var(--ink); font:14px/1.5 Inter,Segoe UI,Arial,sans-serif; letter-spacing:0; }
+  a { color:var(--accent); }
+  code, .mono { font-family:Consolas,ui-monospace,monospace; }
+  .top { background:var(--header); color:#fff; border-bottom:1px solid #111820; }
+  .top-inner { max-width:1240px; margin:auto; padding:24px 28px 20px; }
+  .eyebrow { color:#a9d2c0; font-size:12px; font-weight:700; text-transform:uppercase; }
+  h1 { margin:5px 0 5px; font-size:29px; line-height:1.2; letter-spacing:0; }
+  .top p { max-width:900px; margin:0; color:#c9d0d6; }
+  .nav { position:sticky; top:0; z-index:5; background:rgba(255,255,255,.97); border-bottom:1px solid var(--line); }
+  .nav-inner { max-width:1240px; margin:auto; padding:8px 28px; display:flex; gap:5px 16px; flex-wrap:wrap; }
+  .nav a { padding:5px 0; color:var(--ink); font-weight:650; text-decoration:none; border-bottom:2px solid transparent; }
+  .nav a:hover, .nav a:focus { border-color:var(--accent); }
+  main { max-width:1240px; margin:auto; padding:20px 28px 56px; }
+  section { padding:22px 0 28px; border-bottom:1px solid var(--line); }
+  h2 { margin:0 0 6px; font-size:21px; letter-spacing:0; }
+  h3 { margin:18px 0 7px; font-size:15px; letter-spacing:0; }
+  p { margin:7px 0; }
+  .lede { max-width:920px; margin:0 0 14px; color:var(--muted); }
+  .summary-band { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); margin:14px 0 0; border:1px solid var(--line); }
+  .summary-metric { min-width:0; padding:12px 14px; border-right:1px solid var(--line); }
+  .summary-metric:last-child { border-right:0; }
+  .summary-metric b { display:block; font-size:18px; overflow-wrap:anywhere; }
+  .summary-metric span { display:block; color:var(--muted); font-size:12px; }
+  .target-row { display:flex; flex-wrap:wrap; gap:7px; margin-top:13px; }
+  .tag { display:inline-flex; align-items:center; min-height:26px; padding:3px 8px; border:1px solid var(--line); border-radius:4px; background:var(--soft); font-size:12px; }
+  .tag b { margin-right:4px; }
+  .notice { margin:13px 0; padding:11px 13px; border-left:4px solid var(--info); background:var(--info-soft); }
+  .notice.good { border-color:var(--accent); background:var(--accent-soft); }
+  .notice.warn { border-color:var(--warn); background:var(--warn-soft); }
+  .notice.bad { border-color:var(--bad); background:var(--bad-soft); }
+  .evidence-issues ul { margin:7px 0 0; padding-left:20px; }
+  .evidence-issues li + li { margin-top:6px; }
+  .evidence-issues details { margin-top:9px; }
+  .evidence-issues code { display:block; max-width:100%; margin-top:4px; overflow-wrap:anywhere; word-break:break-word; white-space:pre-wrap; }
+  .decision-group + .decision-group { margin-top:24px; padding-top:21px; border-top:1px solid var(--line); }
+  .group-label { color:var(--muted); font-size:12px; font-weight:700; text-transform:uppercase; }
+  .decision-title { margin:3px 0 2px; font-size:19px; }
+  .option-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:18px; margin:15px 0 5px; }
+  .option { min-width:0; padding:14px 0 12px; border-top:4px solid var(--accent); }
+  .option-name { margin:0; font-size:17px; overflow-wrap:anywhere; }
+  .option-model { margin:2px 0 9px; color:var(--muted); overflow-wrap:anywhere; }
+  .axis-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border:1px solid var(--line); }
+  .axis { min-width:0; padding:9px 10px; border-right:1px solid var(--line); border-bottom:1px solid var(--line); }
+  .axis:nth-child(2n) { border-right:0; }
+  .axis:nth-last-child(-n+2) { border-bottom:0; }
+  .axis b { display:block; font-size:15px; }
+  .axis span { display:block; color:var(--muted); font-size:11px; }
+  .option details { min-width:0; margin-top:9px; color:var(--muted); }
+  .option details > div { min-width:0; max-width:100%; overflow:hidden; }
+  .option details code { display:block; min-width:0; max-width:100%; margin-top:4px; overflow-wrap:anywhere; word-break:break-word; white-space:pre-wrap; }
+  .launcher { display:inline-block; margin-top:10px; padding:7px 11px; border:1px solid var(--accent); border-radius:4px; background:var(--accent-soft); color:var(--accent); font-weight:700; text-decoration:none; }
+  .table-wrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; margin:10px 0 4px; font-size:13px; }
+  th, td { padding:8px 9px; text-align:left; vertical-align:top; border-bottom:1px solid var(--line); }
+  th { background:var(--soft); color:#39434d; font-size:11px; text-transform:uppercase; white-space:nowrap; }
+  td.num, th.num { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  td.wrap { min-width:190px; white-space:normal; }
+  .status { font-weight:700; white-space:nowrap; }
+  .status.ok { color:var(--accent); }
+  .status.warn { color:var(--warn); }
+  .status.bad { color:var(--bad); }
+  .status.muted, .muted { color:var(--muted); }
+  .delta-positive { color:var(--accent); }
+  .delta-negative { color:var(--warn); }
+  .config-title { font-weight:650; }
+  .config-subtitle { color:var(--muted); font-size:11px; }
+  .inline-details summary, .audit summary { cursor:pointer; color:var(--muted); }
+  .inline-details code { display:block; margin-top:4px; max-width:430px; overflow-wrap:anywhere; white-space:normal; }
+  .audit { margin-top:12px; padding:10px 0; }
+  .audit-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 28px; margin-top:10px; }
+  .audit-row { display:grid; grid-template-columns:minmax(130px,35%) minmax(0,1fr); gap:10px; padding:7px 0; border-bottom:1px solid var(--line); }
+  .audit-row > * { min-width:0; overflow-wrap:anywhere; }
+  .audit-row code { white-space:pre-wrap; word-break:break-word; }
+  .audit-row span:first-child { color:var(--muted); }
+  .empty { padding:18px 0; color:var(--muted); }
+  @media (max-width:760px) {
+    .top-inner, .nav-inner, main { padding-left:16px; padding-right:16px; }
+    h1 { font-size:25px; }
+    .summary-band { grid-template-columns:1fr 1fr; }
+    .summary-metric:nth-child(2) { border-right:0; }
+    .summary-metric:nth-child(-n+2) { border-bottom:1px solid var(--line); }
+    .option-grid, .audit-grid { grid-template-columns:1fr; }
+  }
+  @media (max-width:420px) {
+    .audit-row { grid-template-columns:1fr; gap:2px; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="top-inner">
+    <div class="eyebrow">calibr report V2</div>
+    <h1 id="report-title">Measured recommendation</h1>
+    <p id="report-subtitle">Decision first, measured evidence second.</p>
+  </div>
+</header>
+<nav class="nav" aria-label="Report sections">
+  <div class="nav-inner">
+    <a href="#summary">Summary</a>
+    <a href="#decision">Decision</a>
+    <a href="#coverage">Target coverage</a>
+    <a href="#comparison">Comparison</a>
+    <a href="#measured">Measured configs</a>
+    <a href="#details">Details</a>
+  </div>
+</nav>
+<main>
+  <section id="summary"><h2 id="summary-heading">Run summary</h2><div id="summary-content"></div></section>
+  <section id="decision"><h2>Decision</h2><div id="decision-content"></div></section>
+  <section id="coverage"><h2>Target coverage</h2><p class="lede">Baseline and required target workloads recorded for recommendation evaluation, when requested.</p><div id="coverage-content"></div></section>
+  <section id="comparison"><h2>Measured trade-offs</h2><p class="lede">Absolute decision axes and signed differences. No score is reconstructed in this report.</p><div id="comparison-content"></div></section>
+  <section id="measured"><h2>Measured configurations</h2><p class="lede" id="measured-lede">A compact view of the selected benchmark session. Technical identifiers stay in row details.</p><div id="measured-content"></div></section>
+  <section id="details"><h2 id="details-heading">Run details</h2><div id="details-content"></div></section>
+</main>
+<script>
+const DATA = %%DATA%%;
+const WINNERS = %%WINNERS%%;
+const CFG = %%CFG%%;
+const POLICY_DECISION = %%POLICY%%; // precomputed by the canonical TypeScript policy
+const GENERATED_AT = "%%NOW%%";
+
+const esc = value => String(value ?? "-").replace(/[&<>"']/g, char => ({
+  "&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;"
+}[char]));
+const finite = value => {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+};
+const fmt = (value, digits = 1) => finite(value) === null ? "-" : finite(value).toLocaleString("en-US", { maximumFractionDigits:digits });
+const fmtMib = value => finite(value) === null ? "-" : fmt(value, 0) + " MiB";
+const fmtTps = value => finite(value) === null ? "-" : fmt(value, 2) + " tokens/s";
+const fmtMs = value => finite(value) === null ? "-" : (finite(value) >= 1000 ? fmt(finite(value) / 1000, 2) + " s" : fmt(value, 0) + " ms");
+const humanClass = value => String(value || "").replace(/[-_]+/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+
+function latestRows(rows) {
+  const starts = rows.map(row => String(row?.bench_session_started_at || "")).filter(Boolean).sort();
+  if (!starts.length) return rows.slice();
+  const latest = starts[starts.length - 1];
+  return rows.filter(row => String(row?.bench_session_started_at || "") === latest);
+}
+
+function isLayer2Policy(policy) {
+  return policy?.category === "best-balanced-model"
+    && policy?.grouping === "capability-class"
+    && Array.isArray(policy?.groups);
+}
+
+function rowReference(row) {
+  const id = typeof row?.id === "string" ? row.id.trim() : "";
+  if (!id) return null;
+  const sessionId = String(row?.bench_session_id || "").trim();
+  const startedAt = String(row?.bench_session_started_at || "").trim();
+  return {
+    id,
+    sessionId,
+    startedAt,
+    key:[id, sessionId, startedAt].join("\u001f"),
+    complete:Boolean(sessionId && startedAt),
+  };
+}
+
+function linkedLayer2RowReferences(policy) {
+  if (!isLayer2Policy(policy)) return null;
+  const references = new Map();
+  let complete = true;
+  let candidateCount = 0;
+  const addRow = row => {
+    if (!row) return;
+    const reference = rowReference(row);
+    if (!reference) {
+      complete = false;
+      return;
+    }
+    if (!reference.complete) complete = false;
+    references.set(reference.key, reference);
+  };
+  for (const group of policy.groups) {
+    for (const model of group?.modelFrontiers || []) {
+      for (const candidate of model?.localDecision?.candidates || []) {
+        candidateCount += 1;
+        addRow(candidate?.candidate?.baseline);
+        for (const workload of candidate?.workloads || []) addRow(workload?.result);
+        for (const workload of Object.values(candidate?.candidate?.workloads || {})) addRow(workload);
+      }
+    }
+  }
+  return {
+    references,
+    complete:complete && candidateCount > 0 && references.size > 0,
+  };
+}
+
+function selectReportRows(rows, policy) {
+  const layer2 = linkedLayer2RowReferences(policy);
+  if (layer2) {
+    const exact = rows.filter(row => {
+      const reference = rowReference(row);
+      return reference && layer2.references.has(reference.key);
+    });
+    const observedReferences = new Set(exact
+      .map(row => rowReference(row)?.key)
+      .filter(Boolean));
+    return {
+      rows:exact,
+      matched:layer2.complete && observedReferences.size === layer2.references.size,
+    };
+  }
+  const session = policy?.session || {};
+  const id = String(session.bench_session_id || "");
+  const started = String(session.bench_session_started_at || "");
+  if (!id && !started) return { rows:latestRows(rows), matched:true };
+  const exact = rows.filter(row => (!id || String(row?.bench_session_id || "") === id)
+    && (!started || String(row?.bench_session_started_at || "") === started));
+  return { rows:exact, matched:exact.length > 0 };
+}
+
+const ROW_SELECTION = selectReportRows(Array.isArray(DATA) ? DATA : [], POLICY_DECISION || {});
+const VIEW = ROW_SELECTION.rows;
+const PROVENANCE_MATCHED = ROW_SELECTION.matched;
+const IS_LAYER2 = isLayer2Policy(POLICY_DECISION);
+const LINKED_SESSIONS = linkedSessionsFromRows(VIEW);
+const LAYER2_MODEL_IDENTITIES = layer2ModelIdentities(POLICY_DECISION);
+
+function normalizeDecisionGroups(policy) {
+  if (policy?.category === "best-balanced-model"
+      && policy?.grouping === "capability-class"
+      && Array.isArray(policy?.groups)) {
+    return policy.groups.map(group => ({
+      label:group?.capabilityClass || "unknown",
+      decision:{
+        ...group,
+        category:policy.category,
+        constraints:policy.constraints,
+        constraintErrors:policy.constraintErrors,
+        _layer2:true,
+      },
+    }));
+  }
+  return [{ label:null, decision:policy || {} }];
+}
+
+const GROUPS = normalizeDecisionGroups(POLICY_DECISION || {});
+
+function categoryLabel(category) {
+  return ({
+    "fastest-usable-eval":"Fastest usable configuration",
+    "right-sized":"Right-sized configuration",
+    "best-balanced-config":"Balanced configuration",
+    "best-balanced-model":"Best-balanced model",
+  })[category] || humanClass(category || "Recommendation");
+}
+
+function decisionCopy(decision) {
+  const alternatives = decisionAlternatives(decision);
+  if (decision?.status === "not-evaluated" || decision?.reason === "recommendation_not_requested") {
+    return { title:"Recommendation not evaluated", body:"This diagnostic benchmark recorded measurements only. No recommendation policy was requested or evaluated.", tone:"warn" };
+  }
+  if (decision?._layer2 && decision?.status === "winner" && decision?.winnerModel) {
+    const identity = winnerIdentityOfDecision(decision);
+    return { title:"Recommended model: " + modelIdentityLabel(identity), body:"This exact model variant owns the measured cross-model frontier for the capability class. Its non-dominated configurations remain visible below.", tone:"good" };
+  }
+  if (decision?._layer2 && decision?.reason === "ambiguous_model_tradeoff") {
+    const identities = new Set(alternatives
+      .map(alternative => exactIdentityOfAlternative(decision, alternative).exactModelId));
+    return { title:identities.size + " balanced model options", body:"No exact model variant dominates every measured axis inside this capability class. Choose the model and configuration trade-off that matches the workload.", tone:"warn" };
+  }
+  if (decision?._layer2 && decision?.reason === "target_identity_mismatch") {
+    return {
+      title:"Target identity mismatch",
+      body:"The compared candidates do not share one verified primary and target KV-cache identity. Their measurements are not comparable for this target, so no model winner is selected.",
+      tone:"warn",
+    };
+  }
+  if (decision?._layer2 && decision?.reason === "capability_unavailable") {
+    return { title:"Capability class unavailable", body:"Verified total-parameter metadata is missing, so these models cannot enter a class recommendation.", tone:"warn" };
+  }
+  if (decision?.status === "winner" && decision?.winner) {
+    return { title:"Recommended configuration", body:"One measured configuration satisfied the target and the selected recommendation policy.", tone:"good" };
+  }
+  if (decision?.reason === "ambiguous_balanced_tradeoff" && alternatives.length > 1) {
+    return { title:`${alternatives.length} balanced options`, body:"No single setup dominates every measured axis. Choose the trade-off that matches the workload.", tone:"warn" };
+  }
+  if (decision?.reason === "ambiguous_top_candidates") {
+    return { title:"Multiple equivalent options", body:"The precomputed policy did not invent a tie-break between the leading candidates.", tone:"warn" };
+  }
+  if (decision?.reason === "incomplete_candidate_coverage") {
+    return { title:"Target coverage incomplete", body:"At least one required placement or target workload is missing, so no recommendation is shown.", tone:"warn" };
+  }
+  if (decision?.reason === "incomplete_balanced_evidence") {
+    const evidenceIssues = modelEvidenceIssueEntries(decision);
+    return evidenceIssues.length
+      ? { title:"Model evidence incomplete", body:"Exact model identity or capability metadata is missing or inconsistent. The affected candidates cannot enter a reliable capability-class comparison.", tone:"warn" }
+      : { title:"Balanced evidence incomplete", body:"At least one candidate lacks the complete measured axes required for a conservative balanced comparison.", tone:"warn" };
+  }
+  if (decision?.reason === "invalid_constraints") {
+    return { title:"Target definition incomplete", body:"The recommendation constraints were incomplete or invalid.", tone:"bad" };
+  }
+  return { title:"No configuration met the target", body:"The measured candidates did not satisfy the selected constraints and required target evidence.", tone:"bad" };
+}
+
+function decisionAlternatives(decision) {
+  if (decision?._layer2) {
+    return (decision?.status === "winner" || decision?.reason === "ambiguous_model_tradeoff")
+      && Array.isArray(decision?.frontier) ? decision.frontier : [];
+  }
+  if (decision?.status === "winner" && decision?.winner) return [decision.winner];
+  if (Array.isArray(decision?.balancedFrontier) && decision.balancedFrontier.length > 1) return decision.balancedFrontier;
+  if (decision?.reason === "ambiguous_top_candidates" && Array.isArray(decision?.candidates)) {
+    return decision.candidates.filter(candidate => candidate?.eligible);
+  }
+  return [];
+}
+
+const MODEL_EVIDENCE_ISSUE_COPY = Object.freeze({
+  exact_model_identity_missing:{
+    label:"Exact model identity missing",
+    description:"A model path is absent, so benchmark rows cannot be tied to one exact model variant.",
+  },
+  exact_model_identity_mismatch:{
+    label:"Exact model identity inconsistent",
+    description:"Rows assigned to this candidate disagree on model path, variant, or model label.",
+  },
+  capability_metadata_inconsistent:{
+    label:"Capability metadata inconsistent",
+    description:"Verified total-parameter metadata disagrees across configurations of this exact model, so capability grouping cannot be trusted.",
+  },
+});
+
+function modelEvidenceIssueEntries(decision) {
+  const entries = [];
+  for (const modelFrontier of decision?.modelFrontiers || []) {
+    const identity = {
+      exactModelId:modelFrontier?.exactModelId || "",
+      model:modelFrontier?.model || "Unknown model",
+      variant:modelFrontier?.variant || null,
+      modelPath:modelFrontier?.modelPath || null,
+    };
+    for (const issue of modelFrontier?.evidenceIssues || []) {
+      const copy = MODEL_EVIDENCE_ISSUE_COPY[issue] || {
+        label:humanClass(issue),
+        description:"The recorded model evidence is not sufficient for a reliable comparison.",
+      };
+      entries.push({ issue, identity, copy });
+    }
+  }
+  return entries;
+}
+
+function modelEvidenceIssuesHtml(decision) {
+  const entries = modelEvidenceIssueEntries(decision);
+  if (!entries.length) return "";
+  const readable = entries.map(entry =>
+    "<li><b>" + esc(entry.copy.label) + "</b> for " + esc(modelIdentityLabel(entry.identity))
+    + ". " + esc(entry.copy.description) + "</li>").join("");
+  const technical = (decision?.modelFrontiers || [])
+    .filter(modelFrontier => Array.isArray(modelFrontier?.evidenceIssues) && modelFrontier.evidenceIssues.length)
+    .map(modelFrontier => {
+      const identity = modelFrontier?.exactModelId || modelFrontier?.modelPath || modelFrontier?.model || "unverified model";
+      return "<code>" + esc(identity) + ": " + esc(modelFrontier.evidenceIssues.join(", ")) + "</code>";
+    }).join("");
+  return '<div class="notice warn evidence-issues" role="note" aria-label="Model evidence issues">'
+    + "<b>Why these models cannot be compared</b><ul>" + readable + "</ul>"
+    + "<details><summary>Technical evidence codes</summary>" + technical + "</details></div>";
+}
+
+const AXIS_LABELS = {
+  targetEvalTps:"Faster generation",
+  targetPreparationMs:"Faster context preparation",
+  attributableVramMib:"Lower VRAM",
+  ramUsedPeakMib:"Lower RAM",
+  sharedClass:"Lower shared-memory pressure",
+};
+
+function alternativeName(alternative, index, winner) {
+  if (winner) return "Recommended configuration";
+  const gainAxes = new Set();
+  for (const tradeoff of alternative?.tradeoffs || []) {
+    for (const axis of tradeoff?.betterOn || []) if (AXIS_LABELS[axis]) gainAxes.add(axis);
+  }
+  const gains = ["targetEvalTps", "attributableVramMib", "targetPreparationMs", "ramUsedPeakMib", "sharedClass"]
+    .filter(axis => gainAxes.has(axis))
+    .map(axis => AXIS_LABELS[axis]);
+  return gains.length ? gains.slice(0, 2).join(" + ") : `Balanced option ${index + 1}`;
+}
+
+function modelOf(alternative) {
+  return alternative?.candidate?.model || alternative?.candidate?.baseline?.model || "Unknown model";
+}
+
+function rowOf(alternative) {
+  return alternative?.candidate?.baseline || alternative?.workloads?.find?.(item => item?.result)?.result || {};
+}
+
+function normalizedIdentityText(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function candidateIdentityKey(alternative) {
+  const row = rowOf(alternative);
+  return [
+    alternative?.candidate?.runConfigId || "",
+    row?.id || "",
+    row?.bench_session_id || "",
+    row?.bench_session_started_at || "",
+    normalizedIdentityText(row?.model_path),
+    normalizedIdentityText(row?.variant),
+  ].join("\u001f");
+}
+
+function modelFrontierCandidates(modelFrontier) {
+  const local = modelFrontier?.localDecision?.candidates;
+  return Array.isArray(local) && local.length ? local : (modelFrontier?.frontier || []);
+}
+
+function layer2OwnerOfAlternative(decision, alternative) {
+  if (!decision?._layer2) return null;
+  const key = candidateIdentityKey(alternative);
+  for (const modelFrontier of decision?.modelFrontiers || []) {
+    if (modelFrontierCandidates(modelFrontier)
+      .some(candidate => candidateIdentityKey(candidate) === key)) return modelFrontier;
+  }
+  const row = rowOf(alternative);
+  const path = normalizedIdentityText(row?.model_path);
+  const variant = normalizedIdentityText(row?.variant);
+  const exactMatches = (decision?.modelFrontiers || []).filter(modelFrontier =>
+    normalizedIdentityText(modelFrontier?.modelPath) === path
+    && normalizedIdentityText(modelFrontier?.variant) === variant);
+  return exactMatches.length === 1 ? exactMatches[0] : null;
+}
+
+function exactIdentityOfAlternative(decision, alternative) {
+  const owner = layer2OwnerOfAlternative(decision, alternative);
+  const row = rowOf(alternative);
+  const model = owner?.model || modelOf(alternative);
+  const variant = owner?.variant || row?.variant || null;
+  const modelPath = owner?.modelPath || row?.model_path || null;
+  const exactModelId = owner?.exactModelId
+    || (modelPath ? modelPath + (variant ? " :: " + variant : "") : "unverified :: " + (alternative?.candidate?.runConfigId || row?.id || model));
+  return { exactModelId, model, variant, modelPath };
+}
+
+function pathLeaf(path) {
+  const parts = String(path || "").split(/[\\/]+/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : "";
+}
+
+function modelIdentityLabel(identity) {
+  const parts = [identity?.model || "Unknown model"];
+  if (identity?.variant) parts.push(identity.variant);
+  const leaf = pathLeaf(identity?.modelPath);
+  if (leaf) parts.push(leaf);
+  return parts.join(" | ");
+}
+
+function winnerIdentityOfDecision(decision) {
+  const exactModelId = decision?.winnerExactModelId || null;
+  const owner = exactModelId
+    ? (decision?.modelFrontiers || []).find(model => model?.exactModelId === exactModelId)
+    : null;
+  return {
+    exactModelId:owner?.exactModelId || exactModelId,
+    model:owner?.model || decision?.winnerModel || "Unknown model",
+    variant:owner?.variant || decision?.winnerVariant || null,
+    modelPath:owner?.modelPath || decision?.winnerModelPath || null,
+  };
+}
+
+function layer2ModelIdentities(policy) {
+  if (!isLayer2Policy(policy)) return [];
+  const byExactId = new Map();
+  for (const group of policy.groups) {
+    for (const modelFrontier of group?.modelFrontiers || []) {
+      const identity = {
+        exactModelId:modelFrontier?.exactModelId || "",
+        model:modelFrontier?.model || "Unknown model",
+        variant:modelFrontier?.variant || null,
+        modelPath:modelFrontier?.modelPath || null,
+      };
+      const key = identity.exactModelId
+        || [normalizedIdentityText(identity.modelPath), normalizedIdentityText(identity.variant)].join("\u001f");
+      if (key) byExactId.set(key, identity);
+    }
+  }
+  return [...byExactId.values()];
+}
+
+function linkedSessionsFromRows(rows) {
+  const sessions = new Map();
+  for (const row of rows) {
+    const id = String(row?.bench_session_id || "").trim();
+    const startedAt = String(row?.bench_session_started_at || "").trim();
+    if (!id && !startedAt) continue;
+    const key = [id, startedAt].join("\u001f");
+    sessions.set(key, { id, startedAt });
+  }
+  return [...sessions.values()].sort((left, right) =>
+    left.startedAt.localeCompare(right.startedAt) || left.id.localeCompare(right.id));
+}
+
+function parseArg(args, name) {
+  const match = new RegExp(`(?:^|\\s)${name}\\s+("[^"]+"|'[^']+'|\\S+)`, "i").exec(String(args || ""));
+  return match ? match[1].replace(/^["']|["']$/g, "") : null;
+}
+
+function configDescriptor(row) {
+  const context = finite(row?.requested_context_size) || finite(row?.effective_context_size) || finite(row?.ctx_size) || finite(parseArg(row?.extra_args, "--ctx-size"));
+  const k = row?.requested_cache_type_k || parseArg(row?.extra_args, "--cache-type-k");
+  const v = row?.requested_cache_type_v || parseArg(row?.extra_args, "--cache-type-v");
+  const parallel = finite(row?.requested_parallel) || finite(row?.effective_n_parallel) || finite(parseArg(row?.extra_args, "--parallel"));
+  const parts = [];
+  if (context) parts.push((context >= 1024 ? fmt(context / 1024, context % 1024 ? 1 : 0) + "k" : fmt(context, 0)) + " context");
+  if (k || v) parts.push("KV " + esc(k && v && k !== v ? `${k}/${v}` : (k || v)));
+  if (parallel) parts.push("parallel " + fmt(parallel, 0));
+  return parts.length ? parts.join(" | ") : "Measured configuration";
+}
+
+function axesOf(alternative) {
+  return alternative?.balancedAxes || null;
+}
+
+function optionRows(decision) {
+  const alternatives = decisionAlternatives(decision);
+  const identities = alternatives.map(alternative => decision?._layer2
+    ? exactIdentityOfAlternative(decision, alternative)
+    : { exactModelId:modelOf(alternative), model:modelOf(alternative), variant:null, modelPath:null });
+  const crossModel = decision?._layer2
+    && new Set(identities.map(identity => identity.exactModelId)).size > 1;
+  return alternatives.map((alternative, index) => {
+    const identity = identities[index];
+    const identityLabel = modelIdentityLabel(identity);
+    const uniqueWinner = decision?.status === "winner" && (!decision?._layer2 || alternatives.length === 1);
+    const strength = alternativeName(alternative, index, uniqueWinner);
+    return {
+      alternative,
+      identity,
+      name:crossModel ? identityLabel : strength,
+      model:identityLabel,
+      subtitle:crossModel ? strength : identityLabel,
+      row:rowOf(alternative),
+      axes:axesOf(alternative),
+    };
+  });
+}
+
+function launcherFor(option, decision) {
+  if (decision?._layer2 || IS_LAYER2) return "";
+  const id = option?.alternative?.candidate?.runConfigId || option?.row?.id;
+  const winner = (Array.isArray(WINNERS) ? WINNERS : []).find(item => item?.winner_id === id);
+  return winner?.bat
+    ? '<a class="launcher" href="bats/' + esc(winner.bat) + '">Open recommended launcher</a>'
+    : "";
+}
+function renderSummary() {
+  const models = IS_LAYER2
+    ? new Set(LAYER2_MODEL_IDENTITIES.map(identity => identity.exactModelId))
+    : new Set(VIEW.map(row => row?.model).filter(Boolean));
+  const recommendationEvaluated = POLICY_DECISION?.status !== "not-evaluated"
+    && POLICY_DECISION?.reason !== "recommendation_not_requested";
+  const summaryLead = IS_LAYER2
+    ? "The report combines the exact model variants and linked benchmark sessions from the model-comparison campaign."
+    : recommendationEvaluated
+      ? "The report uses the selected benchmark session and the policy decision produced by the benchmark engine."
+      : "The report contains diagnostic benchmark measurements; recommendation evaluation was not requested.";
+  const modelMetricLabel = IS_LAYER2 ? "exact models in campaign" : "models in session";
+  const provenanceNotice = IS_LAYER2
+    ? '<div class="notice bad"><b>Campaign provenance mismatch.</b> The Layer 2 decision does not match every linked result row and benchmark session in this report.</div>'
+    : '<div class="notice bad"><b>Session mismatch.</b> The precomputed recommendation does not match the result rows in this report.</div>';
+  const ok = VIEW.filter(row => row?.ok === true).length;
+  const constraints = POLICY_DECISION?.constraints || GROUPS[0]?.decision?.constraints || {};
+  const required = Array.isArray(constraints.requiredWorkloads) ? constraints.requiredWorkloads : [];
+  const target = [
+    finite(constraints.contextTokens) !== null ? `<span class="tag"><b>Context</b>${fmt(constraints.contextTokens, 0)} tokens</span>` : "",
+    finite(constraints.parallelism) !== null ? `<span class="tag"><b>Parallel</b>${fmt(constraints.parallelism, 0)}</span>` : "",
+    finite(constraints.evalFloorTps) !== null ? `<span class="tag"><b>Eval floor</b>${constraints.evalFloorProfile === "crawl" ? "> " : ">= "}${fmtTps(constraints.evalFloorTps)}</span>` : "",
+    constraints.evalFloorProfile ? `<span class="tag"><b>Profile</b>${esc(humanClass(constraints.evalFloorProfile))}</span>` : "",
+    ...required.map(workload => `<span class="tag"><b>${esc(workload.kind === "kv-fill" ? "KV fill" : "Prefill")}</b>${finite(workload.targetTokens) === null ? "required" : fmt(workload.targetTokens, 0) + " tokens"}</span>`),
+  ].filter(Boolean).join("");
+  document.getElementById("summary-content").innerHTML = `
+    <p class="lede">${esc(summaryLead)}</p>
+    <div class="summary-band">
+      <div class="summary-metric"><b>${models.size}</b><span>${esc(modelMetricLabel)}</span></div>
+      <div class="summary-metric"><b>${VIEW.length}</b><span>measured rows</span></div>
+      <div class="summary-metric"><b>${ok}</b><span>successful rows</span></div>
+      <div class="summary-metric"><b>${esc(recommendationEvaluated ? categoryLabel(POLICY_DECISION?.category || GROUPS[0]?.decision?.category) : "Not evaluated")}</b><span>${recommendationEvaluated ? "recommendation policy" : "recommendation status"}</span></div>
+    </div>
+    <div class="target-row">${target || '<span class="muted">No explicit target constraints were recorded.</span>'}</div>
+    ${PROVENANCE_MATCHED ? "" : provenanceNotice}`;
+}
+
+function optionHtml(option, decision) {
+  const axes = option.axes;
+  const prepLabel = axes?.targetPreparationSource === "kv_fill_ms" ? "KV fill" : "Context preparation";
+  const id = option.alternative?.candidate?.runConfigId || option.row?.id || "unavailable";
+  const args = option.row?.extra_args || "";
+  const capability = finite(option.alternative?.capabilityTotalParams ?? option.alternative?.candidate?.capabilityTotalParams);
+  const exactIdentityDetails = decision?._layer2
+    ? '<code>Model identity: ' + esc(option.identity?.exactModelId || "unavailable") + '</code>'
+      + (option.identity?.variant ? '<code>Variant: ' + esc(option.identity.variant) + '</code>' : "")
+      + (option.identity?.modelPath ? '<code>Model path: ' + esc(option.identity.modelPath) + '</code>' : "")
+    : "";
+  const configDetails = '<code>Run config: ' + esc(id) + '</code>'
+    + (args ? '<code>Arguments: ' + esc(args) + '</code>' : "");
+  return `<article class="option">
+    <h3 class="option-name">${esc(option.name)}</h3>
+    <p class="option-model"><b>${esc(option.subtitle)}</b><br>${configDescriptor(option.row)}${capability ? `<br>${fmt(capability / 1e9, 2)}B measured parameters` : ""}</p>
+    <div class="axis-grid">
+      <div class="axis"><b>${fmtTps(axes?.targetEvalTps ?? option.alternative?.rankingEvalTps ?? option.row?.eval_tps)}</b><span>generation at target</span></div>
+      <div class="axis"><b>${fmtMs(axes?.targetPreparationMs ?? option.row?.kv_fill_ms ?? option.row?.server_prefill_ms)}</b><span>${prepLabel}</span></div>
+      <div class="axis"><b>${fmtMib(axes?.attributableVramMib)}</b><span>attributable VRAM</span></div>
+      <div class="axis"><b>${fmtMib(axes?.ramUsedPeakMib ?? option.row?.ram_used_peak_mib)}</b><span>RAM peak</span></div>
+      <div class="axis"><b>${fmtMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>shared allocation</span></div>
+      <div class="axis"><b>${esc(humanClass(axes?.sharedClass || "not classified"))}</b><span>shared-memory evidence</span></div>
+    </div>
+    ${launcherFor(option, decision)}
+    <details><summary>Configuration details</summary><div>${exactIdentityDetails}${configDetails}</div></details>
+  </article>`;
+}
+
+function renderDecision() {
+  const root = document.getElementById("decision-content");
+  if (!PROVENANCE_MATCHED) {
+    root.innerHTML = IS_LAYER2
+      ? '<div class="notice bad"><b>No decision shown.</b> Campaign provenance does not match every linked result row and benchmark session.</div>'
+      : '<div class="notice bad"><b>No decision shown.</b> Session provenance does not match the measured rows.</div>';
+    return;
+  }
+  root.innerHTML = GROUPS.map(group => {
+    const decision = group.decision || {};
+    const copy = decisionCopy(decision);
+    const options = optionRows(decision);
+    return `<div class="decision-group">
+      ${group.label ? `<div class="group-label">Capability class: ${esc(humanClass(group.label))}</div>` : ""}
+      <h3 class="decision-title">${esc(copy.title)}</h3>
+      <p class="lede">${esc(copy.body)}</p>
+      ${modelEvidenceIssuesHtml(decision)}
+      ${options.length ? `<div class="option-grid">${options.map(option => optionHtml(option, decision)).join("")}</div>` : `<div class="notice ${copy.tone}">${esc(copy.body)}</div>`}
+    </div>`;
+  }).join("");
+}
+
+function coverageCandidates(decision) {
+  if (decision?._layer2) {
+    return (decision.modelFrontiers || []).flatMap(model => coverageCandidates(model?.localDecision || {}));
+  }
+  const candidates = Array.isArray(decision?.candidates) && decision.candidates.length
+    ? decision.candidates
+    : decisionAlternatives(decision);
+  return candidates.filter(Boolean);
+}
+
+function statusLabel(status) {
+  const normalized = String(status || "missing").toLowerCase();
+  const labels = { observed:"Measured", failed:"Failed", invalid:"Invalid", unconfirmed:"Not confirmed", planned:"Planned", skipped:"Skipped", missing:"Missing" };
+  const tone = normalized === "observed" ? "ok" : (normalized === "failed" || normalized === "invalid" ? "bad" : "warn");
+  return `<span class="status ${tone}">${esc(labels[normalized] || humanClass(normalized))}</span>`;
+}
+
+function candidateStatus(candidate, workloadId) {
+  if (workloadId === "baseline") {
+    if (candidate?.baselineStatus) return candidate.baselineStatus;
+    const row = candidate?.candidate?.baseline;
+    return row?.ok === true ? "observed" : (row?.ok === false ? "failed" : "missing");
+  }
+  const observed = (candidate?.workloads || []).find(item => item?.definition?.id === workloadId);
+  if (observed?.status) return observed.status;
+  return candidate?.candidate?.inventoryStatusByWorkload?.[workloadId] || "missing";
+}
+
+function renderCoverage() {
+  const blocks = [];
+  for (const group of GROUPS) {
+    const decision = group.decision || {};
+    const candidates = coverageCandidates(decision);
+    const required = Array.isArray(decision?.constraints?.requiredWorkloads) ? decision.constraints.requiredWorkloads : [];
+    if (!candidates.length) continue;
+    const headers = [{ id:"baseline", label:"Baseline" }, ...required.map(item => ({ id:item.id, label:(item.kind === "kv-fill" ? "KV fill" : "Prefill") + (finite(item.targetTokens) === null ? "" : ` ${fmt(item.targetTokens, 0)}`) }))];
+    const rows = candidates.map(candidate => {
+      const row = candidate?.candidate?.baseline || {};
+      const identity = decision?._layer2
+        ? exactIdentityOfAlternative(decision, candidate)
+        : { model:candidate?.candidate?.model || row.model || "Unknown model", variant:null, modelPath:null };
+      const identityLabel = modelIdentityLabel(identity);
+      return `<tr><td><div class="config-title">${esc(identityLabel)}</div><div class="config-subtitle">${configDescriptor(row)}</div></td>${headers.map(header => `<td>${statusLabel(candidateStatus(candidate, header.id))}</td>`).join("")}</tr>`;
+    }).join("");
+    blocks.push(`${group.label ? `<h3>${esc(humanClass(group.label))}</h3>` : ""}<div class="table-wrap"><table><thead><tr><th>Configuration</th>${headers.map(header => `<th>${esc(header.label)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`);
+  }
+  document.getElementById("coverage-content").innerHTML = blocks.length ? blocks.join("") : '<div class="empty">No target-coverage details are available for this report.</div>';
+}
+
+function signedDelta(value, unit, digits = 1) {
+  if (finite(value) === null) return "-";
+  const number = finite(value);
+  return `${number > 0 ? "+" : ""}${fmt(number, digits)} ${unit}`;
+}
+
+function measuredDelta(value, reference) {
+  const measured = finite(value);
+  const baseline = finite(reference);
+  return measured === null || baseline === null ? null : measured - baseline;
+}
+
+function renderComparison() {
+  const blocks = [];
+  for (const group of GROUPS) {
+    const options = optionRows(group.decision || {});
+    if (options.length < 2) continue;
+    const first = options[0];
+    const rows = options.map((option, index) => {
+      const axes = option.axes || {};
+      const base = first.axes || {};
+      const delta = index === 0 ? '<span class="muted">Reference</span>' : [
+        `eval ${signedDelta(measuredDelta(axes.targetEvalTps, base.targetEvalTps), "tokens/s", 2)}`,
+        `prep ${signedDelta(measuredDelta(axes.targetPreparationMs, base.targetPreparationMs), "ms", 0)}`,
+        `VRAM ${signedDelta(measuredDelta(axes.attributableVramMib, base.attributableVramMib), "MiB", 0)}`,
+        `RAM ${signedDelta(measuredDelta(axes.ramUsedPeakMib, base.ramUsedPeakMib), "MiB", 0)}`,
+        `shared ${signedDelta(measuredDelta(axes.sharedPeakMib, base.sharedPeakMib), "MiB", 0)}`,
+      ].join("<br>");
+      return `<tr><td><div class="config-title">${esc(option.name)}</div><div class="config-subtitle">${esc(option.model)}</div></td><td class="num">${fmtTps(axes.targetEvalTps)}</td><td class="num">${fmtMs(axes.targetPreparationMs)}</td><td class="num">${fmtMib(axes.attributableVramMib)}</td><td class="num">${fmtMib(axes.ramUsedPeakMib)}</td><td class="num">${fmtMib(axes.sharedPeakMib)}</td><td class="wrap mono">${delta}</td></tr>`;
+    }).join("");
+    blocks.push(`${group.label ? `<h3>${esc(humanClass(group.label))}</h3>` : ""}<div class="table-wrap"><table><thead><tr><th>Option</th><th class="num">Generation</th><th class="num">Preparation</th><th class="num">VRAM</th><th class="num">RAM</th><th class="num">Shared</th><th>Difference vs first option</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+  }
+  document.getElementById("comparison-content").innerHTML = blocks.length ? blocks.join("") : '<div class="empty">There is no measured trade-off frontier for this decision.</div>';
+}
+
+function workloadLabel(row) {
+  if (row?.control_kind === "vanilla") return "Raw llama.cpp control";
+  if (row?.control_kind === "vanilla-matched") return "Matched control";
+  if (row?.workload_kind === "kv-fill") return "KV fill";
+  if (row?.workload_kind === "prefill") return "Prefill";
+  return "Baseline";
+}
+
+function measuredRowHtml(row) {
+  const prep = row?.workload_kind === "kv-fill" ? row?.kv_fill_ms : (row?.server_prefill_ms ?? row?.prompt_ms);
+  const vram = row?.vram_process_peak_mib ?? row?.vram_total_peak_mib ?? row?.vram_peak_mib;
+  const status = row?.ok === true ? '<span class="status ok">Measured</span>' : (row?.ok === false ? '<span class="status bad">Failed</span>' : '<span class="status warn">Unknown</span>');
+  const identityLabel = modelIdentityLabel({
+    model:row?.model || "Unknown model",
+    variant:row?.variant || null,
+    modelPath:row?.model_path || null,
+  });
+  return `<tr>
+    <td><div class="config-title">${esc(identityLabel)}</div><div class="config-subtitle">${configDescriptor(row)}</div></td>
+    <td>${esc(workloadLabel(row))}</td><td>${status}</td>
+    <td class="num">${fmtTps(row?.eval_tps)}</td><td class="num">${fmtMs(prep)}</td>
+    <td class="num">${fmtMib(vram)}</td><td class="num">${fmtMib(row?.ram_used_peak_mib)}</td><td class="num">${fmtMib(row?.shared_peak_mib)}</td>
+    <td><details class="inline-details"><summary>Details</summary><code>${esc(row?.id || "no id")}</code>${row?.extra_args ? `<code>${esc(row.extra_args)}</code>` : ""}</details></td>
+  </tr>`;
+}
+
+function renderMeasured() {
+  const rows = VIEW.slice().sort((left, right) =>
+    modelIdentityLabel({ model:left?.model, variant:left?.variant, modelPath:left?.model_path })
+      .localeCompare(modelIdentityLabel({ model:right?.model, variant:right?.variant, modelPath:right?.model_path }))
+    || String(workloadLabel(left)).localeCompare(String(workloadLabel(right))));
+  document.getElementById("measured-content").innerHTML = rows.length ? `<div class="table-wrap"><table><thead><tr><th>Model and configuration</th><th>Workload</th><th>Status</th><th class="num">Eval</th><th class="num">Preparation</th><th class="num">VRAM peak</th><th class="num">RAM peak</th><th class="num">Shared</th><th>Technical</th></tr></thead><tbody>${rows.map(measuredRowHtml).join("")}</tbody></table></div>` : '<div class="empty">No rows match the recommendation provenance.</div>';
+}
+
+function renderDetails() {
+  const hardware = CFG?.hardware || {};
+  const session = POLICY_DECISION?.session || {};
+  const versions = [...new Set(VIEW.map(row => row?.llama_server_version).filter(Boolean))];
+  const decisionRows = GROUPS.map(group => `<div class="audit-row"><span>${esc(group.label ? humanClass(group.label) : "Decision")}</span><code>${esc(group.decision?.category || "-")} / ${esc(group.decision?.reason || "-")}</code></div>`).join("");
+  const provenanceRows = IS_LAYER2
+    ? (LINKED_SESSIONS.length
+      ? LINKED_SESSIONS.map((linkedSession, index) =>
+        '<div class="audit-row"><span>Linked session ' + (index + 1) + '</span><div>'
+        + '<code>' + esc(linkedSession.id || "ID not recorded") + '</code>'
+        + '<span>' + esc(linkedSession.startedAt || "Start not recorded") + '</span>'
+        + '</div></div>').join("")
+      : '<div class="audit-row"><span>Campaign sessions</span><span>Not recorded</span></div>')
+    : '<div class="audit-row"><span>Session ID</span><code>' + esc(session.bench_session_id || "Not recorded") + '</code></div>'
+      + '<div class="audit-row"><span>Session started</span><span>' + esc(session.bench_session_started_at || VIEW[0]?.bench_session_started_at || "Not recorded") + '</span></div>';
+  document.getElementById("details-content").innerHTML = `
+    <details class="audit"><summary>Hardware, policy and provenance</summary>
+      <div class="audit-grid">
+        <div>
+          <div class="audit-row"><span>Generated</span><span>${esc(GENERATED_AT)}</span></div>
+          <div class="audit-row"><span>GPU</span><span>${esc(hardware.gpu_name || "Unknown")}</span></div>
+          <div class="audit-row"><span>VRAM</span><span>${fmtMib(hardware.vram_total_mib)}</span></div>
+          <div class="audit-row"><span>System RAM</span><span>${fmtMib(hardware.system_ram_total_mib)}</span></div>
+        </div>
+        <div>
+          ${provenanceRows}
+          <div class="audit-row"><span>llama.cpp build</span><span>${esc(versions.join(", ") || "Not recorded")}</span></div>
+          ${decisionRows}
+        </div>
+      </div>
+    </details>`;
+}
+
+function render() {
+  const identities = IS_LAYER2
+    ? LAYER2_MODEL_IDENTITIES
+    : [...new Map(VIEW.map(row => {
+      const identity = { model:row?.model || "Unknown model", variant:row?.variant || null, modelPath:row?.model_path || null };
+      return [modelIdentityLabel(identity), identity];
+    })).values()];
+  const recommendationEvaluated = POLICY_DECISION?.status !== "not-evaluated"
+    && POLICY_DECISION?.reason !== "recommendation_not_requested";
+  document.getElementById("report-title").textContent = identities.length === 1
+    ? modelIdentityLabel(identities[0])
+    : recommendationEvaluated ? "Measured recommendation" : "Diagnostic benchmark";
+  document.getElementById("report-subtitle").textContent =
+    (recommendationEvaluated
+      ? categoryLabel(POLICY_DECISION?.category || GROUPS[0]?.decision?.category)
+      : "Diagnostic benchmark")
+    + " | " + VIEW.length + " measured rows"
+    + (IS_LAYER2 && LINKED_SESSIONS.length ? " across " + LINKED_SESSIONS.length + " linked sessions" : "");
+  document.getElementById("summary-heading").textContent = IS_LAYER2 ? "Campaign summary" : "Run summary";
+  document.getElementById("details-heading").textContent = IS_LAYER2 ? "Campaign details" : "Run details";
+  document.getElementById("measured-lede").textContent = IS_LAYER2
+    ? "A compact view of the exact result rows linked across the model-comparison campaign sessions. Technical identifiers stay in row details."
+    : "A compact view of the selected benchmark session. Technical identifiers stay in row details.";
+  renderSummary();
+  renderDecision();
+  renderCoverage();
+  renderComparison();
+  renderMeasured();
+  renderDetails();
+}
+
+render();
+</script>
+</body>
+</html>

@@ -8,9 +8,38 @@ const dataDir = mkdtempSync(join(tmpdir(), "calibr-engine-"));
 process.env.CALIBR_DATA_DIR = dataDir;
 
 const engine = await import(`../dist/engine.js?cache=${Date.now()}`);
+const { evaluateGuidedLayer2Policy } = await import("../dist/engine/results/winnerPolicy.js");
 
 test.after(() => {
   rmSync(dataDir, { recursive: true, force: true });
+});
+
+test("engine trace arguments redact local model paths", () => {
+  assert.deepEqual(engine.redactEngineArgsForTrace([
+    "all",
+    "-ScanPath", String.raw`D:\calibr models`,
+    "-ModelPath", String.raw`D:\calibr models\one.gguf`,
+    "-ModelPathsJson", JSON.stringify([String.raw`D:\calibr models\one.gguf`]),
+  ]), [
+    "all",
+    "-ScanPath", "<model_folder_dir>",
+    "-ModelPath", "<model_file>",
+    "-ModelPathsJson", "<model_files_json>",
+  ]);
+});
+test("prefers report V2 and falls back to the established report", () => {
+  rmSync(engine.CALIBR_REPORT_V2, { force: true });
+  rmSync(engine.CALIBR_REPORT, { force: true });
+  assert.equal(engine.preferredReportPath(), null);
+
+  writeFileSync(engine.CALIBR_REPORT, "legacy");
+  assert.equal(engine.preferredReportPath(), engine.CALIBR_REPORT);
+
+  writeFileSync(engine.CALIBR_REPORT_V2, "v2");
+  assert.equal(engine.preferredReportPath(), engine.CALIBR_REPORT_V2);
+
+  rmSync(engine.CALIBR_REPORT_V2, { force: true });
+  rmSync(engine.CALIBR_REPORT, { force: true });
 });
 
 test("download footprint separates total transfer from peak disk working-set", () => {
@@ -113,9 +142,8 @@ test("listBenchmarkLogs excludes action traces and exposes per-config run counts
   assert.deepEqual(engine.readBenchmarkLogTail(config.path, 2), ["===== RUN 1 =====", "second"]);
 });
 
-test("groupByModel applies the same near-tie winner rule as the report", () => {
-  const cfg = { wddm_detection: { shared_delta_confirm_mib: 500 } };
-  const groups = engine.groupByModel([
+test("groupByModel marks only the precomputed global recommendation", () => {
+  const rows = [
     {
       id: "small-fast",
       model: "Qwen",
@@ -136,14 +164,19 @@ test("groupByModel applies the same near-tie winner rule as the report", () => {
       vram_peak_mib: 2600,
       extra_args: "--ctx-size 65536",
     },
-  ], cfg);
+  ];
+  const groups = engine.groupByModel(rows, {
+    status: "winner",
+    category: "fastest-usable-eval",
+    winner: { candidate: { runConfigId: "large-near", baseline: { id: "large-near" } } },
+  });
 
   assert.equal(groups.length, 1);
   assert.equal(groups[0].winner.id, "large-near");
+  assert.equal(groups[0].reference.id, "small-fast");
 });
 
-test("groupByModel keeps rendering when a model has only controls or diagnostic workloads", () => {
-  const cfg = { wddm_detection: { shared_delta_confirm_mib: 500 } };
+test("groupByModel keeps diagnostic references without inventing a per-model winner", () => {
   const groups = engine.groupByModel([
     {
       id: "vanilla",
@@ -165,10 +198,323 @@ test("groupByModel keeps rendering when a model has only controls or diagnostic 
       workload_kind: "prefill",
       prefill_target_tokens: 117964,
     },
-  ], cfg);
+  ], { status: "no-winner", reason: "invalid_constraints" });
 
   assert.equal(groups.length, 1);
-  assert.equal(groups[0].winner.id, "vanilla");
-  assert.equal(groups[0].winner._fallback, true);
+  assert.equal(groups[0].winner, null);
+  assert.equal(groups[0].reference.id, "vanilla");
   assert.equal(groups[0].series, "Gemma-4");
+});
+
+test("groupByModel separates exact path variants and preserves legacy name grouping", () => {
+  const row = (id, modelPath, variant = "Q8_0") => ({
+    id,
+    model: "same-display",
+    model_path: modelPath,
+    variant,
+    ok: true,
+    eval_tps: 20,
+  });
+  const groups = engine.groupByModel([
+    row("posix-upper", "/models/A.gguf"),
+    row("posix-lower", "/models/a.gguf"),
+    row("windows-upper", "C:\\Models\\A.gguf"),
+    row("windows-lower", "c:/models/a.gguf"),
+    row("windows-q4", "c:/models/a.gguf", "Q4_K_M"),
+    row("legacy-a", null),
+    row("legacy-b", null),
+  ], { status: "no-winner", reason: "test" });
+
+  assert.equal(groups.length, 5);
+  assert.equal(groups.find((group) => group.configs.some((item) => item.id === "windows-upper"))?.configs.length, 2);
+  assert.equal(groups.find((group) => group.configs.some((item) => item.id === "legacy-a"))?.configs.length, 2);
+  assert.notEqual(
+    groups.find((group) => group.configs.some((item) => item.id === "posix-upper"))?.identityKey,
+    groups.find((group) => group.configs.some((item) => item.id === "posix-lower"))?.identityKey,
+  );
+  assert.notEqual(
+    groups.find((group) => group.configs.some((item) => item.id === "windows-upper"))?.identityKey,
+    groups.find((group) => group.configs.some((item) => item.id === "windows-q4"))?.identityKey,
+  );
+});
+test("material shared allocation is distinct from corroborated pressure", () => {
+  assert.equal(engine.classifyResult({ ok:true, shared_peak_mib:500 }, 500), "shared");
+  assert.equal(engine.classifyResult({ ok:true, shared_peak_mib:1200, residency:"spill-risk" }, 500), "pressure");
+  assert.equal(engine.classifyResult({ ok:true, shared_peak_mib:200, kv_pressure:"paging-correlated" }, 500), "correlated");
+});
+
+test("recommendation-not-requested does not require winner provenance", () => {
+  const decision = engine.validateRecommendationSession({
+    status: "not-evaluated",
+    reason: "recommendation_not_requested",
+    category: null,
+    winner: null,
+  }, []);
+  assert.equal(decision.status, "not-evaluated");
+  assert.equal(decision.reason, "recommendation_not_requested");
+});
+
+test("persisted recommendation is accepted only for the latest benchmark session", () => {
+  const results = [
+    { id:"old", model:"M", label:"old", variant:"Q8", ok:true, bench_session_id:"s1", bench_session_started_at:"2026-07-13T10:00:00.000Z" },
+    { id:"new", model:"M", label:"new", variant:"Q8", ok:true, bench_session_id:"s2", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+  ];
+  const decision = {
+    status:"winner", reason:"winner_selected",
+    session:{ bench_session_id:"s2", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+    winner:{ candidate:{ runConfigId:"new", baseline:results[1] } },
+  };
+  assert.equal(engine.validateRecommendationSession(decision, results).status, "winner");
+  const stale = engine.validateRecommendationSession({
+    ...decision,
+    session:{ bench_session_id:"s1", bench_session_started_at:"2026-07-13T10:00:00.000Z" },
+  }, results);
+  assert.equal(stale.status, "no-winner");
+  assert.equal(stale.reason, "recommendation_session_mismatch");
+  assert.equal(stale.winner, null);
+});
+
+test("inventory-scoped recommendation accepts its exact measured session even when another timestamp is later", () => {
+  const results = [
+    { id:"target", run_config_id:"target", model:"M", ok:true, bench_session_id:"s1", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+    { id:"imported", model:"X", ok:true, bench_session_id:"future", bench_session_started_at:"2027-01-01T00:00:00.000Z" },
+  ];
+  const decision = {
+    status:"winner", reason:"winner_selected",
+    session:{
+      bench_session_id:"s1",
+      bench_session_started_at:"2026-07-14T10:00:00.000Z",
+      selection_mode:"guided-inventory",
+    },
+    winner:{ candidate:{ runConfigId:"target", baseline:results[0] } },
+  };
+  assert.equal(engine.validateRecommendationSession(decision, results).status, "winner");
+  assert.equal(engine.validateRecommendationSession(decision, results.slice(1)).reason, "recommendation_session_mismatch");
+  assert.equal(engine.validateRecommendationSession(decision, [
+    { id:"unrelated", model:"M", ok:true, bench_session_id:"s1", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+    results[1],
+  ]).reason, "recommendation_session_mismatch");
+});
+
+test("inventory-scoped recommendation requires every balanced frontier candidate to remain linked", () => {
+  const session = {
+    bench_session_id:"s1",
+    bench_session_started_at:"2026-07-14T10:00:00.000Z",
+    selection_mode:"guided-inventory",
+  };
+  const rows = [
+    { id:"baseline-a", run_config_id:"placement-a", model:"M", ok:true, ...session },
+    { id:"target-a", run_config_id:"placement-a", model:"M", ok:true, ...session },
+    { id:"baseline-b", run_config_id:"placement-b", model:"M", ok:true, ...session },
+    { id:"target-b", run_config_id:"placement-b", model:"M", ok:true, ...session },
+    { id:"baseline-c", run_config_id:"placement-c", model:"M", ok:true, ...session },
+    { id:"target-c", run_config_id:"placement-c", model:"M", ok:false, ...session },
+  ];
+  const decision = {
+    status:"no-winner",
+    reason:"ambiguous_balanced_tradeoff",
+    category:"best-balanced-config",
+    session,
+    winner:null,
+    candidates:[
+      { candidate:{ runConfigId:"placement-a", baseline:{ id:"baseline-a" }, workloads:{ target:{ id:"target-a" } } } },
+      { candidate:{ runConfigId:"placement-b", baseline:{ id:"baseline-b" }, workloads:{ target:{ id:"target-b" } } } },
+      { candidate:{ runConfigId:"placement-c", baseline:{ id:"baseline-c" }, workloads:{ target:{ id:"target-c" } } } },
+    ],
+    balancedFrontier:[
+      { candidate:{ runConfigId:"placement-a", baseline:{ id:"baseline-a" }, workloads:{ target:{ id:"target-a" } } } },
+      { candidate:{ runConfigId:"placement-b", baseline:{ id:"baseline-b" }, workloads:{ target:{ id:"target-b" } } } },
+    ],
+  };
+
+  assert.equal(engine.validateRecommendationSession(decision, rows), decision);
+  assert.equal(
+    engine.validateRecommendationSession(decision, rows.filter(row => row.id !== "target-a")).reason,
+    "recommendation_session_mismatch",
+  );
+  assert.equal(
+    engine.validateRecommendationSession(decision, [
+      ...rows.filter(row => row.id !== "baseline-b"),
+      { ...rows.find(row => row.id === "baseline-b"), run_config_id:"different-placement" },
+    ]).reason,
+    "recommendation_session_mismatch",
+  );
+  assert.equal(
+    engine.validateRecommendationSession(decision, rows.filter(row => row.id !== "target-c")).reason,
+    "recommendation_session_mismatch",
+  );
+});
+
+test("persisted recommendation without session provenance is rejected", () => {
+  const decision = engine.validateRecommendationSession(
+    { status:"winner", reason:"winner_selected", winner:{ candidate:{ runConfigId:"x" } } },
+    [{ id:"x", model:"M", label:"x", variant:"Q8", ok:true, bench_session_id:"s", bench_session_started_at:"2026-07-14T10:00:00.000Z" }],
+  );
+  assert.equal(decision.status, "no-winner");
+  assert.equal(decision.reason, "recommendation_session_provenance_missing");
+});
+
+test("mixed or missing IDs in the latest timestamp invalidate session provenance", () => {
+  const decision = {
+    status:"winner", reason:"winner_selected",
+    session:{ bench_session_id:"s2", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+    winner:{ candidate:{ runConfigId:"new" } },
+  };
+  const mixed = engine.validateRecommendationSession(decision, [
+    { id:"a", bench_session_id:"s2", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+    { id:"b", bench_session_id:"s3", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+  ]);
+  assert.equal(mixed.status, "no-winner");
+  assert.equal(mixed.reason, "latest_session_provenance_missing");
+
+  const missing = engine.validateRecommendationSession(decision, [
+    { id:"a", bench_session_id:"s2", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+    { id:"b", bench_session_started_at:"2026-07-14T10:00:00.000Z" },
+  ]);
+  assert.equal(missing.status, "no-winner");
+  assert.equal(missing.reason, "latest_session_provenance_missing");
+});
+test("Layer 2 recommendation provenance follows exact rows across deep sessions", () => {
+  const constraints = {
+    evalFloorTps: 15,
+    evalFloorProfile: "fast-chat",
+    evalFloorProvenance: "maintainer-approved-v1-absolute-constraint",
+    contextTokens: 65536,
+    contextProvenance: "guided-run-explicit",
+    parallelism: 1,
+    parallelismProvenance: "guided-run-explicit",
+    requiredWorkloads: [{
+      id: "target-fill",
+      kind: "kv-fill",
+      targetTokens: 65000,
+      provenance: "guided-run-explicit",
+      minimumObservedTokens: 64000,
+      minimumObservedTokensProvenance: "guided-run-explicit",
+    }],
+    rankingWorkloadId: "target-fill",
+    resourceConstraints: [],
+  };
+  const makeCandidate = (model, sessionId, startedAt, axes) => {
+    const key = model.toLowerCase();
+    const runConfigId = "config-" + key;
+    const modelPath = "C:/models/" + key + "-q8.gguf";
+    const fingerprint = "fingerprint-" + key;
+    const common = {
+      run_config_id: runConfigId,
+      model,
+      variant: "Q8_0",
+      model_path: modelPath,
+      requested_context_size: 65536,
+      requested_parallel: 1,
+      requested_gpu_layers: 99,
+      requested_cache_type_k: "q8_0",
+      requested_cache_type_v: "q8_0",
+      gguf_total_parameter_count: model === "A" ? 8_000_000_000 : 12_000_000_000,
+      gguf_total_parameter_count_source: "gguf-tensor-shapes",
+      bench_session_id: sessionId,
+      bench_session_started_at: startedAt,
+      target_fingerprint: fingerprint,
+      llama_server_version: "b12345",
+      benchmark_scope: "optimize-model",
+      target_context_tokens: 65536,
+      target_parallelism: 1,
+      target_workload_kind: "kv-fill",
+      target_tokens: 65000,
+      target_minimum_observed_tokens: 64000,
+      target_primary_kv_profile: "q8_0",
+      placement_kv_profile: "q8_0",
+    };
+    const baseline = {
+      ...common,
+      id: "baseline-" + key,
+      workload_id: "baseline",
+      workload_kind: "baseline",
+      ok: true,
+      eval_tps: 20,
+    };
+    const target = {
+      ...common,
+      id: "target-" + key,
+      workload_id: "target-fill",
+      workload_kind: "kv-fill",
+      ok: true,
+      eval_tps: axes.eval,
+      kv_fill_target_tokens: 65000,
+      kv_fill_cached_tokens: 65000,
+      kv_fill_ms: axes.fill,
+      vram_process_peak_mib: axes.vram,
+      ram_used_peak_mib: axes.ram,
+      shared_peak_mib: axes.shared,
+    };
+    return {
+      candidate: {
+        runConfigId,
+        model,
+        capabilityTotalParams: common.gguf_total_parameter_count,
+        capabilitySource: "gguf-tensor-shapes",
+        baseline,
+        workloads: { "target-fill": target },
+        inventoryStatusByWorkload: { baseline: "observed", "target-fill": "observed" },
+      },
+      rows: [baseline, target],
+    };
+  };
+  const a = makeCandidate("A", "deep-a", "2026-07-14T10:00:00.000Z", {
+    eval: 28, fill: 110000, vram: 7600, ram: 13000, shared: 600,
+  });
+  const b = makeCandidate("B", "deep-b", "2026-07-14T11:00:00.000Z", {
+    eval: 18, fill: 80000, vram: 6000, ram: 10000, shared: 200,
+  });
+  const rows = [...a.rows, ...b.rows];
+  const decision = evaluateGuidedLayer2Policy({
+    category: "best-balanced-model",
+    constraints,
+    candidates: [a.candidate, b.candidate],
+  });
+
+  assert.equal(engine.validateRecommendationSession(decision, rows), decision);
+  const windowsAliasRows = rows.map((row) => ({
+    ...row,
+    model_path: row.model_path.replaceAll("/", "\\").toUpperCase(),
+    variant: row.variant.toLowerCase(),
+  }));
+  assert.equal(engine.validateRecommendationSession(decision, windowsAliasRows), decision);
+  const missing = engine.validateRecommendationSession(
+    decision,
+    rows.filter((row) => row.id !== "target-b"),
+  );
+  assert.equal(missing.status, "invalid");
+  assert.equal(missing.reason, "recommendation_candidate_provenance_mismatch");
+
+  const incompleteBundle = structuredClone(decision);
+  incompleteBundle.groups[0].modelFrontiers[1].candidateCount = 2;
+  assert.equal(
+    engine.validateRecommendationSession(incompleteBundle, rows).reason,
+    "recommendation_candidate_provenance_mismatch",
+  );
+
+  const sameIdsNewSession = rows.map((row) => ({
+    ...row,
+    bench_session_id: row.bench_session_id + "-new",
+    bench_session_started_at: "2026-07-15T10:00:00.000Z",
+  }));
+  assert.equal(
+    engine.validateRecommendationSession(decision, sameIdsNewSession).reason,
+    "recommendation_candidate_provenance_mismatch",
+  );
+
+  for (const [field, value] of [
+    ["llama_server_version", "b99999"],
+    ["target_fingerprint", "different-target"],
+    ["model_path", "C:/models/replaced.gguf"],
+    ["workload_id", "another-target"],
+    ["eval_tps", 19.5],
+  ]) {
+    const changed = rows.map((row) => row.id === "target-b" ? { ...row, [field]: value } : row);
+    assert.equal(
+      engine.validateRecommendationSession(decision, changed).reason,
+      "recommendation_candidate_provenance_mismatch",
+      field,
+    );
+  }
 });

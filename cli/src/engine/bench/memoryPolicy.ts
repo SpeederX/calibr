@@ -19,7 +19,7 @@ export type ResourceFit = "light-fit" | "comfortable" | "loaded" | "max-usage" |
 export type DecodeUsabilityBand = "ultra-fast" | "coding-agent" | "fast-chat" | "chat" | "slow" | "crawl" | "unusable";
 export type ResponseUsabilityBand = "instant" | "responsive" | "waiting" | "background" | "blocked" | "unknown";
 export type DegradationBand = "none" | "mild" | "severe" | "critical" | "unknown";
-export type MeasurementConfidence = "reliable" | "noisy" | "limited" | "partial" | "failed";
+export type MeasurementConfidence = "reliable" | "unclassified" | "noisy" | "limited" | "partial" | "failed";
 export type RecommendationLabel =
   | "failed"
   | "unusable"
@@ -63,9 +63,6 @@ export interface MemoryPolicyFields {
 
 export interface MemoryPolicyOptions {
   sharedThresholdMib?: number;
-  sharedMinorUpperMib?: number;
-  sharedPressureUpperMib?: number;
-  degradationThreshold?: number;
   vramBudgetMib?: number | null;
   vramDriverUsableMib?: number | null;
   vramBudgetSource?: string | null;
@@ -88,14 +85,17 @@ function observedPartialOffload(row: Record<string, unknown>): boolean {
   return Number.isFinite(offloaded) && Number.isFinite(total) && total > 0 && offloaded < total;
 }
 
-function isMixedExpected(row: Record<string, unknown>): boolean {
+function isMoeExpected(row: Record<string, unknown>): boolean {
   const sweep = String(row.sweep ?? "");
   const planning = String(row.planning_mode ?? "");
   const args = String(row.extra_args ?? "");
   return sweep === "moe-cpu"
     || planning === "adaptive-moe"
-    || /(?:^|\s)--n-cpu-moe(?:\s|$)/.test(args)
-    || observedPartialOffload(row);
+    || /(?:^|\s)--n-cpu-moe(?:\s|$)/.test(args);
+}
+
+function isMixedExpected(row: Record<string, unknown>): boolean {
+  return isMoeExpected(row) || observedPartialOffload(row);
 }
 
 function isMemoryFailure(row: Record<string, unknown>): boolean {
@@ -141,71 +141,6 @@ function roundOne(value: number | null): number | null {
   return value === null ? null : Math.round(value * 10) / 10;
 }
 
-function sharedClass(
-  shared: number,
-  threshold: number,
-  minorUpperMib: number,
-  pressureUpperMib: number,
-): "none" | "minor" | "pressure" | "high" {
-  if (shared < threshold) return "none";
-  if (shared < minorUpperMib) return "minor";
-  if (shared < pressureUpperMib) return "pressure";
-  return "high";
-}
-
-const fitRank: Record<ResourceFit, number> = {
-  "unknown": 0,
-  "light-fit": 1,
-  "comfortable": 2,
-  "loaded": 3,
-  "max-usage": 4,
-  "stretch": 5,
-};
-
-function maxFit(a: ResourceFit, b: ResourceFit): ResourceFit {
-  return fitRank[b] > fitRank[a] ? b : a;
-}
-
-function headroomThresholds(vramBudgetMib: number | null): { light: number; comfortable: number; loaded: number } {
-  const budget = Math.max(0, Math.trunc(vramBudgetMib ?? 0));
-  if (budget <= 0) return { light: 0, comfortable: 0, loaded: 0 };
-  const loaded = Math.max(256, Math.round(budget / 8));
-  return {
-    light: Math.min(budget, loaded * 4),
-    comfortable: Math.min(budget, loaded * 2),
-    loaded,
-  };
-}
-
-function resourceFitFromHeadroom(
-  headroomMib: number | null,
-  vramBudgetMib: number | null,
-  residency: ResidencyState,
-  shared: number,
-  threshold: number,
-  minorUpperMib: number,
-  pressureUpperMib: number,
-): ResourceFit {
-  if (residency === "memory-failed") return "unknown";
-  let fit: ResourceFit = "unknown";
-  if (headroomMib !== null) {
-    const thresholds = headroomThresholds(vramBudgetMib);
-    if (headroomMib < 0) fit = "stretch";
-    else if (headroomMib < thresholds.loaded) fit = "max-usage";
-    else if (headroomMib < thresholds.comfortable) fit = "loaded";
-    else if (headroomMib < thresholds.light) fit = "comfortable";
-    else fit = "light-fit";
-  }
-  const s = sharedClass(shared, threshold, minorUpperMib, pressureUpperMib);
-  const mixedResidency = residency === "mixed-expected" || residency === "mixed-pressure";
-  if (!mixedResidency) {
-    if (s === "pressure") fit = maxFit(fit, "stretch");
-    else if (s === "high") fit = maxFit(fit, "stretch");
-  }
-  if (residency === "spill-confirmed" || residency === "spill-risk") fit = maxFit(fit, "stretch");
-  return fit;
-}
-
 function usabilityFromEval(row: Record<string, unknown>): DecodeUsabilityBand {
   if (row.ok !== true) return "unusable";
   const evalTps = n(row.eval_tps) ?? 0;
@@ -237,24 +172,6 @@ function usabilityFromResponseLatency(row: Record<string, unknown>): { band: Res
   return { band: "blocked", ms: latency };
 }
 
-function degradationBand(degradationPct: number | null): DegradationBand {
-  if (degradationPct === null) return "unknown";
-  if (degradationPct < 15) return "none";
-  if (degradationPct < 30) return "mild";
-  if (degradationPct < 50) return "severe";
-  return "critical";
-}
-
-function evalSpreadPct(row: Record<string, unknown>): number {
-  const direct = n(row.eval_spread_pct);
-  if (direct !== null) return direct;
-  const runs = Array.isArray(row.runs) ? row.runs as Array<Record<string, unknown>> : [];
-  const samples = runs.map((r) => n(r.eval_tps)).filter((v): v is number => v !== null);
-  const median = n(row.eval_tps);
-  if (samples.length < 2 || median === null || median <= 0) return 0;
-  return ((Math.max(...samples) - Math.min(...samples)) / median) * 100;
-}
-
 function isLimitedRow(row: Record<string, unknown>, residency: ResidencyState): boolean {
   const label = String(row.label ?? "");
   const args = String(row.extra_args ?? "");
@@ -266,24 +183,19 @@ function isLimitedRow(row: Record<string, unknown>, residency: ResidencyState): 
     || /(?:^|\s)--cache-type-[kv]\s+q5_1(?:\s|$)/.test(args);
 }
 
+function hasObservedEvalDispersion(row: Record<string, unknown>): boolean {
+  const direct = n(row.eval_spread_pct);
+  if (direct !== null && direct !== 0) return true;
+  const runs = Array.isArray(row.runs) ? row.runs as Array<Record<string, unknown>> : [];
+  const samples = runs.map((run) => n(run.eval_tps)).filter((value): value is number => value !== null);
+  return samples.length >= 2 && Math.max(...samples) !== Math.min(...samples);
+}
+
 function confidenceForRow(row: Record<string, unknown>, residency: ResidencyState): MeasurementConfidence {
   if (row.ok !== true) return isMemoryFailure(row) ? "failed" : "partial";
   if (isLimitedRow(row, residency)) return "limited";
-  if (evalSpreadPct(row) > 15) return "noisy";
+  if (hasObservedEvalDispersion(row)) return "unclassified";
   return "reliable";
-}
-
-function capConfidenceForAnomalousDegradation(
-  confidence: MeasurementConfidence,
-  resourceFit: ResourceFit,
-  degradation: DegradationBand,
-): MeasurementConfidence {
-  if ((degradation === "severe" || degradation === "critical")
-    && (resourceFit === "comfortable" || resourceFit === "loaded")
-    && confidence === "reliable") {
-    return "noisy";
-  }
-  return confidence;
 }
 
 function comparableContextSlopeKey(row: Record<string, unknown>): string {
@@ -337,7 +249,6 @@ function measuredContextGrowth(group: Array<Record<string, unknown>>, sharedThre
     const min = Math.min(...slopes);
     const max = Math.max(...slopes);
     const spread = avg > 0 ? (max - min) / avg : 1;
-    if (spread > 0.10) continue;
     if (!best || points.length > best.points) {
       best = {
         slope: avg,
@@ -353,17 +264,14 @@ function recommendationFor(
   row: Record<string, unknown>,
   resourceFit: ResourceFit,
   usability: DecodeUsabilityBand,
-  degradation: DegradationBand,
   confidence: MeasurementConfidence,
 ): { recommendation: RecommendationLabel; reason: string } {
   if (row.ok !== true) return { recommendation: "failed", reason: "The benchmark did not produce a successful measured result." };
   if (usability === "unusable") return { recommendation: "unusable", reason: "The measured decode speed is not practical for the configured use." };
   if (usability === "crawl") return { recommendation: "experimental", reason: "The model responds, but throughput is in the crawl band." };
-  if (degradation === "critical") return { recommendation: "stretch-compromise", reason: "Throughput degraded critically relative to the local plateau." };
-  if (degradation === "severe") {
-    return { recommendation: "stretch-compromise", reason: "The run shows severe throughput degradation relative to the local plateau." };
-  }
   if (confidence === "limited") return { recommendation: "edge-candidate", reason: "The run is usable, but the claim is limited by rescue/spill/shared-memory evidence." };
+  if (confidence === "unclassified") return { recommendation: "experimental", reason: "Repeated-run dispersion is measured but has no calibrated interpretation." };
+  if (resourceFit === "unknown") return { recommendation: "experimental", reason: "Resource fit has no calibrated absolute headroom bands." };
   if (resourceFit === "stretch") return { recommendation: "edge-candidate", reason: "The run works, but sits at the practical resource edge." };
   if (resourceFit === "max-usage") return { recommendation: "max-usage-candidate", reason: "The run uses most of the machine while remaining measurable." };
   if (resourceFit === "loaded") return { recommendation: "right-sized-candidate", reason: "The run meaningfully uses the hardware while keeping a sane margin." };
@@ -377,9 +285,6 @@ export function deriveMemoryPolicies(
   options: MemoryPolicyOptions = {},
 ): Map<string, MemoryPolicyFields> {
   const sharedThresholdMib = options.sharedThresholdMib ?? 500;
-  const sharedMinorUpperMib = options.sharedMinorUpperMib ?? 1024;
-  const sharedPressureUpperMib = options.sharedPressureUpperMib ?? 2048;
-  const degradationThreshold = options.degradationThreshold ?? 0.20;
   const vramBudgetMib = options.vramBudgetMib ?? null;
   const vramDriverUsableMib = options.vramDriverUsableMib ?? null;
   const vramBudgetSource = options.vramBudgetSource ?? (vramDriverUsableMib !== null ? "nvidia_fb_reserved" : vramBudgetMib !== null ? "configured" : null);
@@ -388,11 +293,11 @@ export function deriveMemoryPolicies(
   for (const row of rows) groups.set(key(row), [...(groups.get(key(row)) ?? []), row]);
 
   for (const group of groups.values()) {
-    const isMoe = group.some((row) => row.sweep === "moe-cpu");
+    const isMoe = group.some(isMoeExpected);
     const contextGrowth = measuredContextGrowth(group, sharedThresholdMib);
     const cleanLoads = group
       .filter((row) => row.ok === true && (row.workload_kind ?? "baseline") === "baseline"
-        && row.sweep === "context" && (n(row.shared_peak_mib) ?? 0) <= sharedThresholdMib)
+        && row.sweep === "context" && (n(row.shared_peak_mib) ?? 0) < sharedThresholdMib)
       .map((row) => ({ tokens: contextTokens(row), memory: memoryPressureMib(row) }))
       .filter((p): p is { tokens: number; memory: number } => p.tokens !== null && p.memory !== null)
       .sort((a, b) => a.tokens - b.tokens);
@@ -416,7 +321,7 @@ export function deriveMemoryPolicies(
       .filter((p): p is { id: string; tokens: number; eval: number; shared: number } => p.tokens !== null && p.eval !== null)
       .sort((a, b) => a.tokens - b.tokens);
 
-    const degradationById = new Map<string, { pct: number; correlated: boolean }>();
+    const degradationById = new Map<string, number>();
     if (estimatedCliff !== null) {
       const afterCliff = fills.filter((point) => point.tokens >= estimatedCliff);
       for (const after of afterCliff) {
@@ -427,10 +332,7 @@ export function deriveMemoryPolicies(
         const cleanSlope = (b.eval - a.eval) / Math.max(1, b.tokens - a.tokens);
         const expected = Math.max(0.001, b.eval + cleanSlope * (after.tokens - b.tokens));
         const degradation = Math.max(0, (expected - after.eval) / expected);
-        degradationById.set(after.id, {
-          pct: degradation,
-          correlated: after.shared > sharedThresholdMib && degradation > degradationThreshold,
-        });
+        degradationById.set(after.id, degradation);
       }
     }
 
@@ -465,7 +367,7 @@ export function deriveMemoryPolicies(
         ? "not-applicable"
         : nextContextCost === null || headroomToRunBudget === null
           ? "unknown"
-          : nextContextCost - headroomToRunBudget > sharedThresholdMib ? "imminent" : "ok";
+          : nextContextCost - headroomToRunBudget >= sharedThresholdMib ? "imminent" : "ok";
       const nextContextReason = atModelMaxContext
         ? "The run is already at the model's declared maximum context, so there is no next context step to predict."
         : nextContextRisk === "unknown"
@@ -473,31 +375,21 @@ export function deriveMemoryPolicies(
           : nextContextRisk === "imminent"
             ? "The measured context-growth slope predicts significant shared-memory pressure at the next context step."
             : "The measured context-growth slope does not predict significant shared-memory pressure at the next context step.";
-      const lowVramHeadroom = headroomToRunBudget !== null && headroomToRunBudget < headroomThresholds(budgetMib).loaded;
-      let state: MemoryState = lowVramHeadroom
-        ? "saturated"
-        : "dedicated";
-      let reason = state === "saturated"
-        ? "Dedicated VRAM is near capacity; no significant shared allocation was observed."
-        : "The measured allocation remained in dedicated VRAM.";
+      const denseBaselineSharedRisk = !isMoe
+        && (row.workload_kind ?? "baseline") === "baseline"
+        && shared >= 1024;
+      let state: MemoryState = "dedicated";
+      let reason = "The measured shared allocation remained below the material floor.";
       const rowDegradation = degradationById.get(String(row.id ?? "")) ?? null;
-      const correlated = rowDegradation?.correlated === true;
-      const sharedPressureObserved = shared > sharedThresholdMib && (lowVramHeadroom || correlated);
-      if (shared > sharedThresholdMib && isMoe) {
+      if (shared >= sharedThresholdMib && isMoe) {
         state = "moe_shared_ambiguous";
         reason = "MoE CPU expert mapping and GPU spill cannot yet be separated reliably.";
-      } else if (shared > 0 && !sharedPressureObserved) {
-        reason = state === "saturated"
-          ? "Dedicated VRAM is near capacity; shared allocation did not have corroborating pressure evidence."
-          : "Shared allocation did not have corroborating pressure evidence.";
-      } else if (sharedPressureObserved && correlated) {
-        state = "spill_correlated_degradation";
-        reason = "KV-fill crossed the estimated memory boundary and throughput degraded beyond the clean trend.";
-      } else if (sharedPressureObserved) {
+      } else if (denseBaselineSharedRisk) {
         state = "spill_risk";
-        reason = fills.length
-          ? "Shared allocation and low VRAM headroom indicate spill risk, but KV-fill did not confirm correlated degradation."
-          : "Shared allocation and low VRAM headroom indicate spill risk; KV-fill validation was not collected.";
+        reason = "Dense baseline shared allocation reached the absolute 1024 MiB risk floor; target-workload validation is still required.";
+      } else if (shared >= sharedThresholdMib) {
+        state = "shared_allocated";
+        reason = "Material shared allocation was observed without corroborating pressure evidence.";
       }
       let residency: ResidencyState;
       let residencyReason: string;
@@ -506,40 +398,27 @@ export function deriveMemoryPolicies(
         residencyReason = "The configuration failed during load or execution with a memory-related error.";
       } else if (isMixedExpected(row)) {
         residency = "mixed-expected";
-        residencyReason = shared > sharedThresholdMib
+        residencyReason = shared >= sharedThresholdMib
           ? "The run intentionally mixes GPU and host/offloaded memory. Shared memory is diagnostic for this strategy, not spill evidence without paging/storage or MoE-curve degradation."
           : "The run intentionally mixes GPU and host/offloaded memory; shared/RAM use is expected for this strategy.";
-      } else if (shared <= 0 && lowVramHeadroom) {
-        residency = "vram-pressure";
-        residencyReason = "The run stayed in dedicated VRAM, but has low absolute VRAM headroom.";
-      } else if (shared <= 0) {
+      } else if (shared < sharedThresholdMib) {
         residency = "vram-only";
         residencyReason = "The run stayed within dedicated VRAM with no significant shared allocation.";
-      } else if (!sharedPressureObserved) {
-        residency = lowVramHeadroom ? "vram-pressure" : "vram-only";
-        residencyReason = "Shared allocation did not have corroborating pressure evidence.";
-      } else if (correlated) {
-        residency = "spill-confirmed";
-        residencyReason = "KV-fill crossed the estimated memory boundary and throughput degraded beyond the clean trend.";
-      } else if (fills.length === 0) {
+      } else if (denseBaselineSharedRisk) {
         residency = "spill-risk";
-        residencyReason = "Shared allocation exceeded the significance threshold, but KV-fill validation was not collected.";
+        residencyReason = "Dense baseline shared allocation reached the absolute 1024 MiB risk floor; direct paging or target-workload evidence is not available.";
       } else {
         residency = "shared-allocated";
-        residencyReason = "Shared allocation exceeded the significance threshold, but correlated degradation was not confirmed.";
+        residencyReason = "Material shared allocation was observed without corroborating pressure evidence.";
       }
-      const cliffDegradationPct = rowDegradation === null ? null : Math.round(rowDegradation.pct * 1000) / 10;
-      const resourceFit = resourceFitFromHeadroom(headroomToRunBudget, budgetMib, residency, shared, sharedThresholdMib, sharedMinorUpperMib, sharedPressureUpperMib);
+      const cliffDegradationPct = rowDegradation === null ? null : Math.round(rowDegradation * 1000) / 10;
+      const resourceFit: ResourceFit = "unknown";
       const decodeUsability = usabilityFromEval(row);
       const responseUsability = usabilityFromResponseLatency(row);
       const usability = decodeUsability;
-      const degradationLabel = degradationBand(cliffDegradationPct);
-      const confidence = capConfidenceForAnomalousDegradation(
-        confidenceForRow(row, residency),
-        resourceFit,
-        degradationLabel,
-      );
-      const recommendation = recommendationFor(row, resourceFit, usability, degradationLabel, confidence);
+      const degradationLabel: DegradationBand = "unknown";
+      const confidence = confidenceForRow(row, residency);
+      const recommendation = recommendationFor(row, resourceFit, usability, confidence);
       out.set(String(row.id ?? ""), {
         memory_state: state,
         memory_state_reason: reason,

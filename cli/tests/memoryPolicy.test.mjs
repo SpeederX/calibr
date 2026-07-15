@@ -8,11 +8,11 @@ const base = [
   { id: "c", model: "Q", variant: "9B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 131072", vram_peak_mib: 7680, shared_peak_mib: 850 },
 ];
 
-test("shared growth without KV-fill is risk, not confirmed degradation", () => {
+test("material shared allocation below the risk floor remains neutral", () => {
   const policy = deriveMemoryPolicies(base, 8192).get("c");
-  assert.equal(policy.memory_state, "spill_risk");
-  assert.equal(policy.residency, "spill-risk");
-  assert.match(policy.memory_state_reason, /low VRAM headroom/);
+  assert.equal(policy.memory_state, "shared_allocated");
+  assert.equal(policy.residency, "shared-allocated");
+  assert.match(policy.memory_state_reason, /Material shared allocation/);
   assert.ok(policy.estimated_cliff_tokens > 65536);
 });
 
@@ -49,7 +49,7 @@ test("marks next context risk as not applicable at model max context", () => {
   assert.match(policy.next_context_step_reason, /maximum context/);
 });
 
-test("confirms degradation only when KV-fill crosses the cliff with shared allocation", () => {
+test("keeps relative KV-fill degradation descriptive", () => {
   const fills = [
     { id: "f1", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 32000, eval_tps: 40, shared_peak_mib: 100 },
     { id: "f2", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 65000, eval_tps: 35, shared_peak_mib: 150 },
@@ -57,18 +57,19 @@ test("confirms degradation only when KV-fill crosses the cliff with shared alloc
   ];
   const policies = deriveMemoryPolicies([...base, ...fills], 8192);
   const baselinePolicy = policies.get("c");
-  assert.equal(baselinePolicy.memory_state, "spill_risk");
+  assert.equal(baselinePolicy.memory_state, "shared_allocated");
   assert.equal(baselinePolicy.residency, "shared-allocated");
   assert.equal(baselinePolicy.degradation, "unknown");
   assert.equal(baselinePolicy.cliff_degradation_pct, null);
 
   const policy = policies.get("f3");
-  assert.equal(policy.memory_state, "spill_correlated_degradation");
-  assert.equal(policy.residency, "spill-confirmed");
+  assert.equal(policy.memory_state, "shared_allocated");
+  assert.equal(policy.residency, "shared-allocated");
   assert.ok(policy.cliff_degradation_pct > 20);
+  assert.equal(policy.degradation, "unknown");
 });
 
-test("severe degradation demotes even when resource fit is not at the edge", () => {
+test("relative degradation does not classify or demote a row", () => {
   const rows = [
     { id: "a", model: "A", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 16384", vram_peak_mib: 3000, shared_peak_mib: 0 },
     { id: "b", model: "A", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 32768", vram_peak_mib: 5000, shared_peak_mib: 0 },
@@ -78,10 +79,11 @@ test("severe degradation demotes even when resource fit is not at the edge", () 
     { id: "f3", model: "A", variant: "4B", sweep: "context", workload_kind: "kv-fill", ok: true, kv_fill_target_tokens: 98000, eval_tps: 20, vram_peak_mib: 4500, shared_peak_mib: 0 },
   ];
   const policy = deriveMemoryPolicies(rows, 8192).get("f3");
-  assert.equal(policy.resource_fit, "comfortable");
-  assert.equal(policy.degradation, "severe");
-  assert.equal(policy.recommendation, "stretch-compromise");
-  assert.equal(policy.measurement_confidence, "noisy");
+  assert.equal(policy.resource_fit, "unknown");
+  assert.ok(policy.cliff_degradation_pct > 0);
+  assert.equal(policy.degradation, "unknown");
+  assert.equal(policy.recommendation, "experimental");
+  assert.equal(policy.measurement_confidence, "reliable");
 });
 
 test("keeps MoE shared allocation ambiguous", () => {
@@ -95,18 +97,79 @@ test("keeps MoE shared allocation ambiguous", () => {
   assert.notEqual(policy.resource_fit, "stretch");
 });
 
-test("uses canonical budget minus baseline for VRAM pressure", () => {
+test("recognizes MoE placement from n-cpu-moe when sweep metadata is absent", () => {
+  const policy = deriveMemoryPolicies([{
+    id: "m-args",
+    model: "M",
+    variant: "A3B",
+    workload_kind: "baseline",
+    extra_args: "--ctx-size 131072 --gpu-layers 99 --n-cpu-moe 24",
+    ok: true,
+    vram_peak_mib: 7000,
+    shared_peak_mib: 1500,
+  }], 8192).get("m-args");
+  assert.equal(policy.memory_state, "moe_shared_ambiguous");
+  assert.equal(policy.residency, "mixed-expected");
+  assert.notEqual(policy.memory_state, "spill_risk");
+});
+
+test("shared allocation alone does not turn a dense run into stretch", () => {
+  const policy = deriveMemoryPolicies([{
+    id: "shared-only",
+    model: "D",
+    variant: "4B",
+    sweep: "context",
+    workload_kind: "baseline",
+    ok: true,
+    vram_peak_mib: 3000,
+    vram_baseline_mib: 0,
+    shared_peak_mib: 1500,
+    eval_tps: 30,
+  }], 8192, { vramBudgetMib: 8006 }).get("shared-only");
+  assert.equal(policy.memory_state, "spill_risk");
+  assert.equal(policy.residency, "spill-risk");
+  assert.equal(policy.resource_fit, "unknown");
+  assert.equal(policy.measurement_confidence, "limited");
+});
+
+test("the exact shared floor is material and 1024 MiB is only superficial baseline risk", () => {
+  const rows = [
+    { id: "neutral", model: "D", variant: "4B", ok: true, vram_peak_mib: 3000, shared_peak_mib: 500, eval_tps: 30 },
+    { id: "risk", model: "E", variant: "4B", workload_kind: "baseline", ok: true, vram_peak_mib: 7600, shared_peak_mib: 1024, eval_tps: 30 },
+  ];
+  const policies = deriveMemoryPolicies(rows, 8192, { vramBudgetMib: 8006, sharedThresholdMib: 500 });
+  assert.equal(policies.get("neutral").residency, "shared-allocated");
+  assert.equal(policies.get("neutral").resource_fit, "unknown");
+  assert.equal(policies.get("risk").residency, "spill-risk");
+  assert.equal(policies.get("risk").resource_fit, "unknown");
+});
+
+test("preserves canonical budget headroom without classifying resource fit", () => {
   const [safe, pressure] = [
     { id: "s", model: "D", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 6000, vram_baseline_mib: 1000, shared_peak_mib: 0 },
     { id: "p", model: "E", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, vram_peak_mib: 7100, vram_baseline_mib: 1000, shared_peak_mib: 0 },
   ];
   const policies = deriveMemoryPolicies([safe, pressure], 8192, { vramBudgetMib: 7782 });
   assert.equal(policies.get("s").residency, "vram-only");
-  assert.equal(policies.get("p").residency, "vram-pressure");
-  assert.equal(policies.get("p").resource_fit, "max-usage");
+  assert.equal(policies.get("p").residency, "vram-only");
+  assert.equal(policies.get("p").resource_fit, "unknown");
   assert.equal(policies.get("p").usability, "unusable");
   assert.equal(policies.get("p").vram_available_for_run_mib, 6782);
   assert.ok(policies.get("p").vram_run_headroom_mib < 1024);
+});
+
+test("keeps 24 GiB headroom numeric without inventing bands", () => {
+  const policy = deriveMemoryPolicies([{
+    id: "24g",
+    model: "D",
+    variant: "20B",
+    ok: true,
+    vram_peak_mib: 21000,
+    shared_peak_mib: 0,
+    eval_tps: 20,
+  }], 24576, { vramBudgetMib: 24576 }).get("24g");
+  assert.equal(policy.vram_run_headroom_mib, 3576);
+  assert.equal(policy.resource_fit, "unknown");
 });
 
 test("uses canonical VRAM budget and records NVIDIA provenance", () => {
@@ -152,7 +215,7 @@ test("decode usability stays primary while response usability reports interactiv
   assert.equal(policy.response_usability_ms, 12_000);
 });
 
-test("minor shared below threshold stays dedicated and limited rows are not right-sized", () => {
+test("minor shared below threshold stays dedicated and limited evidence is explicit", () => {
   const rows = [
     { id: "minor", model: "Q", variant: "0.8B", ok: true, vram_peak_mib: 4100, vram_baseline_mib: 0, shared_peak_mib: 346, eval_tps: 83 },
     { id: "limited", model: "Q", variant: "0.8B", ok: true, vram_peak_mib: 2900, vram_baseline_mib: 0, shared_peak_mib: 541, eval_tps: 62, extra_args: "--cache-type-k q5_1 --cache-type-v q5_1" },
@@ -168,31 +231,34 @@ test("minor shared below threshold stays dedicated and limited rows are not righ
       eval_spread_pct: 20,
       extra_args: "--cache-type-k q5_1 --cache-type-v q5_1",
     },
+    { id: "spread-only", model: "Q", variant: "0.8B", ok: true, vram_peak_mib: 3500, shared_peak_mib: 0, eval_tps: 62, eval_spread_pct: 80 },
   ];
   const policies = deriveMemoryPolicies(rows, 8192, { vramBudgetMib: 8006 });
   assert.equal(policies.get("minor").memory_state, "dedicated");
   assert.equal(policies.get("minor").residency, "vram-only");
   assert.equal(policies.get("minor").measurement_confidence, "reliable");
-  assert.equal(policies.get("limited").memory_state, "dedicated");
-  assert.equal(policies.get("limited").residency, "vram-only");
-  assert.equal(policies.get("limited").resource_fit, "light-fit");
+  assert.equal(policies.get("limited").memory_state, "shared_allocated");
+  assert.equal(policies.get("limited").residency, "shared-allocated");
+  assert.equal(policies.get("limited").resource_fit, "unknown");
   assert.equal(policies.get("limited").measurement_confidence, "limited");
   assert.equal(policies.get("limited").recommendation, "edge-candidate");
   assert.equal(policies.get("q51-noisy").measurement_confidence, "limited");
   assert.equal(policies.get("q51-noisy").recommendation, "edge-candidate");
+  assert.equal(policies.get("spread-only").measurement_confidence, "unclassified");
+  assert.equal(policies.get("spread-only").recommendation, "experimental");
 });
 
-test("derives recommendation axes from resource fit and usability", () => {
+test("does not emit fit-based row recommendations without calibrated bands", () => {
   const rows = [
     { id: "light", model: "R", variant: "1B", ok: true, vram_peak_mib: 1000, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 80 },
     { id: "loaded", model: "S", variant: "4B", ok: true, vram_peak_mib: 6200, vram_baseline_mib: 0, shared_peak_mib: 0, eval_tps: 40 },
     { id: "crawl", model: "T", variant: "120B", ok: true, vram_peak_mib: 7600, vram_baseline_mib: 0, shared_peak_mib: 2200, eval_tps: 1.5 },
   ];
   const policies = deriveMemoryPolicies(rows, 8192, { vramBudgetMib: 7782 });
-  assert.equal(policies.get("light").resource_fit, "light-fit");
-  assert.equal(policies.get("light").recommendation, "efficient-candidate");
-  assert.equal(policies.get("loaded").resource_fit, "loaded");
-  assert.equal(policies.get("loaded").recommendation, "right-sized-candidate");
+  assert.equal(policies.get("light").resource_fit, "unknown");
+  assert.equal(policies.get("light").recommendation, "experimental");
+  assert.equal(policies.get("loaded").resource_fit, "unknown");
+  assert.equal(policies.get("loaded").recommendation, "experimental");
   assert.equal(policies.get("crawl").usability, "crawl");
   assert.equal(policies.get("crawl").recommendation, "experimental");
 });

@@ -61,6 +61,8 @@ check("config.default.json exists", existsSync(mod.CALIBR_DEFAULT_CFG), mod.CALI
 // was a latent bug pre-v0.1.3; lock it down with an explicit smoke assert.
 const tplPath = resolve(mod.CALIBR_ROOT, "report.template.html");
 check("report.template.html is bundled", existsSync(tplPath), tplPath);
+const tplV2Path = resolve(mod.CALIBR_ROOT, "report.v2.template.html");
+check("report.v2.template.html is bundled", existsSync(tplV2Path), tplV2Path);
 
 // models_catalog.json drives the pre-bench download-footprint gate;
 // bundling it is part of the engine contract.

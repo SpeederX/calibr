@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { contextCandidateKv, invokePlan, newPlanItem, workloadProfilesForContext } from "../dist/engine/planning/planCore.js";
+import { contextCandidateKv, invokePlan, newPlanItem, planWorkloadId, workloadProfilesForContext } from "../dist/engine/planning/planCore.js";
 
 const cfg = {
   hardware: { vram_budget_mib: 8000, cpu_cores_physical: 6, cpu_threads_logical: 12, system_ram_available_mib: 32000 },
@@ -71,6 +71,20 @@ const presets = {
   middle: { label: "middle", models: ["qwen4b"] },
   ultra: { label: "ultra", models: ["qwen35b"] },
   high: { label: "high", models: ["phi4"] },
+};
+
+const optimizeTarget = {
+  contextTokens: 65536,
+  contextProvenance: "guided-run-explicit",
+  parallelism: 1,
+  parallelismProvenance: "guided-run-explicit",
+  workloadKind: "kv-fill",
+  targetTokens: 60000,
+  targetTokensProvenance: "guided-run-explicit",
+  minimumObservedTokens: 59000,
+  minimumObservedTokensProvenance: "guided-run-explicit",
+  primaryKvProfile: "q8_0",
+  primaryKvProfileProvenance: "guided-run-explicit",
 };
 
 test("invokePlan matches the PowerShell-equivalent mixed-sweep fixture", () => {
@@ -308,7 +322,14 @@ test("vanilla controls include raw default plus matched baselines and stay out o
 });
 
 test("plan item identity includes non-baseline workload targets", () => {
-  const meta = catalog[0];
+  const meta = {
+    ...catalog[0],
+    model_size_bytes: 3100000000,
+    gguf_total_parameter_count: 4120000000,
+    gguf_total_parameter_count_source: "gguf-tensor-shapes",
+    gguf_active_parameter_count: null,
+    gguf_active_parameter_count_source: null,
+  };
   const baseline = newPlanItem(meta, "context", "middle", "--ctx-size 65536", "ctx=65536_kv=q8_0");
   const prefill = newPlanItem(meta, "context", "middle", "--ctx-size 65536", "ctx=65536_kv=q8_0", {
     kind: "prefill",
@@ -320,10 +341,24 @@ test("plan item identity includes non-baseline workload targets", () => {
   });
 
   assert.equal(baseline.workload_kind, "baseline");
+  assert.equal(baseline.workload_id, "baseline");
+  assert.equal(prefill.workload_id, "prefill:32768");
+  assert.equal(kvFill.workload_id, "kv-fill:49152");
+  assert.equal(prefill.run_config_id, baseline.run_config_id);
+  assert.equal(kvFill.run_config_id, baseline.run_config_id);
+  assert.equal(baseline.model_size_bytes, 3100000000);
+  assert.equal(baseline.gguf_total_parameter_count, 4120000000);
+  assert.equal(baseline.gguf_total_parameter_count_source, "gguf-tensor-shapes");
   assert.equal(baseline.id.includes("workload"), false);
   assert.notEqual(prefill.id, kvFill.id);
   assert.match(prefill.id, /prefill_32768/);
   assert.match(kvFill.id, /kvfill_49152/);
+});
+
+test("workload ids are target-only and common across candidates", () => {
+  assert.equal(planWorkloadId(), "baseline");
+  assert.equal(planWorkloadId({ kind: "prefill", prefillTokens: 8192 }), "prefill:8192");
+  assert.equal(planWorkloadId({ kind: "kv-fill", kvFillTokens: 65536 }), "kv-fill:65536");
 });
 
 test("workload profiles respect context reserve and expand only the largest context anchor", () => {
@@ -388,4 +423,65 @@ test("offload planning honors explicit context overrides", () => {
   ]);
   assert.ok(candidates.every((item) => !item.extra_args.includes("--ctx-size 16384")));
   assert.ok(candidates.some((item) => item.extra_args.includes("--ctx-size 65536 --gpu-layers 24")));
+});
+
+test("compare-models keeps the shallow placement sweep target-aligned without target workloads", () => {
+  const compareTarget = {
+    contextTokens: 65536,
+    contextProvenance: "guided-run-explicit",
+    parallelism: 4,
+    parallelismProvenance: "guided-run-explicit",
+    primaryKvProfile: "f16",
+    primaryKvProfileProvenance: "guided-run-explicit",
+  };
+  const plan = invokePlan(catalog.slice(0, 2), {
+    ...cfg,
+    planning: { ...cfg.planning, kv_rescue: { enabled: true, min_context_tokens: 65536 } },
+  }, modelsCatalog, presets, {
+    benchmarkScope: "compare-models",
+    compareTarget,
+  });
+  const candidates = plan.filter((item) => item.row_role === "candidate");
+  assert.ok(candidates.length > 1, "the existing placement sweep should survive");
+  assert.ok(candidates.every((item) => item.workload_id === "baseline"));
+  assert.ok(candidates.every((item) => item.benchmark_scope === "compare-models"));
+  assert.ok(candidates.every((item) => item.target_context_tokens === 65536));
+  assert.ok(candidates.every((item) => item.target_parallelism === 4));
+  assert.ok(candidates.every((item) => item.target_primary_kv_profile === "f16"));
+  assert.ok(candidates.every((item) => item.placement_kv_profile === "f16"));
+  assert.ok(candidates.every((item) => item.extra_args.lastIndexOf("--parallel 4") > item.extra_args.lastIndexOf("--parallel 1")));
+  assert.ok(candidates.every((item) => item.extra_args.endsWith("--cache-type-v f16")));
+  assert.equal(candidates.some((item) => item.conditional_kind === "kv_rescue"), false);
+});
+
+test("optimize-model plans baseline and exact target for every placement plus conditional q4 rescue", () => {
+  const plan = invokePlan(catalog, {
+    ...cfg,
+    planning: { ...cfg.planning, kv_rescue: { enabled: true } },
+  }, modelsCatalog, presets, {
+    benchmarkScope: "optimize-model",
+    model: "^Phi-4-reasoning-plus$",
+    optimizeTarget,
+  });
+  assert.equal(plan.length, 8);
+  assert.deepEqual([...new Set(plan.map((item) => item.run_config_id))].length, 4);
+  for (const groupId of new Set(plan.map((item) => item.run_config_id))) {
+    const rows = plan.filter((item) => item.run_config_id === groupId);
+    assert.deepEqual(rows.map((item) => item.workload_id).sort(), ["baseline", "kv-fill:60000"]);
+    assert.ok(rows.every((item) => item.benchmark_scope === "optimize-model"));
+    assert.ok(rows.every((item) => item.extra_args.includes("--ctx-size 65536 --parallel 1")));
+  }
+  const rescues = plan.filter((item) => item.placement_kv_profile === "q4_0");
+  assert.equal(rescues.length, 4);
+  assert.ok(rescues.every((item) => item.conditional_kind === "kv_rescue"));
+  assert.ok(rescues.every((item) => item.conditional_source_id));
+});
+
+test("optimize-model rejects an ambiguous path/variant selection", () => {
+  const duplicate = { ...catalog[0], variant: "Q8_0" };
+  assert.throws(() => invokePlan([catalog[0], duplicate], cfg, modelsCatalog, presets, {
+    benchmarkScope: "optimize-model",
+    model: "^Qwen3\\.5-4B$",
+    optimizeTarget,
+  }), /exactly one model path\/variant/);
 });

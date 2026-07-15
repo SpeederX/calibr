@@ -60,8 +60,129 @@ Describe "Planning policy" {
         Assert-Equal "q4_0" $default.planning.kv_rescue.kv_k
         Assert-Equal "q4_0" $default.planning.kv_rescue.kv_v
     }
+
+    It "records the compare-models shallow identity without a target workload" {
+        $policy = New-PlanningPolicy -BenchmarkScope compare-models `
+            -TargetContextTokens 65536 -TargetContextProvenance explicit `
+            -TargetParallelism 4 -TargetParallelismProvenance explicit `
+            -TargetPrimaryKvProfile f16 -TargetPrimaryKvProfileProvenance explicit
+        Assert-Equal 'compare-models' $policy.benchmark_scope
+        Assert-Equal 65536 $policy.compare_target.context_tokens
+        Assert-Equal 4 $policy.compare_target.parallelism
+        Assert-Equal 'f16' $policy.compare_target.primary_kv_profile
+        Assert-False $policy.full_placement_curve
+    }
+
+    It "applies non-default parallelism and f16 KV after existing candidate args" {
+        $item = @{
+            row_role = 'candidate'
+            extra_args = '--ctx-size 16384 --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0'
+        }
+        $target = @{
+            context_tokens = 65536; context_provenance = 'explicit'
+            parallelism = 4; parallelism_provenance = 'explicit'
+            primary_kv_profile = 'f16'; primary_kv_profile_provenance = 'explicit'
+        }
+        [void](Set-CompareModelCandidateContract -Item $item -TargetContract $target `
+            -SupportsCacheK $true -SupportsCacheV $true)
+        Assert-True $item.extra_args.EndsWith('--ctx-size 65536 --parallel 4 --cache-type-k f16 --cache-type-v f16')
+        Assert-Equal 'compare-models' $item.benchmark_scope
+        Assert-Equal 4 $item.target_parallelism
+        Assert-Equal 'f16' $item.placement_kv_profile
+    }
 }
 
+Describe "Optimize-model planning contract" {
+    function _optimizeTarget {
+        return [ordered]@{
+            context_tokens = 65536; context_provenance = 'guided-run-explicit'
+            parallelism = 1; parallelism_provenance = 'guided-run-explicit'
+            workload_kind = 'kv-fill'; target_tokens = 60000
+            target_tokens_provenance = 'guided-run-explicit'
+            minimum_observed_tokens = 59000
+            minimum_observed_tokens_provenance = 'guided-run-explicit'
+            primary_kv_profile = 'q8_0'
+            primary_kv_profile_provenance = 'guided-run-explicit'
+        }
+    }
+
+    It "keeps construction and observation targets as separate absolute inputs" {
+        $policy = New-PlanningPolicy -BenchmarkScope optimize-model `
+            -TargetContextTokens 65536 -TargetContextProvenance explicit `
+            -TargetParallelism 1 -TargetParallelismProvenance explicit `
+            -TargetWorkloadKind kv-fill -TargetTokens 60000 -TargetTokensProvenance explicit `
+            -TargetMinimumObservedTokens 59000 -TargetMinimumObservedTokensProvenance explicit `
+            -TargetPrimaryKvProfile q8_0 -TargetPrimaryKvProfileProvenance explicit
+        Assert-Equal 60000 $policy.optimize_target.target_tokens
+        Assert-Equal 59000 $policy.optimize_target.minimum_observed_tokens
+        Assert-True $policy.fresh_execution
+        Assert-True $policy.full_placement_curve
+    }
+
+    It "expands one placement into a linked baseline and exact target pair" {
+        $meta = @{ path = 'C:\models\m.gguf'; model = 'M'; variant = 'Q4_K_M'; series = 'S' }
+        $rows = @(New-OptimizePlacementItems -Meta $meta -Sweep offload -Level middle `
+            -ExtraArgs '--ctx-size 65536 --parallel 1 --gpu-layers 24 --cache-type-k q8_0 --cache-type-v q8_0' `
+            -Label 'ctx=65536_ngl_24_kv=q8_0' -TargetContract (_optimizeTarget) `
+            -PlacementKvProfile q8_0)
+        Assert-Equal 2 $rows.Count
+        Assert-Equal $rows[0].run_config_id $rows[1].run_config_id
+        Assert-Equal 'baseline' $rows[0].workload_id
+        Assert-Equal 'kv-fill:60000' $rows[1].workload_id
+        Assert-Equal 'kv-fill' $rows[0].target_workload_kind
+        Assert-Equal 'optimize-model' $rows[1].benchmark_scope
+    }
+
+    It "selects one exact local GGUF path when model names are shared" {
+        $q4 = @{ path = 'C:\models\M-Q4_K_M.gguf'; model = 'M'; variant = 'Q4_K_M' }
+        $q8 = @{ path = 'C:\models\M-Q8_0.gguf'; model = 'M'; variant = 'Q8_0' }
+        Assert-True (Test-PlanModelSelection -Meta $q8 -ModelRegex '^M$' -ExactModelPath $q8.path)
+        Assert-False (Test-PlanModelSelection -Meta $q4 -ModelRegex '^M$' -ExactModelPath $q8.path)
+    }
+}
+
+Describe "Compare-models exact local path selection" {
+    It "parses absolute JSON paths without treating commas or spaces as delimiters" {
+        $root = [IO.Path]::GetPathRoot($PSScriptRoot)
+        $first = Join-Path (Join-Path $root 'models') 'A, one.gguf'
+        $second = Join-Path (Join-Path $root 'models') 'B two.gguf'
+        $json = ConvertTo-Json -Compress -InputObject @($first, $second)
+        $paths = @(ConvertFrom-ModelPathsJson -Value $json)
+        Assert-Equal 2 $paths.Count
+        Assert-Equal ([IO.Path]::GetFullPath($first)) $paths[0]
+        Assert-Equal ([IO.Path]::GetFullPath($second)) $paths[1]
+    }
+
+    It "deduplicates exact paths with the host path comparison semantics" {
+        $root = [IO.Path]::GetPathRoot($PSScriptRoot)
+        $path = Join-Path (Join-Path $root 'models') 'M.gguf'
+        $duplicate = if ([IO.Path]::DirectorySeparatorChar -eq '\') { $path.ToUpperInvariant() } else { $path }
+        $json = ConvertTo-Json -Compress -InputObject @($path, $duplicate)
+        $paths = @(ConvertFrom-ModelPathsJson -Value $json)
+        Assert-Equal 1 $paths.Count
+    }
+
+    It "selects only the requested exact files when model names are shared" {
+        $root = [IO.Path]::GetPathRoot($PSScriptRoot)
+        $q4Path = Join-Path (Join-Path $root 'models') 'M-Q4_K_M.gguf'
+        $q8Path = Join-Path (Join-Path $root 'models') 'M-Q8_0.gguf'
+        $bf16Path = Join-Path (Join-Path $root 'models') 'M-BF16.gguf'
+        $selected = @($q4Path, $q8Path)
+        Assert-True (Test-PlanModelSelection -Meta @{ path = $q4Path; model = 'M' } -ExactModelPaths $selected)
+        Assert-True (Test-PlanModelSelection -Meta @{ path = $q8Path; model = 'M' } -ExactModelPaths $selected)
+        Assert-False (Test-PlanModelSelection -Meta @{ path = $bf16Path; model = 'M' } -ExactModelPaths $selected)
+    }
+
+    It "rejects malformed, relative, empty, and mixed exact-path inputs" {
+        Assert-Throws { ConvertFrom-ModelPathsJson -Value '"C:\models\M.gguf"' } 'JSON array'
+        Assert-Throws { ConvertFrom-ModelPathsJson -Value '[]' } 'at least one'
+        Assert-Throws { ConvertFrom-ModelPathsJson -Value '["relative.gguf"]' } 'absolute paths'
+        Assert-Throws { ConvertFrom-ModelPathsJson -Value '[1]' } 'non-empty strings'
+        Assert-Throws {
+            Resolve-PlanExactModelPaths -ExactModelPath 'C:\models\M.gguf' -ExactModelPathsJson '["C:\\models\\N.gguf"]'
+        } 'cannot be used together'
+    }
+}
 Describe "Adaptive offload adapter" {
     It "honors the explicit TypeScript calibration opt-out" {
         $old = $env:CALIBR_TS_OFFLOAD_CALIBRATION
@@ -175,6 +296,8 @@ Describe "Plan workload identity" {
         $item = New-PlanItem -meta (_meta) -sweep "context" -level "middle" `
             -extraArgs "--ctx-size 16384" -label "ctx=16384_kv=q8_0" -idx 1
         Assert-Equal "Model_Q4_K_M__ctx_16384_kv_q8_0" $item.id
+        Assert-Equal $item.id $item.run_config_id
+        Assert-Equal "baseline" $item.workload_id
         Assert-Equal "baseline" $item.workload_kind
         Assert-Equal "candidate" $item.row_role
     }
@@ -238,6 +361,9 @@ Describe "Plan workload identity" {
             -WorkloadKind "kv-fill" -KvFillTokens 49152
 
         Assert-False ($prefill.id -eq $kvFill.id)
+        Assert-Equal $prefill.run_config_id $kvFill.run_config_id
+        Assert-Equal "prefill:32768" $prefill.workload_id
+        Assert-Equal "kv-fill:49152" $kvFill.workload_id
         Assert-True ($prefill.id -match "prefill_32768")
         Assert-True ($kvFill.id -match "kvfill_49152")
         Assert-True ($prefill.label -match "prefill=32768")

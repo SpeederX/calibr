@@ -1,5 +1,5 @@
 // Render-time smoke test for report.template.html: extract the <script>
-// block, fill the four placeholders with a small canned dataset, then run
+// block, fill its placeholders with a small canned dataset, then run
 // it under a stubbed DOM. Asserts the script reaches the end (i.e. the
 // initial `rerender()` call doesn't throw).
 //
@@ -30,7 +30,7 @@ const DATA = [
     prompt_tps:100, eval_tps:50, vram_peak_mib:3500, vram_total_peak_mib:3500,
     vram_baseline_mib:1500, shared_peak_mib:108, load_sec:2,
     layers_offloaded:"32/32", fit_status:"success", wddm_vram_saturation:0.2,
-    vram_flag_low_headroom:false, wddm_flag_shared_pos:false, extra_args:"--ctx-size 16384",
+    wddm_flag_shared_pos:false, extra_args:"--ctx-size 16384",
     ok:true, time_total_sec:3.2, headroom_mib:6192, ctx_size:16384, kv_cache_mib:50,
     ttft_sec:0.4, gpu_power_peak_w:120, gpu_temp_peak_c:65, gpu_util_avg_pct:92,
     prompt_ms:310, ttfr_ms:120, e2e_ttft_ms:400, total_request_ms:3200, latency_total_request_ms:520,
@@ -46,7 +46,7 @@ const DATA = [
   { id:"a2", label:"ctx65k_kv_q8", model:"M1", series:"M", variant:"Q8", level:"low", sweep:"context",
     prompt_tps:100, eval_tps:48, vram_peak_mib:2500, shared_peak_mib:0, load_sec:2,
     layers_offloaded:"32/32", fit_status:"success", wddm_vram_saturation:0.3,
-    vram_flag_low_headroom:false, wddm_flag_shared_pos:false, extra_args:"--ctx-size 65536",
+    wddm_flag_shared_pos:false, extra_args:"--ctx-size 65536",
     ok:true, time_total_sec:3.4, headroom_mib:5692, ctx_size:65536, kv_cache_mib:90,
     ttft_sec:0.4, gpu_power_peak_w:122, gpu_temp_peak_c:65, gpu_util_avg_pct:92,
     prompt_ms:330, ttfr_ms:130, e2e_ttft_ms:410, total_request_ms:3400, latency_total_request_ms:530,
@@ -54,8 +54,8 @@ const DATA = [
     model_path:"C:\\fake\\m1.gguf", mmproj_path:null },
   { id:"b", label:"ctx32k_kv_q8", model:"M2", series:"M", variant:"Q4", level:"high", sweep:"moe-cpu",
     prompt_tps:80, eval_tps:40, vram_peak_mib:4096, shared_peak_mib:600, load_sec:3,
-    layers_offloaded:"32/32", fit_status:"failed_but_running", wddm_vram_saturation:0.6,
-    vram_flag_low_headroom:false, wddm_flag_shared_pos:true, extra_args:"--ctx-size 32768",
+    layers_offloaded:"32/32", fit_status:"success", wddm_vram_saturation:0.6,
+    wddm_flag_shared_pos:true, extra_args:"--ctx-size 32768",
     ok:true, time_total_sec:5.1, headroom_mib:4096, ctx_size:32768, kv_cache_mib:80,
     ttft_sec:null, gpu_power_peak_w:null, gpu_temp_peak_c:null, gpu_util_avg_pct:null,
     prompt_ms:null, ttfr_ms:null, e2e_ttft_ms:null, total_request_ms:null, latency_total_request_ms:null,
@@ -66,7 +66,7 @@ const DATA = [
   { id:"c", label:"ctx16k_kv_q8", model:"M3", series:"M", variant:"Q4", level:"low", sweep:"context",
     prompt_tps:0, eval_tps:0, vram_peak_mib:808, shared_peak_mib:0, load_sec:6,
     layers_offloaded:null, fit_status:"unknown", wddm_vram_saturation:0.1,
-    vram_flag_low_headroom:false, wddm_flag_shared_pos:false, extra_args:"--ctx-size 16384",
+    wddm_flag_shared_pos:false, extra_args:"--ctx-size 16384",
     ok:false, time_total_sec:null, headroom_mib:7384, ctx_size:16384, kv_cache_mib:0,
     ttft_sec:null, gpu_power_peak_w:31, gpu_temp_peak_c:45, gpu_util_avg_pct:1,
     prompt_ms:null, ttfr_ms:null, e2e_ttft_ms:null, total_request_ms:null, latency_total_request_ms:null,
@@ -75,7 +75,7 @@ const DATA = [
     failure_reason:"unsupported_arch", unsupported_architecture:"fakearch_v2", ready:false },
   // M1 vanilla control + load-curve rows: exercise the comparison radar and
   // the prefill/KV-fill chart. All are winner-ineligible (control / non-baseline
-  // workload), so M1's winner must stay "a2".
+  // workload); only the precomputed TypeScript decision can mark a winner.
   { id:"a_v", label:"vanilla_llama_cpp", model:"M1", series:"M", variant:"Q8", level:"low", sweep:"context",
     control_kind:"vanilla", prompt_tps:120, eval_tps:56, vram_peak_mib:3600, vram_total_peak_mib:3600,
     vram_baseline_mib:1500, shared_peak_mib:0, load_sec:2, layers_offloaded:null, fit_status:"success",
@@ -99,7 +99,12 @@ const DATA = [
     prompt_tps:108, eval_tps:38, vram_peak_mib:3580, vram_baseline_mib:1500, shared_peak_mib:0,
     fit_status:"success", ok:true, ctx_size:16384, model_path:"C:\\fake\\m1.gguf", mmproj_path:null },
 ];
-const WINNERS = [{ model:"M1", winner_id:"a", bat:"M1.bat" }, { model:"M2", winner_id:"b", bat:"M2.bat" }];
+const SESSION = { id:"smoke-session", startedAt:"2026-07-14T08:00:00.000Z" };
+for (const row of DATA) {
+  row.bench_session_id = SESSION.id;
+  row.bench_session_started_at = SESSION.startedAt;
+}
+const WINNERS = [];
 const CFG = {
   llama_server_exe:"C:\\fake\\llama-server.exe",
   hardware:{ gpu_name:"Fake GPU", vram_total_mib:8192, gpu_compute_cap:"7.5",
@@ -107,12 +112,49 @@ const CFG = {
              system_ram_total_mib:32768 },
   wddm_detection:{ shared_delta_confirm_mib:500 },
 };
+const balancedAxes = (overrides = {}) => ({
+  targetEvalTps:50, targetPreparationMs:310, targetPreparationSource:"server_prefill_ms",
+  attributableVramMib:2000, attributableVramSource:"vram_total_peak_mib_minus_baseline",
+  ramUsedPeakMib:1024, sharedPeakMib:108, sharedClass:"below-material-shared",
+  ...overrides,
+});
+const POLICY = {
+  status:"no-winner", reason:"ambiguous_balanced_tradeoff", category:"best-balanced-config",
+  session:{ bench_session_id:SESSION.id, bench_session_started_at:SESSION.startedAt },
+  constraints:{
+    evalFloorTps:15, evalFloorProfile:"fast-chat", evalFloorProvenance:"test",
+    contextTokens:65536, contextProvenance:"test", parallelism:1, parallelismProvenance:"test",
+    requiredWorkloads:[{ id:"kv-fill:65536", kind:"kv-fill", targetTokens:65536, provenance:"test" }],
+    rankingWorkloadId:"kv-fill:65536",
+  },
+  constraintErrors:[],
+  winner:null,
+  balancedFrontier:[
+    {
+      candidate:{ runConfigId:"a", model:"M1", capabilityTotalParams:9, capabilitySource:"test", baseline:DATA[0], workloads:{} },
+      eligible:true, ineligibilityReasons:[], rankingEvalTps:50, balancedAxes:balancedAxes(),
+      tradeoffs:[{ againstRunConfigId:"a2", betterOn:["targetEvalTps","targetPreparationMs"], worseOn:["attributableVramMib"], equalOn:["sharedClass"] }],
+      dominatedByRunConfigIds:[],
+    },
+    {
+      candidate:{ runConfigId:"a2", model:"M1", capabilityTotalParams:9, capabilitySource:"test", baseline:DATA[1], workloads:{} },
+      eligible:true, ineligibilityReasons:[], rankingEvalTps:48,
+      balancedAxes:balancedAxes({ targetEvalTps:48, targetPreparationMs:330, attributableVramMib:1000, ramUsedPeakMib:1030, sharedPeakMib:0 }),
+      tradeoffs:[{ againstRunConfigId:"a", betterOn:["attributableVramMib"], worseOn:["targetEvalTps","targetPreparationMs"], equalOn:["sharedClass"] }],
+      dominatedByRunConfigIds:[],
+    },
+  ],
+  candidates:[],
+};
 
 body = body.replace(/%%DATA%%/, JSON.stringify(DATA))
            .replace(/%%WINNERS%%/, JSON.stringify(WINNERS))
-           .replace(/%%CFG%%/, JSON.stringify(CFG));
+           .replace(/%%CFG%%/, JSON.stringify(CFG))
+           .replace(/%%POLICY%%/, JSON.stringify(POLICY));
 body += "\nglobalThis.__currentWinners = currentWinners;\nglobalThis.__state = STATE;\n";
+body += "globalThis.__balancedAlternatives = currentBalancedAlternatives;\n";
 body += "globalThis.__reportMetrics = { benchmarkVramUsedMib, systemVramPeakMib, confirmedSharedMib, effectiveMemoryUsedMib };\n";
+body += "globalThis.__latestReportSession = latestReportSession;\n";
 
 // DOM stub. Each "element" is an object that swallows the mutations the
 // template performs. We track innerHTML writes so we can assert at least
@@ -169,7 +211,7 @@ try {
 // Best-effort assertion that the main containers got written. Stubbed
 // element identity means writes share a single key per id; existence > 0
 // per known container is enough to know rerender() walked them.
-const expected = ["hw", "overall-pct", "models-list", "scatter", "leaderboard-bars", "wddm-list"];
+const expected = ["hw", "overall-pct", "models-list", "balanced-alternatives-rows", "scatter", "leaderboard-bars", "wddm-list"];
 const missing  = expected.filter(id => !writes[id]);
 if (missing.length) {
   console.error("FAIL: these containers received no writes:", missing);
@@ -177,8 +219,19 @@ if (missing.length) {
   process.exit(1);
 }
 
-if (sandbox.globalThis.__state.filter !== "safety") {
-  console.error("FAIL: report should default to the safety-balanced filter");
+if (sandbox.globalThis.__state.scope !== "latest") {
+  console.error("FAIL: report should default to the latest benchmark session");
+  process.exit(1);
+}
+const incompleteLatest = sandbox.globalThis.__latestReportSession([
+  { bench_session_id:"older", bench_session_started_at:"2026-07-14T08:00:00.000Z" },
+  { bench_session_id:"newer", bench_session_started_at:"2026-07-14T09:00:00.000Z" },
+  { bench_session_id:null, bench_session_started_at:"2026-07-14T09:00:00.000Z" },
+]);
+if (!incompleteLatest
+    || incompleteLatest.bench_session_started_at !== "2026-07-14T09:00:00.000Z"
+    || incompleteLatest.bench_session_id !== null) {
+  console.error("FAIL: incomplete latest-session provenance fell back to an older session");
   process.exit(1);
 }
 if (rendered.hw?.includes("C:\\fake")) {
@@ -209,9 +262,32 @@ if (sandbox.globalThis.__reportMetrics.effectiveMemoryUsedMib({ ...DATA[0], ram_
   console.error("FAIL: RAM should be added after the GPU VRAM boundary is exceeded");
   process.exit(1);
 }
-if (sandbox.globalThis.__currentWinners.M1?.id !== "a2") {
-  console.error("FAIL: safety-balanced near-tie should prefer the larger context config");
-  console.error("Winner seen:", sandbox.globalThis.__currentWinners.M1);
+if (Object.keys(sandbox.globalThis.__currentWinners).length !== 0) {
+  console.error("FAIL: a multi-config balanced frontier must not create a unique winner");
+  console.error("Winners seen:", sandbox.globalThis.__currentWinners);
+  process.exit(1);
+}
+if (sandbox.globalThis.__balancedAlternatives.length !== 2) {
+  console.error("FAIL: report did not retain both balanced alternatives");
+  process.exit(1);
+}
+const balancedHtml = rendered["balanced-alternatives-rows"] || "";
+if (!balancedHtml.includes("<code>a</code>") || !balancedHtml.includes("<code>a2</code>")
+    || !balancedHtml.includes("50.00 tokens/s") || !balancedHtml.includes("better: eval, preparation")) {
+  console.error("FAIL: balanced alternatives omitted absolute axes or pairwise tradeoffs");
+  console.error(balancedHtml);
+  process.exit(1);
+}
+const modelHtml = rendered["models-list"] || "";
+if (!modelHtml.includes("Balanced alternatives") || modelHtml.includes("recommended launcher")) {
+  console.error("FAIL: balanced alternatives were labelled as a unique recommendation or received a launcher");
+  process.exit(1);
+}
+const m2NameAt = modelHtml.indexOf('<span class="model-name">M2</span>');
+const m2OpenAt = m2NameAt >= 0 ? modelHtml.lastIndexOf('<details class="model-row', m2NameAt) : -1;
+const m2OpenTag = m2OpenAt >= 0 ? modelHtml.slice(m2OpenAt, modelHtml.indexOf('>', m2OpenAt) + 1) : "";
+if (!m2OpenTag || m2OpenTag.includes("is-failed")) {
+  console.error("FAIL: a successful non-recommended model was rendered as failed");
   process.exit(1);
 }
 

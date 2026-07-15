@@ -11,16 +11,24 @@ import {
   deriveKvDiagnostics,
   deriveStorageDiagnostics,
   finalizeBenchRun,
+  fitObservationDelta,
   getFailureReason,
   inferFitStatus,
   median,
   parseLlamaServerStderr,
   runStats,
+  validateGuidedLayer2PolicyInputAgainstRows,
 } from "../dist/engine/results/resultCore.js";
+import {
+  buildGuidedWinnerCandidatesFromRows,
+  handleResultCorePayload,
+} from "../dist/engine/results/resultCoreCli.js";
 
 function item(overrides = {}) {
   return {
     id: "qwen3.5-9b-q4km__ctx16384_q8",
+    run_config_id: "qwen3.5-9b-q4km__ctx16384_q8",
+    workload_id: "kv-fill:49152",
     label: "Qwen3.5-9B Q4_K_M @ ctx=16384_kv=q8_0",
     model: "Qwen3.5-9B",
     variant: "Q4_K_M",
@@ -30,6 +38,8 @@ function item(overrides = {}) {
     workload_kind: "kv-fill",
     prefill_target_tokens: 0,
     kv_fill_target_tokens: 49152,
+    conditional_kind: "kv_rescue",
+    conditional_source_id: "qwen3.5-9b-q4km__ctx16384_q8_primary",
     reasoning_mode: "default",
     template_note: null,
     gguf_context_length: 131072,
@@ -151,9 +161,14 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.repeat_eval_tps, 55);
   assert.equal(result.eval_spread_pct, 32.7);
   assert.equal(result.workload_kind, "kv-fill");
+  assert.equal(result.run_config_id, "qwen3.5-9b-q4km__ctx16384_q8");
+  assert.equal(result.workload_id, "kv-fill:49152");
   assert.equal(result.row_role, "diagnostic");
   assert.equal(result.prefill_target_tokens, 0);
   assert.equal(result.kv_fill_target_tokens, 49152);
+  assert.equal(result.conditional_kind, "kv_rescue");
+  assert.equal(result.conditional_source_id, "qwen3.5-9b-q4km__ctx16384_q8_primary");
+  assert.equal(result.metric_schema_version, 13);
   assert.equal(result.planning_mode, "adaptive-offload");
   assert.equal(result.calibration_id, "cal-123");
   assert.equal(result.verified_fit_layers, 27);
@@ -228,16 +243,18 @@ test("aggregateBenchResult sums measured duration and energy across repetitions"
   assert.equal(result.gpu_energy_j, 540);
 });
 
-test("fit and failure classification match the transitional engine rules", () => {
-  assert.equal(inferFitStatus("unknown", true, 40, 500), "success");
-  assert.equal(inferFitStatus("unknown", true, 800, 500), "failed_but_running");
+test("fit projection stays separate from observed failure classification", () => {
+  assert.equal(inferFitStatus("unknown", true, 40, 500), "unknown");
+  assert.equal(inferFitStatus("unknown", true, 800, 500), "unknown");
+  assert.equal(inferFitStatus("not_fit", true, 0, 500), "not_fit");
+  assert.equal(fitObservationDelta("not_fit", true), "projected_not_fit_but_observed_success");
   assert.equal(getFailureReason({ ok: true }), null);
   assert.equal(getFailureReason({ ok: false, unsupported_architecture: "qwen-new" }), "unsupported_architecture");
   assert.equal(getFailureReason({
     ok: false,
     error: "llama.cpp compatibility check failed: unsupported option --fit",
   }), "unsupported_argument");
-  assert.equal(getFailureReason({ ok: false, fit_status: "failed_but_running" }), "load_oom");
+  assert.equal(getFailureReason({ ok: false, fit_status: "not_fit", ready: true }), "unknown");
   assert.equal(getFailureReason({ ok: false, error: "GGML_ASSERT(tensor) failed" }), "engine_assert");
   assert.equal(getFailureReason({ ok: false, shared_peak_mib: 900 }), "unknown");
   assert.equal(getFailureReason({ ok: false, ready: false, shared_peak_mib: 0 }), "load_process_exit");
@@ -274,34 +291,52 @@ test("parseLlamaServerStderr extracts buffers, offload, architecture, and fit", 
 
   const unsupported = parseLlamaServerStderr("unknown model architecture: 'qwen-next'\nfailed to fit params");
   assert.equal(unsupported.unsupported_architecture, "qwen-next");
-  assert.equal(unsupported.fit_status, "failed_but_running");
+  assert.equal(unsupported.fit_status, "not_fit");
 });
 
-test("finalizeBenchRun derives memory flags and infers fit when stderr is silent", () => {
+test("finalizeBenchRun keeps silent fit projection unknown regardless of shared allocation", () => {
   const finalized = finalizeBenchRun({
     run: { ok: true, vram_peak_mib: 7600, shared_peak_mib: 800 },
     stderr: "CUDA0 model buffer size = 5200.00",
     cfg: cfg(),
   });
   assert.equal(finalized.cuda_model_mib, 5200);
-  assert.equal(finalized.fit_status, "failed_but_running");
+  assert.equal(finalized.fit_status, "unknown");
+  assert.equal(finalized.fit_status_source, "not-observed");
+  assert.equal(finalized.fit_observation_delta, "not_comparable");
   assert.equal(finalized.wddm_vram_saturation, 0.928);
-  assert.equal(finalized.vram_flag_low_headroom, true);
   assert.equal(finalized.wddm_flag_shared_pos, true);
+
+  const exactSharedFloor = finalizeBenchRun({
+    run: { ok: true, vram_peak_mib: 3000, shared_peak_mib: 500 },
+    stderr: "",
+    cfg: cfg(),
+  });
+  assert.equal(exactSharedFloor.wddm_flag_shared_pos, true);
+
+  const projectedNotFit = finalizeBenchRun({
+    run: { ok: true, vram_peak_mib: 7600, shared_peak_mib: 0 },
+    stderr: "failed to fit params",
+    cfg: cfg(),
+  });
+  assert.equal(projectedNotFit.fit_status, "not_fit");
+  assert.equal(projectedNotFit.fit_status_source, "llama.cpp");
+  assert.equal(projectedNotFit.fit_observation_delta, "projected_not_fit_but_observed_success");
 });
 
-test("MoE aggregate keeps inferred shared allocation diagnostic instead of declaring fit failure", () => {
+test("MoE aggregate preserves unknown projection while keeping shared allocation diagnostic", () => {
   const moeRun = {
     ...run(0, 7000, 10_000, 100, 12),
-    fit_status: "failed_but_running",
-    fit_status_source: "inferred",
+    fit_status: "unknown",
+    fit_status_source: "not-observed",
   };
   const result = aggregateBenchResult({
     item: item({ sweep: "moe-cpu" }),
     cfg: cfg(),
     runs: [moeRun],
   });
-  assert.equal(result.fit_status, "success");
+  assert.equal(result.fit_status, "unknown");
+  assert.equal(result.fit_status_source, "not-observed");
   assert.equal(result.wddm_flag_shared_pos, true);
   assert.equal(result.shared_memory_interpretation, "cpu_expert_mapping_or_wddm_pressure");
 });
@@ -447,6 +482,31 @@ test("deriveKvDiagnostics separates configured and effective CPU-KV paging press
   assert.equal(diag.kv_pressure, "paging-correlated");
   assert.equal(diag.kv_eval_drop_pct, 70.9);
   assert.equal(diag.kv_allocation_failure_domain, null);
+
+  const noDrop = deriveKvDiagnostics({
+    ok: true,
+    extra_args: "-nkvo --no-mmap",
+    eval_tps: 12,
+    telemetry: [
+      { elapsed_ms: 1000, phase: "throughput", system_page_reads_per_sec: 256, system_pages_input_per_sec: 0 },
+    ],
+  }, { anchorEvalTps: 10, sharedThresholdMib: 500 });
+  assert.equal(noDrop.kv_eval_drop_pct, 0);
+  assert.equal(noDrop.kv_pressure, "paging-correlated");
+});
+
+test("pagefile percentage and relative drop remain descriptive for KV pressure", () => {
+  const diag = deriveKvDiagnostics({
+    ok: true,
+    extra_args: "-nkvo --no-mmap",
+    eval_tps: 1,
+    pagefile_usage_peak_pct: 99,
+    process_private_bytes_peak_mib: 10000,
+    process_working_set_peak_mib: 1000,
+  }, { anchorEvalTps: 100, sharedThresholdMib: 500 });
+  assert.equal(diag.kv_eval_drop_pct, 99);
+  assert.equal(diag.kv_pressure, "not-measured");
+  assert.equal(diag.kv_effective_residence, null);
 });
 
 test("deriveKvDiagnostics keeps shared-only GPU-KV as low pressure until corroborated", () => {
@@ -455,7 +515,6 @@ test("deriveKvDiagnostics keeps shared-only GPU-KV as low pressure until corrobo
     extra_args: "--ctx-size 262144",
     eval_tps: 62,
     shared_peak_mib: 541,
-    vram_flag_low_headroom: false,
   }, { anchorEvalTps: 62, sharedThresholdMib: 500 });
   assert.equal(sharedOnly.kv_configured_residence, "gpu-kv");
   assert.equal(sharedOnly.kv_effective_residence, "gpu-kv");
@@ -466,7 +525,6 @@ test("deriveKvDiagnostics keeps shared-only GPU-KV as low pressure until corrobo
     extra_args: "--ctx-size 262144 --cache-type-k q4_0 --cache-type-v q4_0",
     eval_tps: 44,
     shared_peak_mib: 600,
-    vram_flag_low_headroom: false,
   }, { anchorEvalTps: 90, sharedThresholdMib: 500 });
   assert.equal(dropOnly.kv_effective_residence, "gpu-kv");
   assert.equal(dropOnly.kv_pressure, "low");
@@ -476,20 +534,37 @@ test("deriveKvDiagnostics keeps shared-only GPU-KV as low pressure until corrobo
     extra_args: "--ctx-size 131072",
     eval_tps: 49,
     shared_peak_mib: 1200,
-    vram_flag_low_headroom: true,
   }, { anchorEvalTps: 50, sharedThresholdMib: 500 });
   assert.equal(pressure.kv_configured_residence, "gpu-kv");
   assert.equal(pressure.kv_effective_residence, "gpu-cpu-kv");
   assert.equal(pressure.kv_pressure, "ram-pressure");
+  assert.match(pressure.kv_pressure_reason, /absolute 1024 MiB pressure-evidence floor/);
+  assert.doesNotMatch(pressure.kv_pressure_reason, /corroborating KV pressure evidence/);
 
-  const expected = deriveKvDiagnostics({
+  const highDrop = deriveKvDiagnostics({
     ok: true,
     extra_args: "--ctx-size 131072",
     eval_tps: 35,
     shared_peak_mib: 1200,
   }, { anchorEvalTps: 50, sharedThresholdMib: 500 });
-  assert.equal(expected.kv_effective_residence, "gpu-cpu-kv");
-  assert.equal(expected.kv_pressure, "expected-oom");
+  assert.equal(highDrop.kv_effective_residence, "gpu-cpu-kv");
+  assert.equal(highDrop.kv_eval_drop_pct, 30);
+  assert.equal(highDrop.kv_pressure, "ram-pressure");
+});
+
+test("deriveKvDiagnostics keeps CPU-KV in RAM under headroom pressure without direct paging", () => {
+  const diag = deriveKvDiagnostics({
+    ok: true,
+    extra_args: "-nkvo --no-mmap",
+    ram_available_before_load_mib: 24000,
+    ram_used_peak_mib: 22500,
+    telemetry: [
+      { elapsed_ms: 1000, phase: "throughput", system_page_reads_per_sec: 0, system_pages_input_per_sec: 0 },
+    ],
+  }, { anchorEvalTps: null, sharedThresholdMib: 500 });
+  assert.equal(diag.kv_configured_residence, "cpu-kv");
+  assert.equal(diag.kv_pressure, "ram-pressure");
+  assert.equal(diag.kv_effective_residence, "cpu-kv");
 });
 
 test("deriveKvDiagnostics classifies CUDA KV allocation failure as allocation-failed", () => {
@@ -499,10 +574,9 @@ test("deriveKvDiagnostics classifies CUDA KV allocation failure as allocation-fa
     error: "cudaMalloc failed: out of memory; failed to allocate buffer for kv cache",
     failure_reason: "load_oom",
     shared_peak_mib: 1800,
-    vram_flag_low_headroom: true,
   }, { anchorEvalTps: null, sharedThresholdMib: 500 });
   assert.equal(diag.kv_configured_residence, "gpu-kv");
-  assert.equal(diag.kv_effective_residence, "gpu-cpu-kv");
+  assert.equal(diag.kv_effective_residence, null);
   assert.equal(diag.kv_pressure, "allocation-failed");
   assert.equal(diag.kv_allocation_failure_domain, "gpu");
 });
@@ -514,7 +588,7 @@ test("buildReportRows assigns cold load and disk once per model", () => {
   assert.equal(rows[0].model_cold_load_ms, 1500);
   assert.equal(rows[0].model_cold_disk_read_peak_mb_s, 400);
   assert.equal(rows[1].model_cold_load_ms, 1500);
-  assert.equal(rows[1].metric_schema_version, 12);
+  assert.equal(rows[1].metric_schema_version, 13);
 });
 
 
@@ -560,15 +634,37 @@ test("buildReportRows derives KV pressure from local baseline anchor", () => {
   assert.equal(prefill?.kv_eval_drop_pct, 70.9);
 });
 
-test("buildReportRows derives capability class from model size labels", () => {
+test("buildReportRows derives capability only from proven GGUF tensor counts", () => {
   const rows = buildReportRows([
-    { id: "e4b", model: "gemma-4-E4B-it", variant: "Q4_K_M", label: "gemma-4-E4B-it Q4_K_M", timestamp: "2026-01-01", ok: true, eval_tps: 60, vram_peak_mib: 4000, shared_peak_mib: 0 },
-    { id: "moe", model: "gemma-4-26B-A4B-it", variant: "UD-Q4_K_M", label: "gemma-4-26B-A4B-it UD-Q4_K_M", timestamp: "2026-01-01", ok: true, eval_tps: 10, vram_peak_mib: 7000, shared_peak_mib: 0 },
+    { id: "e4b", model: "gemma-4-E4B-it", variant: "Q4_K_M", label: "gemma-4-E4B-it Q4_K_M", gguf_total_parameter_count: 4120000000, gguf_total_parameter_count_source: "gguf-tensor-shapes", model_size_bytes: 2800000000, timestamp: "2026-01-01", ok: true, eval_tps: 60, vram_peak_mib: 4000, shared_peak_mib: 0 },
+    { id: "moe", model: "gemma-4-26B-A4B-it", variant: "UD-Q4_K_M", label: "gemma-4-26B-A4B-it UD-Q4_K_M", gguf_total_parameter_count: 25233142046, gguf_total_parameter_count_source: "gguf-tensor-shapes", gguf_active_parameter_count: 3822527246, gguf_active_parameter_count_source: "gguf-gemma4-moe-v1", model_size_bytes: 16947539744, timestamp: "2026-01-01", ok: true, eval_tps: 10, vram_peak_mib: 7000, shared_peak_mib: 0 },
+    { id: "name-only", model: "fictional-70B", variant: "Q4_K_M", label: "fictional-70B Q4_K_M", timestamp: "2026-01-01", ok: true, eval_tps: 5, vram_peak_mib: 7000, shared_peak_mib: 0 },
   ], 8192);
-  assert.equal(rows[0].capability_params_b, 4);
+  assert.equal(rows[0].capability_params_b, 4.12);
+  assert.equal(rows[0].total_params_b, 4.12);
+  assert.equal(rows[0].total_params_source, "gguf-tensor-shapes");
+  assert.equal(rows[0].model_size_bytes, 2800000000);
   assert.equal(rows[0].capability_class, "small");
-  assert.equal(rows[1].capability_params_b, 26);
+  assert.equal(rows[1].capability_params_b, 25.233);
+  assert.equal(rows[1].active_params_b, 3.823);
+  assert.equal(rows[1].active_params_source, "gguf-gemma4-moe-v1");
   assert.equal(rows[1].capability_class, "large");
+  assert.equal(rows[2].capability_params_b, null);
+  assert.equal(rows[2].capability_class, "unknown");
+});
+
+test("aggregateBenchResult does not infer linkage for legacy items", () => {
+  const legacy = item({
+    run_config_id: undefined,
+    workload_id: undefined,
+    conditional_kind: undefined,
+    conditional_source_id: undefined,
+  });
+  const result = aggregateBenchResult({ item: legacy, cfg: cfg(), runs: [run(0, 7000, 30, 410, 46)] });
+  assert.equal(result.run_config_id, null);
+  assert.equal(result.workload_id, null);
+  assert.equal(result.conditional_kind, null);
+  assert.equal(result.conditional_source_id, null);
 });
 
 test("resultCoreCli reads a JSON-file aggregate payload", () => {
@@ -626,4 +722,388 @@ test("resultCoreCli returns bulk report fields for existing result JSONs", () =>
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("diagnostic report payload marks recommendation as not evaluated", () => {
+  const out = handleResultCorePayload({
+    action: "report-payload",
+    cfg: cfg(),
+    results: [],
+    recommendationSession: {
+      bench_session_id: "diagnostic-session",
+      bench_session_started_at: "2026-07-15T08:00:00.000Z",
+    },
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.result.policyDecision.status, "not-evaluated");
+  assert.equal(out.result.policyDecision.reason, "recommendation_not_requested");
+  assert.equal(out.result.policyDecision.category, null);
+  assert.deepEqual(out.result.policyDecision.constraintErrors, []);
+});
+
+test("explicit recommendation category without policy input remains invalid", () => {
+  const out = handleResultCorePayload({
+    action: "report-payload",
+    cfg: cfg(),
+    results: [],
+    recommendationCategory: "right-sized",
+    evalFloorProfile: "fast-chat",
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.result.policyDecision.status, "no-winner");
+  assert.equal(out.result.policyDecision.reason, "invalid_constraints");
+  assert.ok(out.result.policyDecision.constraintErrors.length > 0);
+});
+
+test("resultCoreCli links latest-session report candidates only by explicit IDs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "calibr-result-policy-"));
+  const payloadPath = join(dir, "payload.json");
+  const currentSession = {
+    bench_session_id: "session-new",
+    bench_session_started_at: "2026-07-14T10:00:00.000Z",
+  };
+  const result = (overrides) => ({
+    ok: true,
+    model: "M",
+    variant: "Q4_K_M",
+    workload_kind: "baseline",
+    eval_tps: 20,
+    requested_context_size: 65536,
+    requested_parallel: 1,
+    requested_gpu_layers: 99,
+    requested_cache_type_k: "q8_0",
+    requested_cache_type_v: "q8_0",
+    gguf_total_parameter_count: 9_000_000_000,
+    gguf_total_parameter_count_source: "gguf-tensor-shapes",
+    extra_args: "--ctx-size 65536 --parallel 1 --gpu-layers 99 --cache-type-k q8_0 --cache-type-v q8_0",
+    ...overrides,
+  });
+  writeFileSync(payloadPath, JSON.stringify({
+    action: "report-payload",
+    cfg: cfg(),
+    vramTotalMib: 8192,
+    recommendationCategory: "right-sized",
+    evalFloorProfile: "fast-chat",
+    recommendationSession: currentSession,
+    results: [
+      result({
+        id: "old-baseline",
+        run_config_id: "old-config",
+        workload_id: "baseline",
+        bench_session_id: "session-old",
+        bench_session_started_at: "2026-07-13T10:00:00.000Z",
+      }),
+      result({ id: "new-baseline", run_config_id: "new-config", workload_id: "baseline", ...currentSession }),
+      result({
+        id: "new-fill",
+        run_config_id: "new-config",
+        workload_id: "kv-fill:32000",
+        workload_kind: "kv-fill",
+        kv_fill_target_tokens: 32000,
+        ...currentSession,
+      }),
+    ],
+  }), "utf8");
+
+  try {
+    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "results", "resultCoreCli.js"), "--json-file", payloadPath], {
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, true);
+    assert.equal(out.result.policyDecision.reason, "invalid_constraints");
+    assert.equal(out.result.policyDecision.candidates.length, 1);
+    assert.equal(out.result.policyDecision.candidates[0].candidate.runConfigId, "new-config");
+    assert.equal(out.result.policyDecision.candidates[0].candidate.baseline.id, "new-baseline");
+    assert.equal(out.result.policyDecision.candidates[0].candidate.workloads["kv-fill:32000"].id, "new-fill");
+    assert.deepEqual(out.result.policyDecision.session, currentSession);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resultCoreCli report payload accepts a complete explicit best-balanced inventory", () => {
+  const dir = mkdtempSync(join(tmpdir(), "calibr-result-balanced-policy-"));
+  const payloadPath = join(dir, "payload.json");
+  const session = {
+    bench_session_id: "balanced-session",
+    bench_session_started_at: "2026-07-14T11:00:00.000Z",
+  };
+  const constraints = {
+    evalFloorTps: 15,
+    evalFloorProfile: "fast-chat",
+    evalFloorProvenance: "guided-run-explicit",
+    contextTokens: 65536,
+    contextProvenance: "guided-run-explicit",
+    parallelism: 1,
+    parallelismProvenance: "guided-run-explicit",
+    requiredWorkloads: [{
+      id: "target-fill",
+      kind: "kv-fill",
+      targetTokens: 65000,
+      provenance: "guided-run-explicit",
+      minimumObservedTokens: 64000,
+      minimumObservedTokensProvenance: "guided-run-explicit",
+    }],
+    rankingWorkloadId: "target-fill",
+    resourceConstraints: [],
+  };
+  const candidate = (runConfigId, nCpuMoe, targetOverrides) => {
+    const common = {
+      model: "M",
+      model_path: "C:/models/m.gguf",
+      requested_context_size: 65536,
+      requested_parallel: 1,
+      requested_gpu_layers: 99,
+      requested_n_cpu_moe: nCpuMoe,
+      requested_cache_type_k: "q8_0",
+      requested_cache_type_v: "q8_0",
+    };
+    const baseline = {
+      ...common,
+      id: runConfigId + "-baseline",
+      ok: true,
+      workload_kind: "baseline",
+      eval_tps: 20,
+      run_config_id: runConfigId,
+      workload_id: "baseline",
+      ...session,
+    };
+    const target = {
+      ...common,
+      id: runConfigId + "-fill",
+      ok: true,
+      workload_kind: "kv-fill",
+      eval_tps: 18,
+      kv_fill_target_tokens: 65000,
+      kv_fill_cached_tokens: 65000,
+      kv_fill_ms: 100000,
+      vram_process_peak_mib: 7000,
+      ram_used_peak_mib: 12000,
+      shared_peak_mib: 200,
+      run_config_id: runConfigId,
+      workload_id: "target-fill",
+      ...session,
+      ...targetOverrides,
+    };
+    return {
+      inventory: {
+        runConfigId,
+        model: "M",
+        capabilityTotalParams: 9_000_000_000,
+        capabilitySource: "gguf-tensor-shapes",
+        baseline,
+        workloads: { "target-fill": target },
+      },
+      rows: [baseline, target],
+    };
+  };
+  const left = candidate("cfg-left", 24, {
+    eval_tps: 18,
+    kv_fill_ms: 100000,
+    vram_process_peak_mib: 7000,
+    ram_used_peak_mib: 12000,
+  });
+  const right = candidate("cfg-right", 25, {
+    eval_tps: 17.5,
+    kv_fill_ms: 90000,
+    vram_process_peak_mib: 6500,
+    ram_used_peak_mib: 13000,
+  });
+  writeFileSync(payloadPath, JSON.stringify({
+    action: "report-payload",
+    cfg: cfg(),
+    vramTotalMib: 8192,
+    recommendationSession: session,
+    results: [...left.rows, ...right.rows],
+    guidedWinnerPolicyInput: {
+      category: "best-balanced-config",
+      constraints,
+      candidates: [left.inventory, right.inventory],
+    },
+  }), "utf8");
+
+  try {
+    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "results", "resultCoreCli.js"), "--json-file", payloadPath], {
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, true);
+    assert.equal(out.result.policyDecision.reason, "ambiguous_balanced_tradeoff");
+    assert.equal(out.result.policyDecision.balancedFrontier.length, 2);
+    assert.deepEqual(
+      out.result.policyDecision.balancedFrontier.map((entry) => entry.candidate.runConfigId).sort(),
+      ["cfg-left", "cfg-right"],
+    );
+    assert.equal(out.result.policyDecision.balancedFrontier[0].balancedAxes.targetPreparationSource, "kv_fill_ms");
+    assert.deepEqual(out.result.policyDecision.session, session);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+function layer2AdapterFixture(path = "C:/models/model-a.gguf") {
+  const common = {
+    run_config_id: "config-model-a",
+    model: "model-a",
+    model_path: path,
+    variant: "Q4_K_M",
+    ok: true,
+    requested_context_size: 65536,
+    requested_parallel: 1,
+    requested_gpu_layers: 99,
+    requested_cache_type_k: "q8_0",
+    requested_cache_type_v: "q8_0",
+    gguf_total_parameter_count: 9_000_000_000,
+    gguf_total_parameter_count_source: "gguf-tensor-shapes",
+    bench_session_id: "deep-model-a",
+    bench_session_started_at: "2026-07-14T10:00:00.000Z",
+    target_fingerprint: "target-model-a-65536",
+    llama_server_version: "b12345",
+    benchmark_scope: "optimize-model",
+    target_context_tokens: 65536,
+    target_context_provenance: "guided-run-explicit",
+    target_parallelism: 1,
+    target_parallelism_provenance: "guided-run-explicit",
+    target_workload_kind: "kv-fill",
+    target_tokens: 65000,
+    target_tokens_provenance: "guided-run-explicit",
+    target_minimum_observed_tokens: 64000,
+    target_minimum_observed_tokens_provenance: "guided-run-explicit",
+    target_primary_kv_profile: "q8_0",
+    target_primary_kv_profile_provenance: "guided-run-explicit",
+    placement_kv_profile: "q8_0",
+  };
+  const baseline = {
+    ...common,
+    id: "baseline-model-a",
+    workload_id: "baseline",
+    workload_kind: "baseline",
+    eval_tps: 20,
+  };
+  const target = {
+    ...common,
+    id: "target-model-a",
+    workload_id: "target-fill",
+    workload_kind: "kv-fill",
+    kv_fill_target_tokens: 65000,
+    kv_fill_cached_tokens: 65000,
+    kv_fill_ms: 90000,
+    eval_tps: 18,
+    vram_process_peak_mib: 7000,
+    ram_used_peak_mib: 11000,
+    shared_peak_mib: 200,
+  };
+  const rows = buildReportRows([baseline, target], 8192);
+  const candidates = buildGuidedWinnerCandidatesFromRows(rows);
+  candidates[0].inventoryStatusByWorkload = { baseline: "observed", "target-fill": "observed" };
+  return {
+    rows,
+    input: {
+      category: "best-balanced-model",
+      constraints: {
+        evalFloorTps: 15,
+        evalFloorProfile: "fast-chat",
+        evalFloorProvenance: "maintainer-approved-v1-absolute-constraint",
+        contextTokens: 65536,
+        contextProvenance: "guided-run-explicit",
+        parallelism: 1,
+        parallelismProvenance: "guided-run-explicit",
+        requiredWorkloads: [{
+          id: "target-fill",
+          kind: "kv-fill",
+          targetTokens: 65000,
+          provenance: "guided-run-explicit",
+          minimumObservedTokens: 64000,
+          minimumObservedTokensProvenance: "guided-run-explicit",
+        }],
+        rankingWorkloadId: "target-fill",
+        resourceConstraints: [],
+      },
+      candidates,
+    },
+  };
+}
+test("candidate bundle helper rejects duplicate baseline and workload linkage", () => {
+  const fixture = layer2AdapterFixture();
+  const [baseline, target] = fixture.rows;
+  const [candidate] = buildGuidedWinnerCandidatesFromRows([
+    baseline,
+    { ...baseline, id: "baseline-duplicate" },
+    target,
+    { ...target, id: "target-duplicate" },
+  ]);
+
+  assert.equal(candidate.runConfigId, "config-model-a");
+  assert.equal(candidate.baseline, null);
+  assert.equal(candidate.workloads["target-fill"], null);
+  assert.equal(candidate.capabilityTotalParams, 9_000_000_000);
+  assert.equal(candidate.capabilitySource, "gguf-tensor-shapes");
+});
+
+test("Layer 2 report input validation rejects metric, path, and workload tampering", () => {
+  const fixture = layer2AdapterFixture();
+  assert.deepEqual(validateGuidedLayer2PolicyInputAgainstRows(fixture.input, fixture.rows), { ok: true });
+
+  for (const [label, mutate, pattern] of [
+    ["metric", (input) => { input.candidates[0].workloads["target-fill"].eval_tps = 99; }, /eval_tps/],
+    ["path", (input) => { input.candidates[0].workloads["target-fill"].model_path = "C:/models/replaced.gguf"; }, /model_path/],
+    ["workload", (input) => { input.candidates[0].workloads["target-fill"].workload_id = "other-fill"; }, /linkage|workload_id/],
+  ]) {
+    const input = structuredClone(fixture.input);
+    mutate(input);
+    const validation = validateGuidedLayer2PolicyInputAgainstRows(input, fixture.rows);
+    assert.equal(validation.ok, false, label);
+    assert.match(validation.error, pattern, label);
+    const report = handleResultCorePayload({
+      action: "report-payload",
+      results: fixture.rows,
+      cfg: { hardware: {} },
+      vramTotalMib: 8192,
+      guidedLayer2PolicyInput: input,
+    });
+    assert.equal(report.ok, false, label);
+    assert.match(report.error, /guided Layer 2 policy input provenance mismatch/, label);
+  }
+});
+
+test("Layer 2 exact paths keep POSIX case sensitivity and Windows case folding", () => {
+  const posix = layer2AdapterFixture("/models/Model-A.gguf");
+  const posixInput = structuredClone(posix.input);
+  posixInput.candidates[0].baseline.model_path = "/models/model-a.gguf";
+  assert.equal(validateGuidedLayer2PolicyInputAgainstRows(posixInput, posix.rows).ok, false);
+
+  const windows = layer2AdapterFixture("C:/Models/Model-A.gguf");
+  const windowsInput = structuredClone(windows.input);
+  windowsInput.candidates[0].baseline.model_path = "c:\\models\\model-a.gguf";
+  assert.deepEqual(validateGuidedLayer2PolicyInputAgainstRows(windowsInput, windows.rows), { ok: true });
+});
+test("resultCore adapter evaluates explicit Layer 2 input for action and report payload", () => {
+  const fixture = layer2AdapterFixture();
+  const action = handleResultCorePayload({
+    action: "guided-layer2-policy",
+    guidedLayer2PolicyInput: fixture.input,
+  });
+  assert.equal(action.ok, true);
+  assert.equal(action.result.category, "best-balanced-model");
+  assert.equal(action.result.groups[0].winnerModel, "model-a");
+
+  const report = handleResultCorePayload({
+    action: "report-payload",
+    results: fixture.rows,
+    cfg: { hardware: {} },
+    vramTotalMib: 8192,
+    guidedLayer2PolicyInput: fixture.input,
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.result.policyDecision.category, "best-balanced-model");
+  assert.equal(report.result.policyDecision.grouping, "capability-class");
+  assert.equal(report.result.policyDecision.groups[0].winnerModel, "model-a");
+  assert.deepEqual(report.result.policyDecision.session, {
+    bench_session_id: null,
+    bench_session_started_at: null,
+  });
 });

@@ -10,14 +10,268 @@ treated as model throughput.
 `metric_schema_version` is an internal provenance and staleness marker for
 result JSON files. It is not a promise to keep old reports compatible. During
 the current pre-user-base phase, a schema bump means older rows should be
-treated as historical evidence and re-run before they are used for current UAT,
-winner selection, or report claims.
+treated as historical evidence and re-run before they are used for current
+recommendations or report claims.
 
 Increment it when a result field is added/removed or when the meaning of a
-derived metric changes. Schema v8 means the result can contain normal benchmark
-process-memory and storage diagnostics, and the high-VRAM decision flag is
-derived from absolute driver-budget headroom rather than a fixed saturation
-percentage.
+derived metric changes. Schema v13 adds explicit run/workload linkage, GGUF
+parameter-count provenance, and the canonical configuration and
+capability-group decision contracts.
+
+## Capability and recommendation provenance
+
+GGUF intake records exact integers before converting them for display:
+
+```text
+gguf_total_parameter_count
+gguf_active_parameter_count
+```
+
+Result rows expose:
+
+```text
+total_params_b
+total_params_source = gguf-tensor-shapes
+active_params_b
+active_params_source = gguf-gemma4-moe-v1 | null
+model_size_bytes
+capability_params_b
+capability_params_source
+```
+
+`gguf_total_parameter_count` is the exact sum of tensor element counts
+and is the value used for capability ordering. `total_params_b` and
+`capability_params_b` are rounded display forms of that total.
+`active_params_b` is emitted only by a validated architecture adapter and
+remains a separate compute-topology estimate. It never replaces the exact
+total in recommendation ranking. File size, model names, and filenames are not
+parameter-count fallbacks.
+
+Capability classes are stable grouping boundaries over the exact total:
+
+| Class | Exact GGUF total |
+| --- | ---: |
+| `micro` | below 3,000,000,000 |
+| `small` | 3,000,000,000 through 6,999,999,999 |
+| `medium` | 7,000,000,000 through 13,999,999,999 |
+| `large` | 14,000,000,000 through 34,999,999,999 |
+| `xlarge` | 35,000,000,000 through 69,999,999,999 |
+| `frontier` | 70,000,000,000 or more |
+| `unknown` | total or exact provenance unavailable |
+
+The boundary groups models; it does not score or order models inside a class.
+
+Recommendation linkage is explicit:
+
+```text
+run_config_id = stable baseline placement identifier
+workload_id   = baseline | prefill:<target_tokens> | kv-fill:<target_tokens>
+```
+
+The policy input records category; eval floor, context, parallelism, required
+workloads, ranking workload, optional absolute resource constraints; and
+provenance for every value. Eval-floor profiles reuse the absolute lower
+boundaries of the decode usability bands:
+
+```text
+ultra-fast    eval_tps >= 100 tokens/s
+coding-agent  eval_tps >= 40 tokens/s
+fast-chat     eval_tps >= 15 tokens/s
+chat          eval_tps >= 7 tokens/s
+slow          eval_tps >= 3 tokens/s
+crawl         eval_tps > 0 tokens/s
+```
+
+`unusable` is not an eligible floor profile. Guided Run preselects `chat`
+for a new targeted session, but still records the selected profile and absolute
+value explicitly in the policy input. Relative fields and units such as
+percentages, ratios, fractions, or saturation are invalid winner constraints in
+V1.
+Each required workload also declares `minimumObservedTokens` and its
+provenance. For prefill this gates `workload_prompt_tokens`; for KV-fill it
+gates `kv_fill_cached_tokens`. The policy supplies no implicit tolerance.
+
+Guided target setup offers one of two input modes. `Recommended` maps the
+user-selected validation depth to this explicit contract:
+
+```text
+workload_id           = kv-fill:<validation_depth_tokens>
+parallelism           = 1
+primaryKvProfile      = f16
+minimumObservedTokens = max(1, validation_depth_tokens - 1024)
+```
+
+All values are absolute token counts or exact run settings and remain in the
+target provenance. The 1024-token difference is the preset's planned evidence
+boundary, not a tolerance added by the winner policy. `Custom` records the
+user-selected workload, parallelism, primary KV, and minimum observed tokens
+instead.
+
+Diagnostic benchmark scopes (`baseline`, `load-curves`, and `exhaustive`) do
+not request a canonical recommendation. Their report contract is:
+
+```text
+status = not-evaluated
+reason = recommendation_not_requested
+category = null
+constraintErrors = []
+```
+
+This is distinct from `no-winner`: no policy failed, because no recommendation
+policy was evaluated. Targeted configuration policies emit one global decision:
+
+```text
+status = winner | no-winner
+reason = winner_selected | invalid_constraints | no_eligible_candidate
+       | incomplete_candidate_coverage | ambiguous_top_candidates
+       | incomplete_balanced_evidence | ambiguous_balanced_tradeoff
+constraintErrors[]
+candidates[].eligible
+candidates[].ineligibilityReasons[]
+```
+
+The multi-model policy emits one decision per capability class instead of a
+global launcher decision:
+
+```text
+category = best-balanced-model
+grouping = capability-class
+status = evaluated | invalid
+reason = capability_groups_evaluated | invalid_constraints
+constraints = the explicit target constraints and provenance defined above
+constraintErrors[]
+capabilityClassFilter = capability class[] | null
+availableCapabilityClasses[]
+groups[].capabilityClass
+groups[].status = winner | no-winner
+groups[].reason = winner_model_selected | ambiguous_model_tradeoff
+                | invalid_constraints | incomplete_candidate_coverage
+                | incomplete_balanced_evidence | target_identity_mismatch
+                | capability_unavailable | no_eligible_candidate
+                | no_candidates
+groups[].candidateCount
+groups[].modelCount
+groups[].winnerModel = model label | null
+groups[].winnerVariant = exact variant | null
+groups[].winnerModelPath = exact model path | null
+groups[].winnerExactModelId = exact model identity | null
+groups[].primaryKvIdentities[]
+groups[].targetKvIdentities[]
+groups[].modelFrontiers[].exactModelId
+groups[].modelFrontiers[].model
+groups[].modelFrontiers[].variant
+groups[].modelFrontiers[].modelPath
+groups[].modelFrontiers[].capabilityClass
+groups[].modelFrontiers[].capabilityTotalParams
+groups[].modelFrontiers[].capabilitySource
+groups[].modelFrontiers[].evidenceIssues[]
+groups[].modelFrontiers[].candidateCount
+groups[].modelFrontiers[].localDecision
+groups[].modelFrontiers[].primaryKvIdentities[]
+groups[].modelFrontiers[].targetKvIdentities[]
+groups[].modelFrontiers[].frontier[]
+groups[].evaluatedCandidates[]
+groups[].frontier[]
+```
+
+`modelFrontiers[].evidenceIssues[]` contains only
+`exact_model_identity_missing`, `exact_model_identity_mismatch`, or
+`capability_metadata_inconsistent`. These issues make that capability group
+`no-winner / incomplete_balanced_evidence`; they are not inferred from model
+labels.
+
+With complete input, the policy evaluates capability groups independently, so
+one group's `no-winner` does not invalidate another group's result. Guided
+`compare-models` V1 does not use this as partial-campaign recovery: incomplete
+shallow capability or exact-identity evidence, or any failed or uncapturable
+deep stage, prevents final Layer 2 input and decision publication.
+
+All categories require every structurally eligible placement to carry every
+required target workload. Anchor-only diagnostics do not satisfy full
+placement coverage. Missing coverage returns `no-winner`; failed workloads
+propagate as evidence and cannot disappear during aggregation.
+
+For `right-sized`, exact total GGUF parameters define cross-model capability
+order. KV profile and target eval break placement ties only within the same
+model. Equal exact totals across different models return
+`ambiguous_top_candidates` rather than applying a cross-model quality proxy.
+
+`best-balanced-config` is experimental and conservative. After target
+eligibility and absolute constraints are applied, it compares exact observed
+target-row axes:
+
+| Axis | Direction | Source |
+|---|---|---|
+| Target eval | maximize | `eval_tps` |
+| Target preparation | minimize | `server_prefill_ms` for prefill; `kv_fill_ms` for KV-fill |
+| Attributable VRAM | minimize | `vram_process_peak_mib`, else `max(0, vram_total_peak_mib - vram_baseline_mib)` |
+| System RAM | minimize | `ram_used_peak_mib` |
+| Shared class | minimize | `below-material-shared` below 500 MiB; `shared-allocated` from 500 through 1023 MiB; `pressure-evidence` at 1024 MiB or above |
+
+One candidate Pareto-dominates another only when it is no worse on every axis
+and strictly better on at least one. There are no weights, percentage bands,
+epsilon comparisons, or autonomous headroom vetoes. Exactly one non-dominated
+candidate produces `winner_selected`. Multiple frontier members produce
+`no-winner / ambiguous_balanced_tradeoff`; `balancedFrontier[]` retains their
+absolute axes and pairwise tradeoffs, and no launcher is emitted. Missing an
+axis, mixing models/targets, or mismatching baseline and target identity yields
+`no-winner / incomplete_balanced_evidence`.
+
+`best-balanced-model` first evaluates `best-balanced-config` independently
+for every exact model path/variant. Inside each capability class it takes the
+union of those local frontiers and applies the same exact axes and dominance
+rule. A class emits `winner_model_selected` only when its final frontier belongs
+to one model; otherwise `ambiguous_model_tradeoff` retains the measured model
+alternatives. The policy never uses exact parameter totals to rank models inside
+the class. Incomplete placement coverage or balanced evidence blocks the class,
+different primary KV identities return `target_identity_mismatch`, and any
+eligible f16/bf16 or q8 point in the class suppresses Q4 rescue points. An
+optional capability-class filter changes only which groups are evaluated.
+
+Balanced baseline/target identity requires the same present model path, KV
+identity, GPU-layer placement, and `n-cpu-moe` placement. The policy also
+requires one model and target scope across the compared candidates.
+
+A persisted configuration decision carries `session.bench_session_id` and
+`session.bench_session_started_at`. A standalone `report` command selects the
+latest measured session. The single-workflow Guided `all` path first restricts
+report input to the exact session ID/start produced and validated by that
+workflow; this pinning does not claim inventory-backed recommendation
+selection. With `selection_mode = guided-inventory`, the report instead accepts
+only the exact inventory session ID/start, even if an unrelated result has a
+later timestamp.
+
+A `best-balanced-model` decision deliberately spans several deep benchmark
+sessions. It is selected through the exact rows embedded in its inventory-backed
+candidate bundles, not through a latest-session fallback. Ink verifies row ID,
+run/workload ID, model, variant, path, benchmark session ID/start, target
+fingerprint, llama.cpp build, and every policy-relevant measured value before it
+accepts the persisted decision. The report selects the same linked row IDs.
+Consumer-side rejection reasons include
+`recommendation_session_provenance_missing`,
+`latest_session_provenance_missing`, `recommendation_session_mismatch`, and
+`recommendation_candidate_provenance_mismatch`.
+
+`optimize-model` also writes `data/optimize-model-inventory.json` (schema 1).
+It records the exact row inventory and status, policy contract, target
+fingerprint, benchmark session ID/start, and llama.cpp build. Every result row
+is stamped with `target_fingerprint`. Candidate reconstruction requires exact
+inventory/result IDs, `run_config_id`, `workload_id`, model, variant, model
+path, session, target fingerprint, and build linkage; stale or mixed rows are
+not silently admitted.
+
+`compare-models` also writes `data/layer2-campaign-inventory.json` and
+`data/layer2-policy-input.json`. The first records the shallow session and every
+linked deep session; the second is the explicit policy input passed to
+`report`. Neither artifact authorizes latest-session reconstruction.
+
+`fit_status` is only llama.cpp's fit-params projection:
+`success`, `not_fit`, or `unknown`.
+`fit_status_source` records `llama.cpp` or `not-observed`.
+It is never rewritten into a measured failure class.
+`fit_observation_delta` compares that projection with the actual load/run,
+for example `projected_not_fit_but_observed_success`; observed execution
+remains authoritative.
 
 ## Two clocks
 
@@ -95,18 +349,10 @@ If the installed llama-server cannot erase the slot after a successful warm-up,
 calibr rejects the measurement. With multimodal servers on builds where slot
 erase is unsupported, calibr skips the optional warm-up instead.
 
-The isolated streaming-overhead UAT used to validate this consolidation compares
-three modes with identical work and an erased KV slot before every measurement:
-
-- **A — non-streaming:** server-clock reference;
-- **B — streaming drain:** drains response bytes immediately, then parses SSE
-  only after the socket closes;
-- **C — streaming production:** runs the same per-event coordinator callback
-  used to build the report timeline. Ink does not currently render each token.
-
-The order is mirrored (`A B C C B A`) to reduce thermal drift. The primary
-comparisons are B−A (server streaming cost) and C−B (calibr callback cost).
-Run it from `cli/` with `npm run uat:stream-overhead -- --payload <file.json>`.
+Streaming production drains and parses SSE while the request is active so the
+normal coordinator can emit timeline events. Server-reported timings remain the
+official throughput source; client callback time is not substituted for model
+time.
 
 ## Model metrics
 
@@ -265,12 +511,21 @@ network read.
 
 ## Diagnostic workload sweeps
 
-Baseline configs remain the only winner-eligible results. Prefill and KV-fill
-profiles are diagnostic curves attached to the largest valid context config for
-the model. Default targets are context-relative: one small prefill micro target
+The baseline row remains the launch payload; prefill and KV-fill rows never
+replace it. A baseline candidate becomes policy-eligible only when every
+required linked target workload is present and successful across the complete
+placement surface. Current diagnostic curves are attached to the largest valid
+context config for the model. Default targets are context-relative: one small prefill micro target
 plus 25/50/75/90% of the selected context for prefill, and the same ratios for
 KV-fill. Targets that collide with the context reserve or generated-token
 budget are dropped.
+
+`optimize-model` is distinct from those diagnostic curves. It accepts one exact
+model path/variant and one explicit prefill or KV-fill target. Every placement
+has exactly one baseline plus one target row, so `P` placements produce `2P`
+primary rows. The complete surface is executed fresh with full telemetry and
+without adaptive placement pruning. Target rows remain linked evidence for the
+baseline launch payload; they are not independent launchers.
 
 ### Prefill workload
 
@@ -300,7 +555,11 @@ kv_fill_cached_tokens = measured request timings.cache_n
 This field is the confirmation signal: it reports how much of the prepared
 prefix llama-server actually reused. `kv_fill_ms` is the unscored preparation
 request; official throughput and latency still come from the following measured
-stream.
+stream. A KV-fill whose `kv_fill_cached_tokens` is missing or below the
+target's explicit absolute `minimumObservedTokens` is unconfirmed and cannot
+satisfy required winner coverage. V1 does not invent a target-versus-cache
+tolerance: the target definition must provide the minimum and provenance, and
+the observed count remains in the decision record.
 
 Targets are bounded by:
 
@@ -324,8 +583,9 @@ speed_sweep_stop_triggered   = whether this result stopped the remaining sweep
 
 The configured defaults treat a result within 2% of the peak as a near tie and
 stop after two consecutive descending points. An adaptive stop marks unmeasured
-remaining configs as skipped work, not failures; rows already measured retain
-their normal winner eligibility. Full-curve mode disables the stop.
+remaining configs as skipped work, not failures; it can still make target
+coverage incomplete and therefore prevent a recommendation. Full-curve mode
+disables the stop.
 
 ## Launch profile fields
 
@@ -345,12 +605,18 @@ They are provenance, not ranking metrics.
 ### Conditional KV-rescue provenance
 
 `conditional_kind = kv_rescue` identifies a conditional capacity probe;
-`conditional_source_id` points to its primary config. The rescue keeps the same
-context target, offload, and runtime profile while changing only the K/V cache
-types. It runs only after the primary exhausts retries with direct `load_oom` or
-`cuda_kv_cache_oom` evidence. A successful rescue means the requested context
-fits with an explicit cache-quality compromise; it is not the primary/default
-profile.
+`conditional_source_id` points to exactly one primary baseline `id` across the
+policy input. Either that primary baseline or its identity-matched required
+target row must carry direct `load_oom` or `cuda_kv_cache_oom` evidence. Rescue
+and source must match model, exact total GGUF parameters, model path, context,
+parallelism, and requested GPU layers;
+requested `n-cpu-moe` placement must also match when that axis is present;
+the source KV profile must rank above the rescue profile. Ambiguous, missing,
+unlinked, differently placed, or lower-quality sources do not authorize a
+rescue winner. If an eligible f16/bf16 or q8 primary remains available,
+Best-balanced excludes Q4. A successful authorized rescue means the requested
+context fits with an explicit cache-quality compromise; it is not the
+primary/default profile.
 
 ## Timeline phases
 
@@ -398,13 +664,16 @@ VRAM run = system VRAM peak - pre-run VRAM baseline
 
 Growth in shared GPU memory above its pre-run baseline. The controlling setting
 is `wddm_detection.shared_delta_confirm_mib`, which defaults to 500 MiB. Values
-at or below the floor are treated as background/counter noise. Crossing the
+below the floor are treated as background/counter noise. Reaching or crossing the
 floor establishes meaningful shared allocation, not confirmed spill by itself.
+When the shared-memory counter is unavailable, the metric is `null`; this is
+unknown evidence, not zero allocation. A numeric `0` is retained only when the
+counter was observed and no positive delta occurred. Recommendation policies
+that require shared evidence cannot treat `null` as the favorable shared class.
 For `moe-cpu` configs, shared allocation can be intentional CPU expert mapping;
 it remains diagnostic and does not by itself make the row `stretch` or
-`spill-confirmed`. Stronger pressure claims require paging/storage evidence,
-memory failure, measured degradation on the applicable sweep surface, or very
-low usability.
+`spill-confirmed`. Stronger pressure claims require direct paging,
+allocation-failure, or target-workload failure evidence.
 
 ### `vram_available_for_run_mib`, `vram_pressure_ratio`, and headroom
 
@@ -445,30 +714,15 @@ vram_run_headroom_mib = vram_budget_mib - observed total VRAM peak
 ```
 
 A negative value means the run exceeded the configured/driver usable budget.
-Resource-fit decisions use this absolute MiB headroom plus observed
-shared-memory/degradation evidence, not a universal percentage threshold.
+Schema v13 records that value but does not convert it into a universal
+low-headroom flag or resource-fit band. `resource_fit` is therefore `unknown`
+for new rows. `light-fit`, `comfortable`, `loaded`, `max-usage`, and
+`stretch` remain readable legacy/reserved values, not currently emitted
+classifications. An explicit winner target may still compare
+`vram_run_headroom_mib` through an absolute MiB constraint with provenance.
 
-`vram_flag_low_headroom` is the display/watchlist flag for rows whose observed
-total VRAM peak leaves only a small absolute MiB headroom inside the canonical
-VRAM budget. It is intentionally not based on a fixed `peak / total` percentage.
-`wddm_vram_saturation` can still be shown as a descriptive ratio, but it is not
-the decision rule.
-
-Current resource-fit headroom bands are derived from the canonical VRAM budget:
-
-```text
-loaded_headroom_threshold_mib      = round(vram_budget_mib / 8)
-comfortable_headroom_threshold_mib = loaded_headroom_threshold_mib * 2
-light_headroom_threshold_mib       = loaded_headroom_threshold_mib * 4
-
-examples:
-  4096 MiB  -> loaded 512 MiB
-  8192 MiB  -> loaded 1024 MiB
-  16384 MiB -> loaded 2048 MiB
-  24576 MiB -> loaded 3072 MiB
-  49152 MiB -> loaded 6144 MiB
-  98304 MiB -> loaded 12288 MiB
-```
+`wddm_vram_saturation` remains a descriptive display ratio. It is not a
+decision rule.
 
 ### `decode_usability`, `response_usability`, and `usability`
 
@@ -502,39 +756,36 @@ blocked     > 30 s
 ```
 
 Rows without latency data get `response_usability = unknown`; calibr does not
-invent a response-latency estimate. Normal winner eligibility rejects
-`crawl`/`unusable` decode bands unless a future explicit experimental mode asks
-for frontier curiosities.
+invent a response-latency estimate. These bands are diagnostic row labels. The
+canonical winner uses the explicit absolute eval floor from its constraint set,
+not a second eligibility rule derived from these labels. The selectable
+eval-floor profiles reuse the decode-band lower boundaries; `crawl` preserves
+the band's exclusive `eval_tps > 0` boundary, and `unusable` remains
+diagnostic only.
 
 ### `measurement_confidence`
 
 Confidence describes claim scope, not the raw metric value:
 
 ```text
-reliable = complete row with no major spread/limitation detected
-noisy    = complete row, but eval spread > 15% or suspicious degradation
+reliable = complete row with no explicit claim-scope limitation
+unclassified = repeated-run dispersion exists but has no calibrated interpretation
+noisy    = legacy value; new rows do not infer it from a percentage threshold
 limited  = useful row with constrained claim scope
 partial  = incomplete evidence; not winner-eligible
 failed   = no measured result for ranking
 ```
 
-Normal winner eligibility accepts `reliable` and `noisy`. `limited` can win
-only as an explicitly marked fallback when no normal eligible candidate exists
-for the model/objective. `partial` and `failed` never become normal winners.
+`measurement_confidence` remains a diagnostic claim-scope label. It does not
+create a per-model fallback winner and is not a second canonical eligibility
+gate. A failed or missing required workload is already ineligible because the
+policy requires a successful linked measurement; that fact is independent of
+the confidence label.
 
-KV pressure is also part of winner eligibility:
-
-```text
-kv_pressure in [paging-correlated, expected-oom, allocation-failed]
-  -> not winner-eligible
-
-kv_pressure = ram-pressure
-  -> still eligible, but loses a safety near-tie to kv_pressure = low
-```
-
-This keeps successful-but-pressured rows visible in diagnostics while preventing
-known paging-correlated, expected-OOM, or allocation-failed states from becoming
-launcher winners.
+KV-pressure values likewise remain evidence. `ram-pressure`,
+`paging-correlated`, and `expected-oom` do not autonomously veto or demote a
+successful candidate in V1. `allocation-failed` describes a failed measurement,
+which cannot satisfy a required successful workload.
 
 ### `context_growth_mib_per_1k`
 
@@ -583,10 +834,10 @@ Values are `ok`, `imminent`, `unknown`, or `not-applicable`.
 
 ```text
 dedicated                    = allocation remained in dedicated VRAM
-saturated                    = dedicated VRAM has low absolute headroom
-shared_allocated             = shared allocation exists without correlated degradation
-spill_risk                   = corroborated shared pressure without a confirmed cliff
-spill_correlated_degradation = shared pressure and KV-fill degradation correlate
+saturated                    = legacy value; not inferred from headroom in schema v13
+shared_allocated             = material shared allocation without corroborating pressure
+spill_risk                   = dense baseline reached 1024 MiB shared; target validation missing
+spill_correlated_degradation = legacy value; not inferred from relative loss in schema v13
 moe_shared_ambiguous         = CPU expert mapping and GPU spill are not separable
 ```
 
@@ -598,12 +849,14 @@ throughput beyond that estimate with the clean pre-cliff trend:
 cliff_degradation_pct = max(0, (expected_eval - measured_eval) / expected_eval) * 100
 ```
 
-The emitted `degradation` band is `unknown`, `none` (<15%), `mild` (15-<30%),
-`severe` (30-<50%), or `critical` (>=50%). It describes relative collapse from
-the local clean trend, not absolute usability. `context_growth_confidence` is
+`cliff_degradation_pct` and `eval_spread_pct` are descriptive percentages with
+their measured local provenance. Schema v13 does not turn either percentage
+into a degradation band, residency state, confidence demotion, or row
+recommendation; new rows emit `degradation = unknown`. The other degradation
+values remain readable for older result files. `context_growth_confidence` is
 `measured` or `unavailable`; `context_growth_source` states which comparable
-profile supplied the slope. The next-step cost, headroom, risk, and reason fields
-carry the corresponding prediction provenance.
+profile supplied the slope. The next-step cost, headroom, risk, and reason
+fields carry the corresponding prediction provenance.
 
 ### `mmap_mode`
 
@@ -770,7 +1023,7 @@ Schema v12 adds KV-specific residence and pressure fields:
 kv_configured_residence = gpu-kv | cpu-kv
 kv_effective_residence  = gpu-kv | gpu-cpu-kv | cpu-kv | cpu-disk-kv | null
 kv_pressure             = low | ram-pressure | paging-correlated | expected-oom | allocation-failed | not-measured
-kv_eval_drop_pct        = eval drop versus same-config local baseline
+kv_eval_drop_pct        = descriptive eval drop versus same-config local baseline
 kv_allocation_failure_domain = gpu | host | unknown | null
 ```
 
@@ -785,55 +1038,57 @@ otherwise                       -> gpu-kv
 `kv_effective_residence` is derived from observed pressure:
 
 ```text
-gpu-kv + no corroborated shared pressure -> gpu-kv
-gpu-kv + shared pressure plus headroom/drop/request evidence -> gpu-cpu-kv
-cpu-kv + low pressure                   -> cpu-kv
-cpu-kv + RAM/pagefile pressure          -> cpu-disk-kv
+gpu-kv + no material shared pressure                         -> gpu-kv
+gpu-kv + material shared + direct request paging             -> gpu-cpu-kv
+gpu-kv + shared >= 1024 MiB                                  -> gpu-cpu-kv
+cpu-kv + low pressure                                        -> cpu-kv
+cpu-kv + absolute RAM pressure                               -> cpu-kv
+cpu-kv + direct request paging evidence                      -> cpu-disk-kv
+allocation failure                                           -> null
 ```
 
 `kv_pressure` is interpretive and uses local evidence:
 
 ```text
 low               = no KV-specific pressure signal
-ram-pressure      = corroborated shared/RAM pressure without correlated failure/degradation
-paging-correlated = CPU-KV + request page/disk read + eval drop >= 15%
-expected-oom      = GPU-KV + corroborated shared pressure + eval drop >= 15%
+ram-pressure      = GPU-KV absolute shared-floor/request evidence or CPU-KV RAM pressure
+paging-correlated = CPU-KV + direct request page/disk-read evidence
+expected-oom      = legacy value; schema v13 does not infer it from shared/drop
 allocation-failed = GPU or host allocation failure
-not-measured      = pressure telemetry or local anchor missing
+not-measured      = pressure telemetry missing
 ```
 
-Winner policy interpretation:
+Per-row pressure interpretation:
 
 ```text
 low               = clean KV state
-ram-pressure      = eligible, but lower priority than low inside the 5% safety near-tie band
-paging-correlated = not winner-eligible
-expected-oom      = not winner-eligible
-allocation-failed = not winner-eligible; row is failed/unusable, not stretch
-not-measured      = handled by the normal confidence/usability gates
+ram-pressure      = observed pressure evidence
+paging-correlated = direct request-phase paging evidence for CPU-KV
+expected-oom      = legacy projected capacity label
+allocation-failed = failed measurement
+not-measured      = pressure evidence unavailable
 ```
 
-In the safety-balanced profile, after the normal safety and eval near-tie checks,
-calibr prefers better KV cache quality, then cleaner KV pressure, then larger
-context, then lower shared/VRAM use. This lets a MoE run sacrifice a small amount
-of speed to retreat from shared/KV pressure when the result is otherwise a
-near-tie.
+These labels are row assessment and evidence; they are not a second winner
+policy. The canonical recommendation evaluates the explicit category,
+constraints, complete target workloads, and optional absolute resource
+constraints. Shared memory or headroom never vetoes a winner autonomously.
 
 Current diagnostic constants:
 
 ```text
 shared memory material floor = 500 MiB
-shared-only pressure rule    = requires low VRAM headroom, request page/disk reads, shared >= 1024 MiB, or allocation evidence; eval drop alone is not enough
-KV eval drop threshold       = 15%
+GPU-KV shared pressure       = material shared plus direct request page/disk reads,
+                               or shared >= 1024 MiB
 request Page Reads/sec floor = 128
 request Pages Input/sec floor = 512
 RAM headroom pressure floor  = 2048 MiB
-private-working-set gap floor = 4096 MiB
 ```
 
 These fields do not replace `model_storage`, `paging_state`, or
 `shared_memory_class`. They combine those source signals with KV configuration
-and local performance/failure evidence.
+and direct allocation/failure evidence. `kv_eval_drop_pct` remains visible but
+does not select any pressure label.
 
 ### CPU/GPU utilization
 
@@ -927,13 +1182,18 @@ are not interpreted as capacity failures merely because the run did not finish.
 
 ## Compatibility
 
-Metric schema version 12 adds KV residence/pressure diagnostics. Version 11 adds page-fault/page-read telemetry for paging
+Metric schema version 13 adds explicit run/workload linkage, exact capability
+provenance, and the canonical configuration and
+capability-group decision contracts. It removes the derived
+`vram_flag_low_headroom`; numeric headroom remains, and uncalibrated
+`resource_fit` is `unknown`. Version 12 adds KV residence/pressure
+diagnostics. Version 11 adds page-fault/page-read telemetry for paging
 analysis: process page faults, system page reads/pages input, and pagefile
 usage. Version 10 replaced the prototype `storage_residency` /
 `storage_pressure` labels with `model_storage` and the simplified
 `paging_state` taxonomy. Version 9 added the previous prototype paging state.
-Version 8 added normal benchmark storage diagnostics and replaced the old
-fixed-percentage high-VRAM decision flag with `vram_flag_low_headroom`.
+Version 8 added normal benchmark storage diagnostics and introduced the now
+legacy `vram_flag_low_headroom`.
 Version 7 adds process RAM and process disk-I/O telemetry. Version 6 adds driver-derived VRAM budget and memory-policy fields.
 Version 5 adds full run timestamps, duration, and integrated GPU energy.
 Version 4 makes one full streaming request the common source for throughput and

@@ -5,13 +5,10 @@
 # WDDM SHARED-GPU MEMORY POLLER (Windows only)
 # ============================================================================
 function Get-SharedGPUMemoryMib {
-    # The amount of GPU memory that has spilled into system RAM when the
-    # dedicated VRAM pool saturates - the exact failure calibr exists to catch.
-    # Windows exposes it as the WDDM "Shared Usage" perf counter; on Linux/AMD
-    # the equivalent is GTT (memory the GPU maps from system RAM), read from the
-    # radeontop stream. Either way the downstream machinery is identical:
-    # baseline-subtracted peak delta vs shared_delta_confirm_mib. Returns MiB,
-    # or -1 when no source is available (caller treats -1 as "skip").
+    # GPU-addressable system memory. Windows exposes WDDM "Shared Usage";
+    # Linux/AMD exposes the comparable GTT counter through radeontop. The
+    # baseline-subtracted delta is allocation evidence, not proof of spill or
+    # failure on its own. Returns MiB, or -1 when no source is available.
     if ($script:IsWin) {
         try {
             $c = Get-Counter "\GPU Adapter Memory(*)\Shared Usage" -ErrorAction SilentlyContinue -MaxSamples 1
@@ -59,53 +56,25 @@ function Get-Median {
 }
 
 function Resolve-FitStatus {
-    # Newer llama.cpp builds may stop printing the historical
-    # "successfully/failed to fit params" lines. When that happens, infer the
-    # useful report label from the signals calibr already trusts: a successful
-    # run with confirmed shared-memory spill did not fit cleanly in VRAM;
-    # otherwise it did.
+    # Preserve llama.cpp's fit projection as evidence only. A successful
+    # measured run is authoritative, and shared allocation cannot infer a fit
+    # result or a runtime failure on its own.
     param(
         [string]$Status,
         [bool]$Ok,
         [int]$SharedPeakMib,
         [int]$SharedConfirmMib = 500
     )
-    if ($Status -eq "success" -or $Status -eq "failed_but_running") { return $Status }
-    if (-not $Ok) { return $Status }
-    if ($SharedPeakMib -gt $SharedConfirmMib) { return "failed_but_running" }
-    return "success"
+    if ($Status -eq "success" -or $Status -eq "not_fit") { return $Status }
+    return "unknown"
 }
 
-function Get-BenchVramBudgetMib {
-    param($cfg)
-    if ($cfg.hardware -and $null -ne $cfg.hardware.vram_budget_mib -and [double]$cfg.hardware.vram_budget_mib -gt 0) {
-        return [int]$cfg.hardware.vram_budget_mib
-    }
-    if ($cfg.hardware -and $null -ne $cfg.hardware.vram_driver_usable_mib -and [double]$cfg.hardware.vram_driver_usable_mib -gt 0) {
-        return [int]$cfg.hardware.vram_driver_usable_mib
-    }
-    if ($cfg.hardware -and $null -ne $cfg.hardware.vram_total_mib -and [double]$cfg.hardware.vram_total_mib -gt 0) {
-        return [int]$cfg.hardware.vram_total_mib
-    }
-    return 0
-}
-
-function Get-BenchLoadedHeadroomThresholdMib {
-    param([int]$BudgetMib)
-    if ($BudgetMib -le 0) { return 0 }
-    if ($BudgetMib -le 4096) { return 512 }
-    if ($BudgetMib -le 8192) { return 1024 }
-    if ($BudgetMib -le 16384) { return 2048 }
-    if ($BudgetMib -le 24576) { return 4096 }
-    return 8192
-}
-
-function Test-BenchHighVramPressure {
-    param($cfg, [double]$ObservedTotalPeakMib)
-    $budget = Get-BenchVramBudgetMib -cfg $cfg
-    if ($budget -le 0 -or $ObservedTotalPeakMib -le 0) { return $false }
-    $headroom = [double]$budget - [double]$ObservedTotalPeakMib
-    return ($headroom -lt (Get-BenchLoadedHeadroomThresholdMib -BudgetMib $budget))
+function Get-FitObservationDelta {
+    param([string]$Status, [bool]$Ok)
+    if (-not $Ok) { return "not_comparable" }
+    if ($Status -eq "success") { return "projected_fit_observed_success" }
+    if ($Status -eq "not_fit") { return "projected_not_fit_but_observed_success" }
+    return "not_comparable"
 }
 
 function Get-BenchArgValue {
@@ -213,6 +182,29 @@ function Test-KvRescueEligibility {
     return ($failure -and ($failure.cause -eq 'load_oom' -or $failure.cause -eq 'cuda_kv_cache_oom'))
 }
 
+function Update-OptimizeKvRescueEligibility {
+    param(
+        $Item,
+        $Result,
+        [hashtable]$ConditionalEligibility,
+        [hashtable]$PrimarySourceIds
+    )
+    if ($Item.benchmark_scope -ne 'optimize-model' -or $Item.conditional_kind) { return $false }
+    $runConfigId = [string]$Item.run_config_id
+    $workloadKind = if ($Item.workload_kind) { [string]$Item.workload_kind } else { 'baseline' }
+    $sourceId = if ($workloadKind -eq 'baseline') {
+        [string]$Item.id
+    } elseif ($PrimarySourceIds.ContainsKey($runConfigId)) {
+        [string]$PrimarySourceIds[$runConfigId]
+    } else {
+        ''
+    }
+    if (-not $sourceId) { return $false }
+    $alreadyEligible = $ConditionalEligibility.ContainsKey($sourceId) -and [bool]$ConditionalEligibility[$sourceId]
+    $ConditionalEligibility[$sourceId] = ($alreadyEligible -or (Test-KvRescueEligibility -Result $Result))
+    return $true
+}
+
 function Resolve-TsResultCoreScript {
     if ($env:CALIBR_TS_RESULT_CORE -eq '0') { return "" }
     if ($env:CALIBR_TS_RESULT_CORE_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_RESULT_CORE_SCRIPT)) {
@@ -310,7 +302,8 @@ function New-AggregatedBenchResult {
     $vramExternalPeakMed = Get-Median -values @($runs | ForEach-Object { $_.vram_external_peak_mib })
     $vramBaselineMed = Get-Median -values @($runs | ForEach-Object { if ($null -ne $_.vram_baseline_mib) { $_.vram_baseline_mib } else { $_.vram_before_mib } })
     $vramBaselinePctMed = Get-Median -values @($runs | ForEach-Object { $_.vram_baseline_pct })
-    $sharedPeakMed = [int](Get-Median -values @($runs | ForEach-Object { $_.shared_peak_mib }))
+    $sharedPeakRaw = Get-Median -values @($runs | ForEach-Object { $_.shared_peak_mib })
+    $sharedPeakMed = if ($null -ne $sharedPeakRaw) { [int]$sharedPeakRaw } else { $null }
     $promptTpsMed  = [math]::Round((Get-Median -values @($runs | ForEach-Object { $_.prompt_tps })), 2)
     $evalTpsMed    = [math]::Round((Get-Median -values @($runs | ForEach-Object { $_.eval_tps })),   2)
     $evalSamples    = @($runs | ForEach-Object { $_.eval_tps } | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ })
@@ -360,14 +353,15 @@ function New-AggregatedBenchResult {
     $processDiskReadPeakMax = (@($runs | ForEach-Object { $_.process_disk_read_peak_mb_s } | Where-Object { $null -ne $_ }) | Measure-Object -Maximum).Maximum
 
     $satRatio = if ($vramTotal -gt 0) { [math]::Round($vramPeakMed / $vramTotal, 3) } else { 0 }
-    $flagHighVram  = Test-BenchHighVramPressure -cfg $cfg -ObservedTotalPeakMib $vramTotalPeakMed
-    $flagSharedPos = ($sharedPeakMed -gt $confirmThresh)
+    $flagSharedPos = ($sharedPeakMed -ge $confirmThresh)
 
     $result = [ordered]@{
         # The portable PowerShell fallback does not yet emit sampled energy.
-        # CUDA runs use the TypeScript coordinator and metric schema v5.
-        metric_schema_version = 4
+        # CUDA runs use the TypeScript coordinator and metric schema v13.
+        metric_schema_version = 13
         id              = $item.id
+        run_config_id   = $item.run_config_id
+        workload_id     = $item.workload_id
         label           = $item.label
         model           = $item.model
         variant         = $item.variant
@@ -382,10 +376,17 @@ function New-AggregatedBenchResult {
         fair_control_reason = $item.fair_control_reason
         prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
         kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
+        conditional_kind = $item.conditional_kind
+        conditional_source_id = $item.conditional_source_id
         reasoning_mode  = $item.reasoning_mode
         template_note   = $item.template_note
+        model_size_bytes = $item.model_size_bytes
         gguf_context_length = $item.gguf_context_length
         gguf_architecture = $item.gguf_architecture
+        gguf_total_parameter_count = $item.gguf_total_parameter_count
+        gguf_total_parameter_count_source = $item.gguf_total_parameter_count_source
+        gguf_active_parameter_count = $item.gguf_active_parameter_count
+        gguf_active_parameter_count_source = $item.gguf_active_parameter_count_source
         planning_mode   = $item.planning_mode
         calibration_id  = $item.calibration_id
         predicted_fit_layers = $item.predicted_fit_layers
@@ -436,6 +437,8 @@ function New-AggregatedBenchResult {
         effective_n_parallel = $first.effective_n_parallel
         flash_attention_state = $first.flash_attention_state
         fit_status       = Resolve-FitStatus -Status $first.fit_status -Ok $true -SharedPeakMib $sharedPeakMed -SharedConfirmMib $confirmThresh
+        fit_status_source = if ($first.fit_status -eq 'success' -or $first.fit_status -eq 'not_fit') { 'llama.cpp' } else { 'not-observed' }
+        fit_observation_delta = Get-FitObservationDelta -Status $first.fit_status -Ok $true
 
         # Median over runs for varying metrics
         vram_peak_mib    = $vramPeakMed
@@ -493,7 +496,6 @@ function New-AggregatedBenchResult {
 
         # WDDM-derived recomputed from the medians (not the raw runs)
         wddm_vram_saturation = $satRatio
-        vram_flag_low_headroom = $flagHighVram
         wddm_flag_shared_pos = $flagSharedPos
 
         ok    = $true
@@ -1616,17 +1618,17 @@ function Invoke-OneBenchRun {
         $mArch = [regex]::Match($err, "unknown model architecture: '([^']+)'")
         if ($mArch.Success) { $run.unsupported_architecture = $mArch.Groups[1].Value }
         if ($err -match 'successfully fit params') { $run.fit_status = "success" }
-        elseif ($err -match 'failed to fit params') { $run.fit_status = "failed_but_running" }
+        elseif ($err -match 'failed to fit params') { $run.fit_status = "not_fit" }
         else { $run.fit_status = "unknown" }
 
         $vramTotal = if ($null -ne $cfg.hardware.vram_total_mib) { [int]$cfg.hardware.vram_total_mib } else { 0 }
         $satRatio = if ($vramTotal -gt 0) { $run.vram_peak_mib / $vramTotal } else { 0 }
         $run.wddm_vram_saturation = [math]::Round($satRatio, 3)
-        $observedTotalPeak = if ($null -ne $run.vram_total_peak_mib) { [double]$run.vram_total_peak_mib } else { [double]$run.vram_peak_mib }
-        $run.vram_flag_low_headroom = (Test-BenchHighVramPressure -cfg $cfg -ObservedTotalPeakMib $observedTotalPeak)
         $confirmThresh = if ($cfg.wddm_detection.shared_delta_confirm_mib) { [int]$cfg.wddm_detection.shared_delta_confirm_mib } else { 500 }
-        $run.wddm_flag_shared_pos = ($run.shared_peak_mib -gt $confirmThresh)
+        $run.wddm_flag_shared_pos = ($run.shared_peak_mib -ge $confirmThresh)
         $run.fit_status = Resolve-FitStatus -Status $run.fit_status -Ok $run.ok -SharedPeakMib $run.shared_peak_mib -SharedConfirmMib $confirmThresh
+        $run.fit_status_source = if ($run.fit_status -eq 'success' -or $run.fit_status -eq 'not_fit') { 'llama.cpp' } else { 'not-observed' }
+        $run.fit_observation_delta = Get-FitObservationDelta -Status $run.fit_status -Ok $run.ok
     }
 
     Write-Host "[phase] run_complete"
@@ -1677,7 +1679,9 @@ function Invoke-OneBench {
     if ($item.mmproj_path -and -not (Test-Path -LiteralPath $item.mmproj_path)) { $missingFiles += $item.mmproj_path }
     if ($missingFiles.Count -gt 0) {
         $failResult = [ordered]@{
+            metric_schema_version = 13
             id = $item.id; label = $item.label; model = $item.model; variant = $item.variant
+            run_config_id = $item.run_config_id; workload_id = $item.workload_id
             series = $item.series; level = $item.level; sweep = $item.sweep
             workload_kind = if ($item.workload_kind) { $item.workload_kind } else { 'baseline' }
             control_kind = $item.control_kind
@@ -1687,8 +1691,15 @@ function Invoke-OneBench {
             fair_control_reason = $item.fair_control_reason
             prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
             kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
+            conditional_kind = $item.conditional_kind
+            conditional_source_id = $item.conditional_source_id
             reasoning_mode = $item.reasoning_mode; template_note = $item.template_note
+            model_size_bytes = $item.model_size_bytes
             gguf_context_length = $item.gguf_context_length; gguf_architecture = $item.gguf_architecture
+            gguf_total_parameter_count = $item.gguf_total_parameter_count
+            gguf_total_parameter_count_source = $item.gguf_total_parameter_count_source
+            gguf_active_parameter_count = $item.gguf_active_parameter_count
+            gguf_active_parameter_count_source = $item.gguf_active_parameter_count_source
             timestamp = (Get-Date).ToUniversalTime().ToString('o')
             model_path = $item.model_path; mmproj_path = $item.mmproj_path
             extra_args = $item.extra_args
@@ -1697,7 +1708,8 @@ function Invoke-OneBench {
             vram_total_peak_mib = $null; vram_process_peak_mib = $null; vram_external_peak_mib = $null
             load_sec = $null; ready = $false; ok = $false
             error = "model file(s) not found on disk: " + ($missingFiles -join ', ')
-            fit_status = $null; unsupported_architecture = $null
+            fit_status = "unknown"; fit_status_source = "not-observed"
+            fit_observation_delta = "not_comparable"; unsupported_architecture = $null
             failure_reason = 'model_missing'
             failure = [ordered]@{
                 phase = 'preflight'; cause = 'model_missing'
@@ -1724,7 +1736,8 @@ function Invoke-OneBench {
     if ($N -lt 1) { $N = 1 }
 
     # Cache check
-    if ((Test-Path $jsonFile) -and (-not $Force)) {
+    $freshOptimizeExecution = ($item.benchmark_scope -eq 'optimize-model')
+    if ((Test-Path $jsonFile) -and (-not $Force) -and (-not $freshOptimizeExecution)) {
         $cached = Get-Content $jsonFile -Raw | ConvertFrom-Json
         if (-not $cached.ok) {
             # Cached failure: re-run automatically when the recorded
@@ -1788,7 +1801,10 @@ function Invoke-OneBench {
             # Single-record failure shape (no `runs` array): definitive
             # negative cached as-is. Preserves the v1.0.0 model-skip path.
             $failResult = [ordered]@{
+                metric_schema_version = 13
                 id              = $item.id
+                run_config_id   = $item.run_config_id
+                workload_id     = $item.workload_id
                 label           = $item.label
                 model           = $item.model
                 variant         = $item.variant
@@ -1803,10 +1819,17 @@ function Invoke-OneBench {
                 fair_control_reason = $item.fair_control_reason
                 prefill_target_tokens = if ($item.prefill_target_tokens) { [int]$item.prefill_target_tokens } else { 0 }
                 kv_fill_target_tokens = if ($item.kv_fill_target_tokens) { [int]$item.kv_fill_target_tokens } else { 0 }
+                conditional_kind = $item.conditional_kind
+                conditional_source_id = $item.conditional_source_id
                 reasoning_mode  = $item.reasoning_mode
                 template_note   = $item.template_note
+                model_size_bytes = $item.model_size_bytes
                 gguf_context_length = $item.gguf_context_length
                 gguf_architecture = $item.gguf_architecture
+                gguf_total_parameter_count = $item.gguf_total_parameter_count
+                gguf_total_parameter_count_source = $item.gguf_total_parameter_count_source
+                gguf_active_parameter_count = $item.gguf_active_parameter_count
+                gguf_active_parameter_count_source = $item.gguf_active_parameter_count_source
                 timestamp       = $r.timestamp
                 model_path      = $item.model_path
                 mmproj_path     = $item.mmproj_path
@@ -1837,9 +1860,10 @@ function Invoke-OneBench {
                 compute_host_mib = $r.compute_host_mib
                 layers_offloaded = $r.layers_offloaded
                 fit_status      = $r.fit_status
+                fit_status_source = $r.fit_status_source
+                fit_observation_delta = $r.fit_observation_delta
                 unsupported_architecture = $r.unsupported_architecture
                 wddm_vram_saturation = $r.wddm_vram_saturation
-                vram_flag_low_headroom = $r.vram_flag_low_headroom
                 wddm_flag_shared_pos = $r.wddm_flag_shared_pos
                 # Extended metrics carry through to the failure record too
                 # so the report can render the same columns uniformly
@@ -1915,8 +1939,7 @@ function Write-BenchStatusLine {
     $tagColor = if ($result.ok) { 'Green' } else { 'Red' }
     if ($result.ok) {
         $detail = "prompt={0,6}t/s   eval={1,5}t/s   peak={2} MiB" -f $result.prompt_tps, $result.eval_tps, $result.vram_peak_mib
-        if ($result.wddm_flag_shared_pos)    { $detail += "   [WDDM: shared=+$($result.shared_peak_mib)MiB]" }
-        elseif ($result.vram_flag_low_headroom) { $detail += "   [VRAM: low headroom]" }
+        if ($result.wddm_flag_shared_pos)    { $detail += "   [shared allocation: +$($result.shared_peak_mib) MiB]" }
     } else {
         $failure = Get-RuntimeFailureFromResult -result $result
         if ($failure) {
@@ -1962,7 +1985,7 @@ function Get-RuntimeFailureFromResult {
         $cause = 'engine_assert'; $phase = 'load'; $action = 'abandon_profile'; $retryable = $false
     } elseif ($errorText -match 'failed to initialize the context: failed to allocate buffer for kv cache|failed to allocate buffer for kv cache|cudaMalloc failed: out of memory[\s\S]{0,300}kv cache|kv cache[\s\S]{0,300}cudaMalloc failed') {
         $cause = 'cuda_kv_cache_oom'; $phase = 'context_init'; $action = 'reduce_kv_cache_or_context'; $retryable = $false
-    } elseif ($result.fit_status -eq 'failed_but_running' -or $errorText -match 'out of memory|failed to allocate|not enough memory') {
+    } elseif ($errorText -match 'out of memory|failed to allocate|not enough memory') {
         $cause = 'load_oom'; $phase = 'load'; $action = 'abandon_heavier'; $retryable = $false
     } elseif ($errorText -match 'timed? ?out|operation was aborted|AbortError') {
         $cause = 'request_timeout'; $phase = 'completion'
@@ -2010,7 +2033,7 @@ function Resolve-RetryExhaustedChoice {
 }
 
 function Select-PlanForBench {
-    # Pure filter: applies the same -Model/-Level/-Id rules Invoke-Bench uses,
+    # Pure filter: applies the same -Model/-ModelPath/-Level/-Id rules Invoke-Bench uses,
     # returns an array (possibly empty). The leading `$_ -and` is load-bearing:
     # PowerShell's `$null | Where-Object` yields one $null item, and @() wraps
     # it to a 1-element array, which would then crash the rotation context
@@ -2019,6 +2042,7 @@ function Select-PlanForBench {
     param(
         $plan,
         [string]$ModelFilter = "",
+        [string]$ModelPathFilter = "",
         [string]$LevelFilter = "",
         [string]$IdFilter = "",
         [string[]]$IncludeIds = @()
@@ -2031,6 +2055,7 @@ function Select-PlanForBench {
     $plan | Where-Object {
         $_ -and
         (-not $ModelFilter -or $_.model -match $ModelFilter) -and
+        (-not $ModelPathFilter -or (Test-PlanModelSelection -Meta $_ -ExactModelPath $ModelPathFilter)) -and
         (-not $LevelFilter -or $_.level -eq $LevelFilter) -and
         (-not $IdFilter    -or $_.id    -like $IdFilter) -and
         (-not $hasIncludeFilter -or $includeSet.ContainsKey([string]$_.id))
@@ -2073,30 +2098,13 @@ function Get-TopRetainedDownloadPaths {
     $candidates = Get-RetentionCandidates
     if ($candidates.Count -eq 0) { return $keep }
 
-    $cfg = Get-Config
-    $confirmMib = if ($cfg.wddm_detection -and $cfg.wddm_detection.shared_delta_confirm_mib) {
-        [int]$cfg.wddm_detection.shared_delta_confirm_mib
-    } else { 500 }
-
-    $bestByPath = @{}
-    foreach ($jsonFile in (Get-ChildItem $CALIBR_RESULTS_DIR -Filter "*.json" -ErrorAction SilentlyContinue)) {
-        try {
-            $r = Get-Content $jsonFile.FullName -Raw | ConvertFrom-Json
-        } catch { continue }
-        if (-not $r.ok -or -not $r.model_path) { continue }
-        if (-not $candidates.ContainsKey([string]$r.model_path)) { continue }
-        $path = [string]$r.model_path
-        if (Test-IsBetterWinner -candidate $r -current $bestByPath[$path] -preferSpeed:$PreferSpeed -sharedConfirmMib $confirmMib) {
-            $bestByPath[$path] = $r
-        }
-    }
-
-    $ranked = @($bestByPath.GetEnumerator() | Sort-Object `
-        @{ Expression = { if ($PreferSpeed) { 0 } elseif ([int]$_.Value.shared_peak_mib -le $confirmMib) { 1 } else { 0 } }; Descending = $true }, `
-        @{ Expression = { if ($null -ne $_.Value.eval_tps) { [double]$_.Value.eval_tps } else { -1 } }; Descending = $true })
-
-    foreach ($entry in @($ranked | Select-Object -First $TopN)) {
-        $keep[[string]$entry.Key] = $true
+    # keep-top previously reused the removed per-model/shared-memory shortcut.
+    # Until a complete category decision can supply an ordered retention set,
+    # deleting any candidate would invent a second winner policy. Keep all and
+    # make the temporary behavior explicit.
+    foreach ($path in $candidates.Keys) { $keep[[string]$path] = $true }
+    if ($candidates.Count -gt $TopN) {
+        Write-Host ("[retain] keep-top-{0} deferred: canonical target coverage is incomplete; keeping all {1} downloads" -f $TopN, $candidates.Count) -ForegroundColor DarkYellow
     }
     return $keep
 }
@@ -2261,6 +2269,13 @@ function Get-PlanItemContextSize {
     return 0
 }
 
+function Test-CanSkipLowerContextCandidate {
+    param($Item, [int]$ModelMaxContext)
+    if ([string]$Item.benchmark_scope -eq 'compare-models') { return $false }
+    $candidateContext = Get-PlanItemContextSize -Item $Item
+    return ($candidateContext -gt 0 -and $candidateContext -lt $ModelMaxContext)
+}
+
 function Test-PlanItemCacheType {
     param($Item, [string]$KvType)
     $args = [string]$Item.extra_args
@@ -2323,6 +2338,8 @@ function Copy-PlanItemForDynamicContext {
     if ($sanitizedModel.Length -gt 40) { $sanitizedModel = $sanitizedModel.Substring(0, 40) }
     if ($sanitizedLabel.Length -gt 80) { $sanitizedLabel = $sanitizedLabel.Substring(0, 80) }
     $clone['id'] = "{0}__{1}" -f $sanitizedModel, $sanitizedLabel
+    $clone['run_config_id'] = $clone['id']
+    $clone['workload_id'] = 'baseline'
     $clone['label'] = "$($clone['model']) $($clone['variant']) @ $labelSuffix"
     $clone['extra_args'] = $args.Trim()
     $clone['control_kind'] = $null
@@ -2435,6 +2452,293 @@ function Test-PlanContainsContextKv {
     return $false
 }
 
+function Get-OptimizeModelTargetFingerprint {
+    param(
+        [Parameter(Mandatory)]$Item,
+        [Parameter(Mandatory)][string]$Category,
+        [Parameter(Mandatory)][string]$EvalFloorProfile
+    )
+    $canonical = [ordered]@{
+        model_path = [string]$Item.model_path
+        variant = [string]$Item.variant
+        category = $Category
+        eval_floor_profile = $EvalFloorProfile
+        context_tokens = [int]$Item.target_context_tokens
+        context_provenance = [string]$Item.target_context_provenance
+        parallelism = [int]$Item.target_parallelism
+        parallelism_provenance = [string]$Item.target_parallelism_provenance
+        workload_kind = [string]$Item.target_workload_kind
+        target_tokens = [int]$Item.target_tokens
+        target_tokens_provenance = [string]$Item.target_tokens_provenance
+        minimum_observed_tokens = [int]$Item.target_minimum_observed_tokens
+        minimum_observed_tokens_provenance = [string]$Item.target_minimum_observed_tokens_provenance
+        primary_kv_profile = [string]$Item.target_primary_kv_profile
+        primary_kv_profile_provenance = [string]$Item.target_primary_kv_profile_provenance
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($canonical | ConvertTo-Json -Depth 5 -Compress))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-EvalFloorProfileTps {
+    param([Parameter(Mandatory)][string]$Profile)
+    switch ($Profile) {
+        'crawl' { return 0 }
+        'slow' { return 3 }
+        'chat' { return 7 }
+        'fast-chat' { return 15 }
+        'coding-agent' { return 40 }
+        'ultra-fast' { return 100 }
+        default { throw ("Unknown eval floor profile: {0}" -f $Profile) }
+    }
+}
+
+function Write-OptimizeModelInventory {
+    param($Inventory = $script:OPTIMIZE_MODEL_INVENTORY)
+    if (-not $Inventory) { return }
+    $counts = [ordered]@{
+        planned = 0; observed = 0; failed = 0; skipped = 0; 'not-applicable' = 0
+    }
+    foreach ($entry in @($Inventory.entries)) {
+        $status = [string]$entry.status
+        if ($counts.Contains($status)) { $counts[$status] = [int]$counts[$status] + 1 }
+    }
+    $Inventory.summary = [ordered]@{
+        total = @($Inventory.entries).Count
+        planned = $counts.planned
+        observed = $counts.observed
+        failed = $counts.failed
+        skipped = $counts.skipped
+        not_applicable = $counts['not-applicable']
+    }
+    $Inventory | ConvertTo-Json -Depth 10 | Out-File -Encoding utf8 $CALIBR_OPTIMIZE_MODEL_INVENTORY
+}
+
+function Initialize-OptimizeModelInventory {
+    param([Parameter(Mandatory)]$Items)
+    $rows = @($Items)
+    if ($rows.Count -eq 0) { throw 'optimize-model inventory cannot be initialized from an empty plan' }
+    if (@($rows | Where-Object { $_.benchmark_scope -ne 'optimize-model' }).Count -gt 0) {
+        throw 'optimize-model inventory cannot mix rows from another benchmark scope'
+    }
+    $targets = @($rows | ForEach-Object {
+        if ($_.model_path) { "{0}`0{1}" -f [string]$_.model_path, [string]$_.variant }
+    } | Where-Object { $_ } | Sort-Object -Unique)
+    if ($targets.Count -ne 1) {
+        throw ("optimize-model inventory requires exactly one model_path/variant; resolved {0}" -f $targets.Count)
+    }
+    if (-not $RecommendationCategory -or -not $EvalFloorProfile) {
+        throw 'optimize-model requires an explicit recommendation category and eval floor profile'
+    }
+    $first = $rows[0]
+    $fingerprint = Get-OptimizeModelTargetFingerprint -Item $first -Category $RecommendationCategory -EvalFloorProfile $EvalFloorProfile
+    foreach ($row in $rows) {
+        $rowFingerprint = Get-OptimizeModelTargetFingerprint -Item $row -Category $RecommendationCategory -EvalFloorProfile $EvalFloorProfile
+        if ($rowFingerprint -ne $fingerprint) {
+            throw 'optimize-model plan rows do not share one canonical target policy'
+        }
+    }
+    $targetWorkloadId = "{0}:{1}" -f ([string]$first.target_workload_kind), ([int]$first.target_tokens)
+    foreach ($group in @($rows | Group-Object { [string]$_.run_config_id })) {
+        $workloadIds = @($group.Group | ForEach-Object { [string]$_.workload_id } | Sort-Object -Unique)
+        if ($group.Count -ne 2 -or $workloadIds.Count -ne 2 -or $workloadIds -notcontains 'baseline' -or $workloadIds -notcontains $targetWorkloadId) {
+            throw ("optimize-model placement '{0}' must contain exactly one baseline and one target workload" -f $group.Name)
+        }
+    }
+    $floor = Get-EvalFloorProfileTps -Profile $EvalFloorProfile
+    $entries = @($rows | ForEach-Object {
+        [ordered]@{
+            id = [string]$_.id
+            run_config_id = [string]$_.run_config_id
+            workload_id = [string]$_.workload_id
+            model = [string]$_.model
+            variant = [string]$_.variant
+            model_path = [string]$_.model_path
+            sweep = [string]$_.sweep
+            placement_kv_profile = [string]$_.placement_kv_profile
+            extra_args = [string]$_.extra_args
+            conditional_kind = if ($_.conditional_kind) { [string]$_.conditional_kind } else { $null }
+            conditional_source_id = if ($_.conditional_source_id) { [string]$_.conditional_source_id } else { $null }
+            status = 'planned'
+            status_reason = $null
+            result_path = ("results/{0}.json" -f [string]$_.id)
+        }
+    })
+    $script:OPTIMIZE_MODEL_INVENTORY = [ordered]@{
+        schema_version = 1
+        benchmark_scope = 'optimize-model'
+        bench_session_id = [string]$script:BENCH_SESSION_ID
+        bench_session_started_at = [string]$script:BENCH_SESSION_STARTED_AT
+        llama_server_version = [string]$script:LLAMA_SERVER_VERSION
+        target_fingerprint = $fingerprint
+        invariants = [ordered]@{
+            single_model_path = $true
+            same_target_per_placement = $true
+            fresh_execution = $true
+            full_placement_curve = $true
+            q4_rescue_conditional = $true
+        }
+        policy_contract = [ordered]@{
+            category = [string]$RecommendationCategory
+            constraints = [ordered]@{
+                evalFloorTps = $floor
+                evalFloorProfile = [string]$EvalFloorProfile
+                evalFloorProvenance = 'maintainer-approved-v1-absolute-constraint'
+                contextTokens = [int]$first.target_context_tokens
+                contextProvenance = [string]$first.target_context_provenance
+                parallelism = [int]$first.target_parallelism
+                parallelismProvenance = [string]$first.target_parallelism_provenance
+                requiredWorkloads = @([ordered]@{
+                    id = $targetWorkloadId
+                    kind = [string]$first.target_workload_kind
+                    targetTokens = [int]$first.target_tokens
+                    provenance = [string]$first.target_tokens_provenance
+                    minimumObservedTokens = [int]$first.target_minimum_observed_tokens
+                    minimumObservedTokensProvenance = [string]$first.target_minimum_observed_tokens_provenance
+                })
+                rankingWorkloadId = $targetWorkloadId
+                resourceConstraints = @()
+            }
+        }
+        entries = $entries
+        summary = $null
+    }
+    Write-OptimizeModelInventory
+    return $script:OPTIMIZE_MODEL_INVENTORY
+}
+
+function Set-OptimizeModelInventoryStatus {
+    param(
+        [Parameter(Mandatory)][string]$Id,
+        [ValidateSet('planned', 'observed', 'failed', 'skipped', 'not-applicable')]
+        [Parameter(Mandatory)][string]$Status,
+        [string]$Reason = ''
+    )
+    if (-not $script:OPTIMIZE_MODEL_INVENTORY) { return }
+    $matches = @($script:OPTIMIZE_MODEL_INVENTORY.entries | Where-Object { [string]$_.id -eq $Id })
+    if ($matches.Count -ne 1) { throw ("optimize-model inventory entry '{0}' is missing or duplicated" -f $Id) }
+    $matches[0].status = $Status
+    $matches[0].status_reason = if ($Reason) { $Reason } else { $null }
+    Write-OptimizeModelInventory
+}
+
+function Add-OptimizeModelContractToResult {
+    param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)]$Result)
+    if ($Item.benchmark_scope -ne 'optimize-model') { return $Result }
+    foreach ($name in @(
+        'benchmark_scope', 'target_context_tokens', 'target_context_provenance',
+        'target_parallelism', 'target_parallelism_provenance', 'target_workload_kind', 'target_tokens',
+        'target_tokens_provenance', 'target_minimum_observed_tokens',
+        'target_minimum_observed_tokens_provenance', 'target_primary_kv_profile',
+        'target_primary_kv_profile_provenance', 'placement_kv_profile'
+    )) {
+        $Result | Add-Member -NotePropertyName $name -NotePropertyValue $Item.$name -Force
+    }
+    if (-not $script:OPTIMIZE_MODEL_INVENTORY -or -not $script:OPTIMIZE_MODEL_INVENTORY.target_fingerprint) {
+        throw 'optimize-model target fingerprint is unavailable while stamping a result'
+    }
+    $Result | Add-Member -NotePropertyName target_fingerprint `
+        -NotePropertyValue ([string]$script:OPTIMIZE_MODEL_INVENTORY.target_fingerprint) -Force
+    $resultFile = Join-Path $CALIBR_RESULTS_DIR "$($Item.id).json"
+    if (Test-Path -LiteralPath $resultFile) {
+        $Result | ConvertTo-Json -Depth 10 | Out-File -Encoding utf8 $resultFile
+    }
+    return $Result
+}
+
+function Get-OptimizeModelGuidedWinnerPolicyInput {
+    param([string]$ExpectedBenchSessionId = [string]$script:BENCH_SESSION_ID)
+    if (-not (Test-Path -LiteralPath $CALIBR_OPTIMIZE_MODEL_INVENTORY)) {
+        throw 'optimize-model inventory is missing; refusing to evaluate a stale or partial session'
+    }
+    $inventory = Get-Content -LiteralPath $CALIBR_OPTIMIZE_MODEL_INVENTORY -Raw | ConvertFrom-Json
+    if (-not $ExpectedBenchSessionId -or [string]$inventory.bench_session_id -ne $ExpectedBenchSessionId) {
+        throw 'optimize-model inventory does not match the active benchmark session'
+    }
+    $candidates = @()
+    foreach ($group in @($inventory.entries | Group-Object run_config_id)) {
+        $active = @($group.Group | Where-Object { $_.status -ne 'not-applicable' })
+        if ($active.Count -eq 0) { continue }
+        $resultByWorkload = @{}
+        $inventoryStatusByWorkload = [ordered]@{}
+        foreach ($entry in $active) {
+            $workloadId = [string]$entry.workload_id
+            $entryStatus = [string]$entry.status
+            $inventoryStatusByWorkload[$workloadId] = $entryStatus
+            if ($entryStatus -notin @('observed', 'failed')) { continue }
+            $resultPath = Join-Path $CALIBR_DATA_DIR ([string]$entry.result_path -replace '/', [IO.Path]::DirectorySeparatorChar)
+            if (-not (Test-Path -LiteralPath $resultPath)) {
+                $inventoryStatusByWorkload[$workloadId] = 'missing'
+                continue
+            }
+            $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+            if ([string]$result.bench_session_id -ne $ExpectedBenchSessionId -or
+                [string]$result.bench_session_started_at -ne [string]$inventory.bench_session_started_at) {
+                throw ("optimize-model result '{0}' does not belong to the inventory session" -f $entry.id)
+            }
+            foreach ($link in @(
+                @{ result = [string]$result.id; inventory = [string]$entry.id; name = 'id' },
+                @{ result = [string]$result.run_config_id; inventory = [string]$entry.run_config_id; name = 'run_config_id' },
+                @{ result = [string]$result.workload_id; inventory = [string]$entry.workload_id; name = 'workload_id' },
+                @{ result = [string]$result.model; inventory = [string]$entry.model; name = 'model' },
+                @{ result = [string]$result.variant; inventory = [string]$entry.variant; name = 'variant' },
+                @{ result = [string]$result.model_path; inventory = [string]$entry.model_path; name = 'model_path' }
+            )) {
+                if (-not $link.result -or $link.result -ne $link.inventory) {
+                    throw ("optimize-model result '{0}' has mismatched {1}" -f $entry.id, $link.name)
+                }
+            }
+            $resultFingerprint = Get-OptimizeModelTargetFingerprint `
+                -Item $result `
+                -Category ([string]$inventory.policy_contract.category) `
+                -EvalFloorProfile ([string]$inventory.policy_contract.constraints.evalFloorProfile)
+            if (-not $result.target_fingerprint -or
+                [string]$result.target_fingerprint -ne [string]$inventory.target_fingerprint -or
+                $resultFingerprint -ne [string]$inventory.target_fingerprint) {
+                throw ("optimize-model result '{0}' does not match the inventory target fingerprint" -f $entry.id)
+            }
+            if ($inventory.llama_server_version -and
+                [string]$result.llama_server_version -ne [string]$inventory.llama_server_version) {
+                throw ("optimize-model result '{0}' does not match the inventory llama.cpp build" -f $entry.id)
+            }
+            $resultByWorkload[$workloadId] = $result
+        }
+        $expectedWorkloadIds = @('baseline') + @(
+            $inventory.policy_contract.constraints.requiredWorkloads | ForEach-Object { [string]$_.id }
+        )
+        foreach ($expectedWorkloadId in $expectedWorkloadIds) {
+            if (-not $inventoryStatusByWorkload.Contains($expectedWorkloadId)) {
+                $inventoryStatusByWorkload[$expectedWorkloadId] = 'missing'
+            }
+        }
+        $baseline = if ($resultByWorkload.ContainsKey('baseline')) { $resultByWorkload['baseline'] } else { $null }
+        $metadata = if ($baseline) { $baseline } elseif ($resultByWorkload.Count -gt 0) { @($resultByWorkload.Values)[0] } else { $null }
+        $workloads = [ordered]@{}
+        foreach ($entry in @($active | Where-Object { $_.workload_id -ne 'baseline' })) {
+            $wid = [string]$entry.workload_id
+            $workloads[$wid] = if ($resultByWorkload.ContainsKey($wid)) { $resultByWorkload[$wid] } else { $null }
+        }
+        $candidates += [ordered]@{
+            runConfigId = [string]$group.Name
+            model = if ($metadata) { [string]$metadata.model } else { [string]$active[0].model }
+            capabilityTotalParams = if ($metadata) { $metadata.gguf_total_parameter_count } else { $null }
+            capabilitySource = if ($metadata) { $metadata.gguf_total_parameter_count_source } else { $null }
+            baseline = $baseline
+            workloads = $workloads
+            inventoryStatusByWorkload = $inventoryStatusByWorkload
+        }
+    }
+    return [ordered]@{
+        category = [string]$inventory.policy_contract.category
+        constraints = $inventory.policy_contract.constraints
+        candidates = $candidates
+    }
+}
+
 function Invoke-Bench {
     $cfg = Get-Config
     # Reconcile with disk before reading the plan: a model rotated/deleted since
@@ -2498,7 +2802,7 @@ function Invoke-Bench {
         Write-Host ("[bench] scoped to {0} dynamic diagnostic config(s)" -f $includeIds.Count) -ForegroundColor DarkCyan
     }
 
-    $selectedPlan = @(Select-PlanForBench -plan $plan -ModelFilter $Model -LevelFilter $Level -IdFilter $Id -IncludeIds $includeIds)
+    $selectedPlan = @(Select-PlanForBench -plan $plan -ModelFilter $Model -ModelPathFilter $ModelPath -LevelFilter $Level -IdFilter $Id -IncludeIds $includeIds)
     $filtered = [System.Collections.ArrayList]::new()
     foreach ($selectedItem in $selectedPlan) { [void]$filtered.Add($selectedItem) }
     Write-Host ("{0} configs to run (filtered from {1})" -f $filtered.Count, $planCount)
@@ -2508,7 +2812,7 @@ function Invoke-Bench {
         # before we even loaded llama-server). The user picked a filter
         # that no config in the plan matches - show the level breakdown so
         # they see WHY the filter missed.
-        Write-Host "No configs match the current filter (-Model / -Level / -Id). Plan has $planCount configs total." -ForegroundColor Yellow
+        Write-Host "No configs match the current filter (-Model / -ModelPath / -Level / -Id). Plan has $planCount configs total." -ForegroundColor Yellow
         $byLevel = @{}
         foreach ($p in $plan) {
             if (-not $p) { continue }
@@ -2534,6 +2838,23 @@ function Invoke-Bench {
         return
     }
 
+    $compareRows = @($filtered | Where-Object { $_.benchmark_scope -eq 'compare-models' })
+    if ($compareRows.Count -gt 0 -and $MinimalPolling) {
+        throw 'compare-models requires full telemetry; minimal polling cannot support balanced RAM evidence'
+    }
+    $optimizeRows = @($filtered | Where-Object { $_.benchmark_scope -eq 'optimize-model' })
+    if ($optimizeRows.Count -gt 0) {
+        if ($optimizeRows.Count -ne $filtered.Count) {
+            throw 'optimize-model cannot execute a plan mixed with another benchmark scope'
+        }
+        if ($MinimalPolling) {
+            throw 'optimize-model requires full telemetry; minimal polling cannot support balanced RAM evidence'
+        }
+        Initialize-OptimizeModelInventory -Items $filtered | Out-Null
+    } else {
+        $script:OPTIMIZE_MODEL_INVENTORY = $null
+    }
+
     $total      = $filtered.Count
     $startTime  = Get-Date
     $abandoned  = @{}
@@ -2543,10 +2864,16 @@ function Invoke-Bench {
     $unresolvedFailures = New-Object System.Collections.ArrayList
     $speedSweepStates = @{}
     $conditionalEligibility = @{}
+    $optimizePrimarySourceIds = @{}
+    $optimizeBaselineReady = @{}
     $dynamicSkipIds = @{}
     $knownPlanIds = @{}
     foreach ($known in $filtered) {
         if ($known.id) { $knownPlanIds[[string]$known.id] = $true }
+        if ($known.benchmark_scope -eq 'optimize-model' -and -not $known.conditional_kind -and
+            ([string]$known.workload_kind -eq 'baseline' -or -not $known.workload_kind)) {
+            $optimizePrimarySourceIds[[string]$known.run_config_id] = [string]$known.id
+        }
     }
     $i = 0
     # Shared-allocation threshold used by run metrics. Failure classification
@@ -2620,6 +2947,7 @@ function Invoke-Bench {
             $eligible = $sourceId -and $conditionalEligibility.ContainsKey($sourceId) -and $conditionalEligibility[$sourceId]
             if (-not $eligible) {
                 Write-Host ("[SKIP] {0,-55} (same-context KV rescue not needed)" -f $item.label) -ForegroundColor DarkGray
+                Set-OptimizeModelInventoryStatus -Id ([string]$item.id) -Status 'not-applicable' -Reason 'primary placement did not fail with direct capacity evidence'
                 $skipCount++
                 Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'skip' | Out-Null
                 Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'done' | Out-Null
@@ -2629,9 +2957,26 @@ function Invoke-Bench {
             Write-Host ("[rescue] primary {0} failed for capacity; trying lower KV quality at the same context" -f $sourceId) -ForegroundColor DarkYellow
         }
 
+        $itemWorkloadKind = if ($item.workload_kind) { [string]$item.workload_kind } else { 'baseline' }
+        if ($item.benchmark_scope -eq 'optimize-model' -and $itemWorkloadKind -ne 'baseline') {
+            $runConfigId = [string]$item.run_config_id
+            $baselineReady = $optimizeBaselineReady.ContainsKey($runConfigId) -and $optimizeBaselineReady[$runConfigId]
+            if (-not $baselineReady) {
+                $reason = 'paired baseline was not observed successfully'
+                Write-Host ("[SKIP] {0,-55} ({1})" -f $item.label, $reason) -ForegroundColor DarkYellow
+                Set-OptimizeModelInventoryStatus -Id ([string]$item.id) -Status 'skipped' -Reason $reason
+                $skipCount++
+                Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'skip' | Out-Null
+                Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'done' | Out-Null
+                Invoke-RotationCheck -item $item -modelStatus $modelStatus -filtered $filtered -rotatedRef ([ref]$rotatedCount) -keptRef ([ref]$keptCount)
+                continue
+            }
+        }
+
         if ($dynamicSkipIds.ContainsKey([string]$item.id)) {
             $reason = $dynamicSkipIds[[string]$item.id]
             Write-Host ("[SKIP] {0,-55} ({1})" -f $item.label, $reason) -ForegroundColor DarkGray
+            Set-OptimizeModelInventoryStatus -Id ([string]$item.id) -Status 'skipped' -Reason ([string]$reason)
             $skipCount++
             Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'skip' | Out-Null
             Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'done' | Out-Null
@@ -2648,9 +2993,10 @@ function Invoke-Bench {
         } elseif ($abandoned.ContainsKey($sweepAbandonmentKey)) {
             $sweepAbandonmentKey
         } else { $null }
-        if ($activeAbandonmentKey) {
+        if ($activeAbandonmentKey -and -not ([string]$item.conditional_kind -eq 'kv_rescue')) {
             $reason = $abandoned[$activeAbandonmentKey]
             Write-Host ("[SKIP] {0,-55} ({1})" -f $item.label, $reason) -ForegroundColor DarkYellow
+            Set-OptimizeModelInventoryStatus -Id ([string]$item.id) -Status 'skipped' -Reason ([string]$reason)
             $skipCount++
             Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'skip' | Out-Null
             Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'done' | Out-Null
@@ -2685,9 +3031,11 @@ function Invoke-Bench {
             } else {
                 $r = Invoke-OneBench -item $item -cfg $cfg
             }
+            $r = Add-OptimizeModelContractToResult -Item $item -Result $r
             $failure = Get-RuntimeFailureFromResult -result $r
             $choice = if ($failure) { Resolve-RetryExhaustedChoice -item $item -failure $failure } else { 'skip' }
             if ($choice -eq 'abort') {
+                Set-OptimizeModelInventoryStatus -Id ([string]$item.id) -Status 'failed' -Reason ([string]$failure.evidence)
                 throw ("Benchmark aborted after retries were exhausted for '{0}': {1}" -f $item.label, $failure.evidence)
             }
             if ($choice -eq 'retry') {
@@ -2696,6 +3044,12 @@ function Invoke-Bench {
             }
             break
         } while ($true)
+        Set-OptimizeModelInventoryStatus -Id ([string]$item.id) `
+            -Status $(if ($r.ok) { 'observed' } else { 'failed' }) `
+            -Reason $(if ($r.ok) { '' } elseif ($r.failure -and $r.failure.evidence) { [string]$r.failure.evidence } else { [string]$r.error })
+        if ($item.benchmark_scope -eq 'optimize-model' -and $itemWorkloadKind -eq 'baseline') {
+            $optimizeBaselineReady[[string]$item.run_config_id] = [bool]$r.ok
+        }
         if ($r.ok) {
             $okCount++
             Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'ok' | Out-Null
@@ -2714,8 +3068,7 @@ function Invoke-Bench {
                             continue
                         }
                         if ($candidate.sweep -ne 'context') { continue }
-                        $candidateCtx = Get-PlanItemContextSize -Item $candidate
-                        if ($candidateCtx -gt 0 -and $candidateCtx -lt $modelMaxCtx) {
+                        if (Test-CanSkipLowerContextCandidate -Item $candidate -ModelMaxContext $modelMaxCtx) {
                             $dynamicSkipIds[[string]$candidate.id] = "vanilla already loaded model max context ($modelMaxCtx); lower context anchor skipped in baseline"
                             $lowerSkipped++
                         }
@@ -2740,7 +3093,7 @@ function Invoke-Bench {
                 $descendingPoints = if ($speedSettings -and $speedSettings.descending_points_to_stop) {
                     [int]$speedSettings.descending_points_to_stop
                 } else { 2 }
-                $fullCurve = ($FullSpeedCurve -or ($speedSettings -and $speedSettings.full_curve -eq $true))
+                $fullCurve = ($item.benchmark_scope -eq 'optimize-model' -or $FullSpeedCurve -or ($speedSettings -and $speedSettings.full_curve -eq $true))
                 $speedKey = "$mp|speed|$($item.sweep)"
                 $currentState = if ($speedSweepStates.ContainsKey($speedKey)) { $speedSweepStates[$speedKey] } else { $null }
                 $decision = Update-AdaptiveSpeedSweepState `
@@ -2781,7 +3134,7 @@ function Invoke-Bench {
             $failCount++
             Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'fail' | Out-Null
             $failure = Get-RuntimeFailureFromResult -result $r
-            if ($item.control_kind -eq 'vanilla' -and $item.sweep -eq 'context' -and $supportsQ40Kv -and (Test-KvRescueEligibility -Result $r)) {
+            if ($item.benchmark_scope -ne 'optimize-model' -and $item.control_kind -eq 'vanilla' -and $item.sweep -eq 'context' -and $supportsQ40Kv -and (Test-KvRescueEligibility -Result $r)) {
                 $modelMaxCtx = if ($r.gguf_context_length) { [int]$r.gguf_context_length } elseif ($item.gguf_context_length) { [int]$item.gguf_context_length } else { 0 }
                 if ($modelMaxCtx -gt 0) {
                     $halfCtx = [int]([math]::Max(1024, [math]::Floor($modelMaxCtx / 2)))
@@ -2819,7 +3172,12 @@ function Invoke-Bench {
         }
         Increment-ModelStatusField -Status $modelStatus[$mp] -Name 'done' | Out-Null
 
-        if (-not $item.conditional_kind -and $item.sweep -eq 'context' -and
+        if (-not $item.conditional_kind -and $item.benchmark_scope -eq 'optimize-model') {
+            Update-OptimizeKvRescueEligibility `
+                -Item $item -Result $r `
+                -ConditionalEligibility $conditionalEligibility `
+                -PrimarySourceIds $optimizePrimarySourceIds | Out-Null
+        } elseif (-not $item.conditional_kind -and $item.sweep -eq 'context' -and
             (-not $item.workload_kind -or $item.workload_kind -eq 'baseline')) {
             $conditionalEligibility[[string]$item.id] = (Test-KvRescueEligibility -Result $r)
         }
@@ -2830,6 +3188,7 @@ function Invoke-Bench {
                 $message = "{0}: {1}" -f $failure.cause, $failure.evidence
                 switch ([string]$failure.action) {
                     'abort_benchmark' {
+                        Set-OptimizeModelInventoryStatus -Id ([string]$item.id) -Status 'failed' -Reason ([string]$message)
                         throw ("Benchmark cannot continue: {0}" -f $message)
                     }
                     'abandon_model' {

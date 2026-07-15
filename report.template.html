@@ -36,7 +36,7 @@
   td.num { text-align: right; font-family: Consolas, monospace; font-variant-numeric: tabular-nums; }
   .fit-success  { color: var(--c-a); font-weight: 600; }
   .fit-unknown  { color: var(--c-b); font-weight: 600; }
-  .fit-failed_but_running, .fit-failed { color: var(--c-c); font-weight: 600; }
+  .fit-failed { color: var(--c-c); font-weight: 600; }
   .level-low    { color:#60a5fa; font-weight: 600; }
   .level-middle { color:#22c55e; font-weight: 600; }
   .level-high   { color:#f59e0b; font-weight: 600; }
@@ -57,6 +57,14 @@
   .filter-btn:hover { border-color: var(--c-accent); }
   .filter-btn.active { background: var(--c-win-bg); border-color: var(--c-win); color: var(--c-win); font-weight: 600; }
   .filter-desc { color: var(--c-muted); font-size: 11px; margin-left: auto; max-width: 480px; text-align: right; font-style: italic; }
+  .balanced-alternatives { margin: 18px 0; padding: 10px 0 14px; border-top: 1px solid var(--c-border); border-bottom: 1px solid var(--c-border); }
+  .balanced-alternatives[hidden] { display: none; }
+  .balanced-alternatives h2 { margin-top: 0; }
+  .balanced-axis-list { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+  .balanced-axis { white-space: nowrap; }
+  .balanced-axis b { color: var(--c-accent); }
+  .balanced-tradeoffs { margin: 0; padding-left: 18px; color: var(--c-muted); }
+  .balanced-marker { color: var(--c-accent); font-weight: 600; }
 
   /* ----- Models list (collapsible, replaces 'Winners' grid) ----- */
   .models-list { display: flex; flex-direction: column; gap: 4px; }
@@ -290,14 +298,24 @@
     <button class="filter-btn" data-scope="all">All sessions</button>
     <span class="filter-desc" id="scope-desc"></span>
   </div>
-  <div class="filter-bar" id="winner-bar">
-    <span class="label">Winner criterion:</span>
-    <button class="filter-btn" data-filter="speed">Speed</button>
-    <button class="filter-btn" data-filter="efficiency">Efficiency</button>
-    <button class="filter-btn" data-filter="safety">Safety-balanced</button>
-    <button class="filter-btn" data-filter="overall">Overall</button>
-    <span class="filter-desc" id="filter-desc"></span>
+  <div class="filter-bar" id="policy-bar">
+    <span class="label">Recommendation:</span>
+    <strong id="policy-category"></strong>
+    <span id="policy-floor"></span>
+    <span id="policy-status"></span>
+    <span class="filter-desc" id="policy-desc"></span>
   </div>
+  <section class="balanced-alternatives" id="balanced-alternatives" hidden>
+    <div class="section-title">
+      <h2>Balanced alternatives</h2>
+      <span class="meta" id="balanced-alternatives-count"></span>
+    </div>
+    <p class="meta" id="balanced-alternatives-desc"></p>
+    <table>
+      <thead><tr><th>Model and run config</th><th>Absolute measured axes</th><th>Tradeoffs</th></tr></thead>
+      <tbody id="balanced-alternatives-rows"></tbody>
+    </table>
+  </section>
 
   <h2>Memory vs latency</h2>
   <p class="meta">One dot per ok config. <b>Y</b> stays on VRAM while VRAM + observed RAM remains within the GPU capacity; RAM is added only after that boundary is exceeded. <b>X</b> = total prompt + generation time. The dashed line marks dedicated GPU VRAM.</p>
@@ -337,7 +355,7 @@
         <tr><td><code>load_ms</code></td><td>Cold server/model startup until <code>/v1/models</code> is ready.</td><td><code>ready time - process start</code></td><td>Separates one-time model loading cost from request latency.</td></tr>
         <tr><td><code>server_prefill_ms</code> / <code>prompt_tps</code></td><td>Prompt processing on llama-server's internal clock.</td><td><code>prompt_ms</code>; <code>prompt tokens / prompt seconds</code></td><td>Measures real model prefill without HTTP or client buffering.</td></tr>
         <tr><td><code>server_ttft_ms</code></td><td>Server-side time through prefill and first-token decode.</td><td><code>prompt_ms + predicted_ms @ token 1</code></td><td>Canonical model TTFT; available only when the server emits first-token timing.</td></tr>
-        <tr><td><code>tpot_ms</code> / <code>itl_p95_ms</code></td><td>Average and p95 steady-state server inter-token latency.</td><td><code>Î” predicted_ms / Î” predicted_n</code>, excluding token 1</td><td>Exposes decode stalls hidden by average throughput.</td></tr>
+        <tr><td><code>tpot_ms</code> / <code>itl_p95_ms</code></td><td>Average and p95 steady-state server inter-token latency.</td><td><code>delta predicted_ms / delta predicted_n</code>, excluding token 1</td><td>Exposes decode stalls hidden by average throughput.</td></tr>
         <tr><td><code>eval_tps</code></td><td>Decode throughput for generated tokens.</td><td><code>generated tokens / decode seconds</code></td><td>Main sustained generation-speed metric.</td></tr>
         <tr><td><code>gpu_energy_wh</code></td><td>Estimated GPU-board energy used across all measured repetitions of a config.</td><td><code>sum((power[i-1] + power[i]) / 2 * elapsed hours)</code></td><td>Shows the total energy cost of benchmarking, rather than only peak power.</td></tr>
         <tr><td><code>run_duration_ms</code></td><td>Sum of measured wall-clock run durations for a config.</td><td><code>sum(run end - run start)</code></td><td>Makes repeated-run cost and campaign duration auditable across date boundaries.</td></tr>
@@ -348,9 +366,9 @@
         <tr><td><code>e2e_latency_ms</code></td><td>Full client-observed streaming request duration.</td><td><code>last stream frame - request start</code></td><td>Canonical end-to-end latency including delivery.</td></tr>
         <tr><td><code>delivery gap</code></td><td>Interval between consecutive non-empty text deltas received by the client.</td><td><code>current delta arrival - previous delta arrival</code></td><td>Describes delivery smoothness without claiming to be token latency.</td></tr>
         <tr><td><code>VRAM run</code></td><td>Dedicated VRAM attributed to the benchmark after baseline adjustment.</td><td><code>system peak - pre-run baseline</code></td><td>Avoids charging desktop/background VRAM to the model.</td></tr>
-        <tr><td><code>shared peak</code></td><td>Shared/spill GPU memory growth above baseline.</td><td><code>shared peak - shared baseline</code></td><td>Flags WDDM paging and likely PCIe/RAM latency penalties.</td></tr>
-        <tr><td><code>residency</code></td><td>Memory regime inferred from VRAM headroom, shared growth, failures, and workload type.</td><td><code>VRAM budget - observed total VRAM peak</code> plus shared/spill evidence</td><td>Separates healthy VRAM-only, expected mixed/offload, and likely spill cases.</td></tr>
-        <tr><td><code>recommendation</code></td><td>Derived verdict from resource fit, decode usability, degradation, confidence and status.</td><td><code>ordered policy tree: failed → decode usability → degradation → resource_fit</code></td><td>Turns raw measurements into an explainable candidate label without hiding tradeoffs.</td></tr>
+        <tr><td><code>shared peak</code></td><td>GPU-addressable system-memory growth above baseline.</td><td><code>shared peak - shared baseline</code></td><td>Records shared-allocation pressure evidence; it does not prove paging or failure by itself.</td></tr>
+        <tr><td><code>residency</code></td><td>Per-row memory regime inferred from headroom, shared allocation, failures, and workload type.</td><td><code>VRAM budget - observed total VRAM peak</code> plus correlated evidence</td><td>Provides diagnostic context without acting as an autonomous winner veto.</td></tr>
+        <tr><td><code>recommendation</code></td><td>Legacy field containing a diagnostic row assessment.</td><td><code>measured row evidence</code></td><td>Explains one row; it is never the global recommendation and never gates the canonical winner.</td></tr>
         <tr><td><code>RAM Δ</code></td><td>Peak reduction in available system RAM.</td><td><code>available baseline - minimum available</code></td><td>Exposes host-memory pressure and CPU/offload cost.</td></tr>
         <tr><td><code>process RAM</code></td><td>llama-server working set / private bytes when available.</td><td><code>process counters for the llama-server PID</code></td><td>Separates whole-machine RAM pressure from process residency; interpret together with mmap mode.</td></tr>
         <tr><td><code>CPU / GPU %</code></td><td>Average utilization across samples.</td><td><code>sum(sample %) / sample count</code></td><td>Shows whether a run is CPU-bound, GPU-bound, or underutilized.</td></tr>
@@ -359,12 +377,12 @@
   </details>
 
   <div class="section-title">
-    <h2>Models (winners per current filter)</h2>
+    <h2>Models and measured configurations</h2>
     <span class="info-tip" tabindex="0" aria-label="VRAM and WDDM explanation">?
       <span class="tip-panel" role="tooltip">
         <p><b>A. Fully in VRAM:</b> model weights, KV cache and compute buffers fit in GPU memory. This is the clean case; eval tokens/s usually stays stable.</p>
         <p><b>B. Near the cliff:</b> VRAM is almost saturated. Small changes in context, KV type, background apps, or MoE routing can push the run over the edge.</p>
-        <p><b>C. Spill / paging:</b> Windows WDDM starts using shared system RAM. The model may still load, but token/s can drop hard because data crosses CPU/RAM/PCIe instead of staying in VRAM.</p>
+        <p><b>C. Shared allocation:</b> Windows WDDM may expose GPU-addressable system RAM. This is allocation evidence; spill, paging, or unsafe claims require target-workload, allocation-failure, or storage evidence.</p>
         <p><b>Baseline:</b> Baseline is determined empirically by measuring system VRAM before starting the benchmark and before each configuration. Formula: baseline % = VRAM used before run / total VRAM × 100.</p>
         <p><b>Example:</b> 1500 MiB used / 8192 MiB total = 18.3% already used by the system. A warning appears when the configured threshold (for example 5%, 10%, or 15%) is lower than or equal to that percentage.</p>
         <p><b>Run VRAM:</b> The memory charts subtract that baseline from the system-level peak: estimated run VRAM = total peak - baseline. Apps, 3D processes, browsers, overlays, or background work can still change the peak and affect the benchmark.</p>
@@ -373,12 +391,12 @@
       </span>
     </span>
   </div>
-  <p class="meta">Each row shows the model's winning config for the selected filter. Expand a row to see all configs benched for that model; open <b>diagnostics</b> inside a row for the per-config throughput &amp; memory bars. Per-config <code>.bat</code> downloads are generated on the fly; the default <code>bats/</code> directory still holds the engine's safety-first picks.</p>
+  <p class="meta">Rows remain diagnostic per-model views. A unique canonical recommendation is marked as winner and receives a launcher; a measured tradeoff frontier is shown separately as Balanced alternatives and receives no launcher. Expand a row to inspect every measured config.</p>
   <div class="models-list" id="models-list"></div>
 
   <details class="card" id="leaderboard">
-    <summary><b>Complete session leaderboard</b> <span class="meta" id="leaderboard-count"></span></summary>
-    <p class="meta">The winning config for each model under the current filter, compared head to head. Switch the metric with the tabs.</p>
+    <summary><b>Canonical session recommendation</b> <span class="meta" id="leaderboard-count"></span></summary>
+    <p class="meta">The unique global recommended config when one exists, compared on the selected metric. Balanced alternatives remain in their separate tradeoff table. Switch the metric with the tabs.</p>
     <div class="tabs" id="leaderboard-tabs">
       <div class="tab active" data-metric="eval">Eval tokens/s</div>
       <div class="tab" data-metric="prompt">Prompt tokens/s</div>
@@ -389,10 +407,10 @@
     <div class="tab-content"><div id="leaderboard-bars"></div></div>
   </details>
 
-  <h2>Shared memory spillover watchlist</h2>
+  <h2>Shared-memory pressure evidence</h2>
   <p class="meta">Configs where GPU-addressable system memory grew during the run
     (WDDM shared memory on Windows, GTT on AMD/Linux) or where the observed VRAM
-    peak left only a small absolute driver-budget headroom. Confirming that spillover actually
+    peak left only a small absolute driver-budget headroom. Confirming actual paging or degradation
     drops eval speed at the cliff needs the prefill/KV-fill load curves from a
     <b>load-curve</b> or <b>exhaustive</b> run, so this list can be empty on a
     baseline-only campaign.</p>
@@ -411,7 +429,7 @@
         <th class="col-extra">Level <span class="th-help" title="Curated hardware level: low, middle, high, or ultra.">?</span></th>
         <th>Model <span class="th-help" title="Model name grouped in the report winner list.">?</span></th>
         <th>Config <span class="th-help" title="llama-server flags used for this benchmark: context, GPU layers, KV cache, threads, and related settings.">?</span></th>
-        <th>Workload <span class="th-help" title="Baseline configs are winner-eligible. Prefill and KV-fill are diagnostic load curves and never replace the launcher winner.">?</span></th>
+        <th>Workload <span class="th-help" title="A baseline identifies a run config; explicit required prefill/KV-fill evidence determines target eligibility and ranking. Controls remain diagnostic.">?</span></th>
         <th class="num col-extra">TTFT s <span class="th-help" title="Server TTFT when per-token timings are available; otherwise client TTFT or the legacy fallback.">?</span></th>
         <th class="num col-extra">Stream ms <span class="th-help" title="Client time to the first SSE frame, which may contain no generated text. Legacy name: TTFR.">?</span></th>
         <th class="num col-extra">Prompt ms <span class="th-help" title="llama.cpp prompt processing / prefill time for the input prompt.">?</span></th>
@@ -420,14 +438,14 @@
         <th class="num">Eval t/s <span class="th-help" title="Decode throughput for generated tokens. This is the main speed metric used by winner selection.">?</span></th>
         <th class="num col-extra">Eval rel % <span class="th-help" title="Eval throughput normalized within the currently visible rows: (value - visible minimum) / (visible maximum - visible minimum). If all values are equal, every row is treated as 100%.">?</span></th>
         <th class="num">VRAM run <span class="th-help" title="Baseline-adjusted run VRAM: total system peak minus VRAM already used before the run. Hover for baseline and total peak.">?</span></th>
-        <th class="num col-extra">Shared spill <span class="th-help" title="WDDM shared-memory growth is shown only when it exceeds the configured confirmation threshold; smaller positive deltas are treated as counter/background noise.">?</span></th>
+        <th class="num col-extra">Shared alloc <span class="th-help" title="Material shared-memory growth is pressure evidence; it is not autonomous proof of paging, failure, or unsafety.">?</span></th>
         <th class="num col-extra">RAM Δ <span class="th-help" title="Peak system RAM increase observed during the run, in MiB.">?</span></th>
         <th class="num col-extra">CPU % <span class="th-help" title="Average total CPU utilization observed while calibr was polling metrics.">?</span></th>
         <th class="num col-extra">GPU W <span class="th-help" title="Peak GPU power draw observed during the run.">?</span></th>
         <th class="num col-extra">GPU °C <span class="th-help" title="Peak GPU temperature observed during the run.">?</span></th>
         <th class="num col-extra">GPU % <span class="th-help" title="Average GPU utilization observed while calibr was polling metrics.">?</span></th>
         <th class="col-extra">Layers <span class="th-help" title="llama.cpp reported GPU-offloaded layers when available; otherwise the requested --gpu-layers value is shown as req N.">?</span></th>
-        <th>Fit <span class="th-help" title="Whether the run fit cleanly in VRAM, spilled into shared memory, or failed before completion.">?</span></th>
+        <th>Fit <span class="th-help" title="Observed execution state plus the separately identified llama.cpp fit projection when available.">?</span></th>
       </tr></thead>
       <tbody></tbody>
     </table>
@@ -437,11 +455,15 @@
 </div>
 <script>
 const DATA = %%DATA%%;
-const WINNERS = %%WINNERS%%;  // engine's safety-first picks; used for the static bats/ links
+const WINNERS = %%WINNERS%%;  // canonical TypeScript policy launcher, empty on no-winner
 const CFG = %%CFG%%;
+const POLICY_DECISION = %%POLICY%%;
 const baselineWarningPct = Number.isFinite(+CFG?.preferences?.vram_usage_warning_pct)
   ? Math.max(0, Math.min(100, +CFG.preferences.vram_usage_warning_pct))
   : 10;
+const sharedMaterialMib = Number.isFinite(+CFG?.wddm_detection?.shared_delta_confirm_mib)
+  ? Math.max(0, +CFG.wddm_detection.shared_delta_confirm_mib)
+  : 500;
 
 // ===========================================================================
 // Hardware header + overall stats (unchanged from v1.1)
@@ -550,307 +572,115 @@ function describeScope(data, scope) {
   return `${slice.length} configs from session started ${tsHuman} on llama-server ${ver}. Toggle "all sessions" to include older runs.`;
 }
 
-// ===========================================================================
-// SCORERS — winner-picking strategies.
-//
-// Each scorer returns a number (higher = better). Configs that "disqualify"
-// under a scorer return -Infinity so they drop out of the winner pool. The
-// 'overall' scorer normalizes against global anchors so its weights are
-// comparable across runs of very different hardware.
-// ===========================================================================
-// BEGIN GENERATED WINNER POLICY - source: cli/src/winnerPolicy.ts
-const DEFAULT_CONFIRM_MIB = 500;
-const DEFAULT_TIE_BAND_PCT = 0.05;
-const CONFIRM_MIB = (CFG.wddm_detection && CFG.wddm_detection.shared_delta_confirm_mib)
-  ? +CFG.wddm_detection.shared_delta_confirm_mib : DEFAULT_CONFIRM_MIB;
+// BEGIN GENERATED WINNER POLICY - precomputed TypeScript decision
+function latestReportSession(rows) {
+  const startedAt = rows
+    .filter(row => row && row.bench_session_started_at)
+    .map(row => String(row.bench_session_started_at))
+    .sort((left, right) => right.localeCompare(left))[0];
+  if (!startedAt) return null;
 
-function finiteNumber(value, fallback = 0) {
-    return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  const latestRows = rows.filter(row => row && String(row.bench_session_started_at || '') === startedAt);
+  const ids = latestRows
+    .map(row => row.bench_session_id ? String(row.bench_session_id) : '')
+    .filter(Boolean);
+  const uniqueIds = [...new Set(ids)];
+  return {
+    bench_session_id: ids.length === latestRows.length && uniqueIds.length === 1 ? uniqueIds[0] : null,
+    bench_session_started_at: startedAt,
+  };
 }
 
-function ctxValue(result) {
-    if (result.ctx_size !== null && result.ctx_size !== undefined)
-        return finiteNumber(result.ctx_size);
-    const match = String(result.extra_args ?? "").match(/--ctx-size\s+(\d+)/);
-    return match ? Number(match[1]) : 0;
+function effectivePolicyDecision() {
+  const decision = POLICY_DECISION || {};
+  const persisted = decision.session || {};
+  if (!persisted.bench_session_id || !persisted.bench_session_started_at) {
+    return { ...decision, status: 'no-winner', reason: 'recommendation_session_provenance_missing', winner: null };
+  }
+  if (persisted.selection_mode === 'guided-inventory') {
+    const exact = DATA.some(row =>
+      String(row.bench_session_id || '') === String(persisted.bench_session_id)
+      && String(row.bench_session_started_at || '') === String(persisted.bench_session_started_at));
+    return exact
+      ? decision
+      : { ...decision, status: 'no-winner', reason: 'recommendation_session_mismatch', winner: null };
+  }
+  const latest = latestReportSession(DATA);
+  if (!latest || !latest.bench_session_id || !latest.bench_session_started_at) {
+    return { ...decision, status: 'no-winner', reason: 'latest_session_provenance_missing', winner: null };
+  }
+  if (String(persisted.bench_session_id) !== latest.bench_session_id
+      || String(persisted.bench_session_started_at) !== latest.bench_session_started_at) {
+    return { ...decision, status: 'no-winner', reason: 'recommendation_session_mismatch', winner: null };
+  }
+  return decision;
 }
 
-function kvQualityValue(result) {
-    const args = String(result.extra_args ?? "");
-    const quality = (kv) => {
-        const normalized = kv.toLowerCase();
-        const numMatch = normalized.match(/^q(\d+)(?:_(\d+))?/);
-        if (numMatch)
-            return Number(numMatch[1]) * 10 + Number(numMatch[2] ?? 0);
-        if (normalized === "f16" || normalized === "bf16")
-            return 160;
-        if (normalized === "f32")
-            return 320;
-        return 0;
-    };
-    const k = quality(args.match(/--cache-type-k\s+(\S+)/)?.[1] ?? "");
-    const v = quality(args.match(/--cache-type-v\s+(\S+)/)?.[1] ?? "");
-    if (k > 0 && v > 0)
-        return 0.6 * k + 0.4 * v;
-    return Math.max(k, v);
-}
-
-function isSafe(result, confirmMib = DEFAULT_CONFIRM_MIB) {
-    const kvPressure = String(result.kv_pressure ?? "").trim().toLowerCase();
-    if (kvPressure === "allocation-failed" || kvPressure === "expected-oom" || kvPressure === "paging-correlated") {
-        return false;
-    }
-    if (result.sweep === "moe-cpu" && result.fit_status_source !== "llama.cpp")
-        return true;
-    if (result.fit_status === "failed_but_running")
-        return false;
-    return finiteNumber(result.shared_peak_mib) <= confirmMib;
-}
-
-function rowRole(result) {
-    const fairTarget = typeof result.fair_control_target_id === "string" ? result.fair_control_target_id.trim() : "";
-    const explicit = typeof result.row_role === "string" ? result.row_role : "";
-    // fair_control requires a declared target candidate; undeclared matched rows
-    // (including legacy rows that predate the target field) are diagnostics.
-    if (explicit === "fair_control")
-        return fairTarget ? "fair_control" : "diagnostic";
-    if (explicit === "candidate" || explicit === "raw_control" || explicit === "diagnostic") {
-        return explicit;
-    }
-    if (result.control_kind === "vanilla")
-        return "raw_control";
-    if (result.control_kind === "vanilla-matched")
-        return fairTarget ? "fair_control" : "diagnostic";
-    if (result.control_kind === "vanilla-adjacent" || result.control_kind)
-        return "diagnostic";
-    if (result.workload_kind && result.workload_kind !== "baseline")
-        return "diagnostic";
-    return "candidate";
-}
-
-function isWinnerEligible(result) {
-    return rowRole(result) === "candidate";
-}
-
-function measurementConfidence(result) {
-    return typeof result.measurement_confidence === "string"
-        ? result.measurement_confidence.trim().toLowerCase()
-        : "";
-}
-
-function decodeUsability(result) {
-    return typeof result.decode_usability === "string"
-        ? result.decode_usability.trim().toLowerCase()
-        : "";
-}
-
-function isUsabilityWinnerEligible(result) {
-    const usability = decodeUsability(result);
-    return usability === ""
-        || usability === "slow"
-        || usability === "chat"
-        || usability === "fast-chat"
-        || usability === "coding-agent"
-        || usability === "ultra-fast";
-}
-
-function isKvWinnerEligible(result) {
-    const pressure = String(result.kv_pressure ?? "").trim().toLowerCase();
-    return pressure !== "allocation-failed"
-        && pressure !== "expected-oom"
-        && pressure !== "paging-correlated";
-}
-
-function isNormalWinnerEligible(result) {
-    if (!isWinnerEligible(result))
-        return false;
-    if (!isUsabilityWinnerEligible(result))
-        return false;
-    if (!isKvWinnerEligible(result))
-        return false;
-    const confidence = measurementConfidence(result);
-    return confidence === "" || confidence === "reliable" || confidence === "noisy";
-}
-
-function isLimitedWinnerFallbackEligible(result) {
-    return isWinnerEligible(result)
-        && isUsabilityWinnerEligible(result)
-        && isKvWinnerEligible(result)
-        && measurementConfidence(result) === "limited";
-}
-
-function kvStabilityRank(result) {
-    const pressure = String(result.kv_pressure ?? "").trim().toLowerCase();
-    switch (pressure) {
-        case "":
-        case "low":
-            return 4;
-        case "not-measured":
-            return 3;
-        case "ram-pressure":
-            return 2;
-        case "paging-correlated":
-        case "expected-oom":
-            return 1;
-        case "allocation-failed":
-            return 0;
-        default:
-            return 3;
-    }
-}
-
-function computeAnchors(results) {
-    const ok = results.filter((r) => r.ok && isNormalWinnerEligible(r));
-    const evalMax = Math.max(1, ...ok.map((r) => finiteNumber(r.eval_tps)));
-    const effs = ok
-        .filter((r) => finiteNumber(r.gpu_power_peak_w) > 0)
-        .map((r) => finiteNumber(r.eval_tps) / finiteNumber(r.gpu_power_peak_w));
-    const effMax = effs.length > 0 ? Math.max(1, ...effs) : 1;
-    return { evalMax, effMax };
-}
-
-function winnerScore(result, profile, options = {}) {
-    const evalTps = finiteNumber(result.eval_tps);
-    const power = finiteNumber(result.gpu_power_peak_w);
-    const anchors = options.anchors ?? { evalMax: 1, effMax: 1 };
-    switch (profile) {
-        case "speed":
-            return evalTps;
-        case "efficiency":
-            return power > 0 ? evalTps / power : -Infinity;
-        case "safety":
-            return evalTps;
-        case "overall": {
-            const speedPart = evalTps / Math.max(1, anchors.evalMax);
-            const safetyPart = isSafe(result, options.confirmMib ?? DEFAULT_CONFIRM_MIB) ? 1 : 0;
-            const efficiencyPart = power > 0
-                ? (evalTps / power) / Math.max(1, anchors.effMax)
-                : 0;
-            return 0.5 * speedPart + 0.3 * safetyPart + 0.2 * efficiencyPart;
-        }
-    }
-}
-
-function lowerMemoryTieBreak(candidate, current) {
-    const candidateShared = finiteNumber(candidate.shared_peak_mib);
-    const currentShared = finiteNumber(current.shared_peak_mib);
-    if (candidateShared !== currentShared)
-        return candidateShared < currentShared;
-    const candidateVram = finiteNumber(candidate.vram_peak_mib, Number.MAX_SAFE_INTEGER);
-    const currentVram = finiteNumber(current.vram_peak_mib, Number.MAX_SAFE_INTEGER);
-    if (candidateVram !== currentVram)
-        return candidateVram < currentVram;
-    return finiteNumber(candidate.eval_tps, -1) > finiteNumber(current.eval_tps, -1);
-}
-
-function isBetterWinner(candidate, current, profile, options = {}) {
-    if (!current)
-        return true;
-    if (profile !== "safety") {
-        return winnerScore(candidate, profile, options) > winnerScore(current, profile, options);
-    }
-    const confirmMib = options.confirmMib ?? DEFAULT_CONFIRM_MIB;
-    const candidateSafe = isSafe(candidate, confirmMib);
-    const currentSafe = isSafe(current, confirmMib);
-    if (candidateSafe !== currentSafe)
-        return candidateSafe;
-    const candidateEval = finiteNumber(candidate.eval_tps, -1);
-    const currentEval = finiteNumber(current.eval_tps, -1);
-    const bestEval = Math.max(candidateEval, currentEval);
-    const tieBandPct = options.tieBandPct ?? DEFAULT_TIE_BAND_PCT;
-    if (bestEval > 0 && Math.abs(candidateEval - currentEval) / bestEval > tieBandPct) {
-        return candidateEval > currentEval;
-    }
-    const candidateKv = kvQualityValue(candidate);
-    const currentKv = kvQualityValue(current);
-    if (candidateKv !== currentKv)
-        return candidateKv > currentKv;
-    const candidateKvStability = kvStabilityRank(candidate);
-    const currentKvStability = kvStabilityRank(current);
-    if (candidateKvStability !== currentKvStability)
-        return candidateKvStability > currentKvStability;
-    const candidateCtx = ctxValue(candidate);
-    const currentCtx = ctxValue(current);
-    if (candidateCtx !== currentCtx)
-        return candidateCtx > currentCtx;
-    return lowerMemoryTieBreak(candidate, current);
-}
-
-function groupWinners(results, profile, options = {}) {
-    const byModel = {};
-    const normalFallbacks = {};
-    const limitedByModel = {};
-    const limitedFallbacks = {};
-    for (const result of results) {
-        if (!result.ok || !isWinnerEligible(result))
-            continue;
-        const model = String(result.model ?? result.id ?? "");
-        if (!model)
-            continue;
-        const normalEligible = isNormalWinnerEligible(result);
-        const limitedEligible = isLimitedWinnerFallbackEligible(result);
-        if (!normalEligible && !limitedEligible)
-            continue;
-        const score = winnerScore(result, profile, options);
-        if (normalEligible && score > -Infinity && isBetterWinner(result, byModel[model], profile, options)) {
-            byModel[model] = { ...result, _score: score };
-        }
-        else if (limitedEligible && score > -Infinity && isBetterWinner(result, limitedByModel[model], profile, options)) {
-            limitedByModel[model] = { ...result, _score: score };
-        }
-        const speedScore = winnerScore(result, "speed", options);
-        if (normalEligible && isBetterWinner(result, normalFallbacks[model], "speed", options)) {
-            normalFallbacks[model] = { ...result, _score: speedScore };
-        }
-        else if (limitedEligible && isBetterWinner(result, limitedFallbacks[model], "speed", options)) {
-            limitedFallbacks[model] = { ...result, _score: speedScore };
-        }
-    }
-    for (const [model, fallback] of Object.entries(normalFallbacks)) {
-        if (!byModel[model])
-            byModel[model] = { ...fallback, _fallback: true };
-    }
-    for (const [model, fallback] of Object.entries(limitedByModel)) {
-        if (!byModel[model])
-            byModel[model] = { ...fallback, _fallback: true };
-    }
-    for (const [model, fallback] of Object.entries(limitedFallbacks)) {
-        if (!byModel[model])
-            byModel[model] = { ...fallback, _fallback: true };
-    }
-    return byModel;
-}
-
-const SCORERS = {
-  speed: {
-    label: 'Speed',
-    desc: 'Raw highest eval tokens/s. Ignores power, WDDM paging, and near-tie context preference.',
-    score: d => winnerScore(d, 'speed', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
-  },
-  efficiency: {
-    label: 'Efficiency',
-    desc: 'Tokens per watt. Best perf/W (requires GPU power data).',
-    score: d => winnerScore(d, 'efficiency', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
-  },
-  safety: {
-    label: 'Safety-balanced',
-    desc: 'Safe configs first; within 5% eval speed, prefer better KV cache quality, then cleaner KV pressure, then larger context, then lower shared/VRAM use.',
-    score: d => winnerScore(d, 'safety', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
-  },
-  overall: {
-    label: 'Overall',
-    desc: 'Weighted: 50% speed + 30% safety (no paging) + 20% efficiency. Normalized against the run\'s best of each.',
-    score: d => winnerScore(d, 'overall', { confirmMib: CONFIRM_MIB, anchors: ANCHORS }),
-  },
-};
-
-function computeWinners(filter) {
-  return groupWinners(VIEW, filter, { confirmMib: CONFIRM_MIB, anchors: ANCHORS });
+function computeWinners() {
+  const decision = effectivePolicyDecision();
+  if (decision.status !== 'winner' || !decision.winner) return {};
+  const baseline = decision.winner.candidate && decision.winner.candidate.baseline;
+  if (!baseline || !baseline.model || !VIEW.some(row => row.id === baseline.id)) return {};
+  return { [baseline.model]: { ...baseline, _policyDecision: decision.winner } };
 }
 // END GENERATED WINNER POLICY
 
-// Lookup helper for the engine's pre-generated .bat (one per model, safety-
-// first winner). Returns the WINNERS entry by model name, or null.
+function balancedAlternatives(decision) {
+  if (!decision || decision.category !== 'best-balanced-config' || !Array.isArray(decision.balancedFrontier)) return [];
+  if (decision.reason === 'recommendation_session_mismatch'
+      || decision.reason === 'recommendation_session_provenance_missing'
+      || decision.reason === 'latest_session_provenance_missing') return [];
+  return decision.balancedFrontier.length > 1
+    ? decision.balancedFrontier.filter(item => item && item.candidate)
+    : [];
+}
+
+const BALANCED_AXIS_LABELS = {
+  targetEvalTps: 'eval',
+  targetPreparationMs: 'preparation',
+  attributableVramMib: 'VRAM',
+  ramUsedPeakMib: 'RAM',
+  sharedClass: 'shared class',
+};
+
+function balancedAxisNames(axisIds) {
+  return (Array.isArray(axisIds) ? axisIds : [])
+    .map(axis => BALANCED_AXIS_LABELS[axis] || axis)
+    .join(', ');
+}
+
+function balancedAxesHtml(alternative) {
+  const axes = alternative && alternative.balancedAxes;
+  if (!axes) return '<span class="meta">Absolute axes unavailable.</span>';
+  const prep = axes.targetPreparationSource === 'kv_fill_ms' ? 'KV fill' : 'prefill';
+  const entries = [
+    ['Target eval', Number.isFinite(+axes.targetEvalTps) ? (+axes.targetEvalTps).toFixed(2) + ' tokens/s' : '-'],
+    [prep, Number.isFinite(+axes.targetPreparationMs) ? Math.round(+axes.targetPreparationMs) + ' ms (' + escapeHtml(axes.targetPreparationSource || '') + ')' : '-'],
+    ['Attributable VRAM', Number.isFinite(+axes.attributableVramMib) ? Math.round(+axes.attributableVramMib) + ' MiB (' + escapeHtml(axes.attributableVramSource || '') + ')' : '-'],
+    ['RAM peak', Number.isFinite(+axes.ramUsedPeakMib) ? Math.round(+axes.ramUsedPeakMib) + ' MiB' : '-'],
+    ['Shared peak', Number.isFinite(+axes.sharedPeakMib) ? Math.round(+axes.sharedPeakMib) + ' MiB (' + escapeHtml(axes.sharedClass || '') + ')' : '-'],
+  ];
+  return '<div class="balanced-axis-list">' + entries.map(([label, value]) =>
+    '<span class="balanced-axis"><b>' + label + ':</b> ' + value + '</span>'
+  ).join('') + '</div>';
+}
+
+function balancedTradeoffsHtml(alternative) {
+  const tradeoffs = alternative && Array.isArray(alternative.tradeoffs) ? alternative.tradeoffs : [];
+  if (!tradeoffs.length) return '<span class="meta">Pairwise tradeoff evidence unavailable.</span>';
+  return '<ul class="balanced-tradeoffs">' + tradeoffs.map(tradeoff => {
+    const parts = [];
+    const better = balancedAxisNames(tradeoff.betterOn);
+    const worse = balancedAxisNames(tradeoff.worseOn);
+    const equal = balancedAxisNames(tradeoff.equalOn);
+    if (better) parts.push('better: ' + escapeHtml(better));
+    if (worse) parts.push('worse: ' + escapeHtml(worse));
+    if (equal) parts.push('equal: ' + escapeHtml(equal));
+    return '<li>vs <code>' + escapeHtml(tradeoff.againstRunConfigId || 'unknown') + '</code>: ' + parts.join('; ') + '</li>';
+  }).join('') + '</ul>';
+}
+
+// Lookup helper for the one engine-generated canonical launcher.
 const WINNERS_BY_MODEL = (() => {
   const out = {};
   (WINNERS || []).forEach(w => { out[w.model] = w; });
@@ -862,7 +692,6 @@ const WINNERS_BY_MODEL = (() => {
 // ===========================================================================
 const STATE = {
   scope:   'latest',
-  filter:  'safety',
   bars:    'eval',
   levelTab: 'all',
   adjustScatterBaseline: true,
@@ -883,21 +712,21 @@ function lvlColor(level) {
 }
 
 // View of DATA after the data-scope filter. All renderers operate on this
-// (not DATA) so latest-session view shows a clean slice. Recomputed at the
-// top of rerender(); ANCHORS recomputes alongside it.
+// (not DATA) so latest-session view shows a clean slice.
 let VIEW = DATA;
-let ANCHORS = computeAnchors(DATA);
 let currentWinners = {};
+let currentBalancedAlternatives = [];
 const isWinnerId = id => Object.values(currentWinners).some(w => w.id === id);
 
 function rerender() {
   VIEW = filterByScope(DATA, STATE.scope);
-  ANCHORS = computeAnchors(VIEW);
-  currentWinners = computeWinners(STATE.filter);
+  currentBalancedAlternatives = balancedAlternatives(effectivePolicyDecision());
+  currentWinners = currentBalancedAlternatives.length > 1 ? {} : computeWinners();
   renderScopeBar();
   renderHardwareHeader();
   renderOverallStats();
-  renderFilterBar();
+  renderPolicyBar();
+  renderBalancedAlternatives();
   renderScatter();
   renderTimeline();
   renderModelsList();
@@ -908,72 +737,94 @@ function rerender() {
 }
 
 // ===========================================================================
-// Filter bar
+// Canonical policy decision
 // ===========================================================================
-const winnerBar = document.getElementById('winner-bar');
-function renderFilterBar() {
-  winnerBar.querySelectorAll('.filter-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.filter === STATE.filter);
-  });
-  document.getElementById('filter-desc').textContent = SCORERS[STATE.filter].desc;
-}
-winnerBar.querySelectorAll('.filter-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    STATE.filter = btn.dataset.filter;
-    rerender();
-  });
-});
-
-// ===========================================================================
-// Client-side .bat generation. Constructs the .bat the engine would have
-// written for THIS config and triggers a browser download. Works for any
-// config, not just the safety-first winner the engine pre-generated.
-// ===========================================================================
-function generateBatText(d) {
-  const lines = [
-    '@echo off',
-    'REM Auto-generated by calibr report (client-side)',
-    'REM Model: ' + d.model + '   Config: ' + d.label,
-    'REM Bench: ' + (+d.eval_tps).toFixed(1) + ' t/s eval, ' + d.vram_peak_mib + ' MiB VRAM peak, level ' + lvl(d),
-    '',
-    '"' + CFG.llama_server_exe + '" ^',
-    '    -m "' + d.model_path + '" ^',
-  ];
-  if (d.mmproj_path) lines.push('    --mmproj "' + d.mmproj_path + '" ^');
-  // Split extra_args into "--flag" or "--flag value" tokens. Same regex
-  // shape as Invoke-Report's PS-side split so the result matches.
-  const pairs = (d.extra_args || '').match(/--\S+(?:\s+(?:"[^"]*"|[^-\s]\S*))?/g) || [];
-  for (const p of pairs) lines.push('    ' + p.trim() + ' ^');
-  lines.push('    --metrics');
-  return lines.join('\r\n');
-}
-
-function downloadBat(d) {
-  const text = generateBatText(d);
-  const safe = (d.model + '__' + d.label).replace(/[^\w.-]/g, '_') + '.bat';
-  const blob = new Blob([text], { type: 'application/octet-stream' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = safe;
-  document.body.appendChild(a); a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+function renderPolicyBar() {
+  const decision = effectivePolicyDecision();
+  const alternatives = balancedAlternatives(decision);
+  const constraints = decision.constraints || {};
+  const profile = constraints.evalFloorProfile || 'not selected';
+  const floor = Number.isFinite(+constraints.evalFloorTps)
+    ? profile + ' (eval ' + (profile === 'crawl' ? '> ' : '>= ') + constraints.evalFloorTps + ' tokens/s)'
+    : profile;
+  const notEvaluated = decision.status === 'not-evaluated' || decision.reason === 'recommendation_not_requested';
+  document.getElementById('policy-category').textContent = notEvaluated ? 'not applicable' : decision.category || 'not selected';
+  document.getElementById('policy-floor').textContent = notEvaluated ? 'not applicable' : floor;
+  const layer2 = decision.category === 'best-balanced-model'
+    && decision.grouping === 'capability-class'
+    && Array.isArray(decision.groups);
+  if (layer2) {
+    document.getElementById('policy-status').textContent =
+      decision.groups.length + ' capability group' + (decision.groups.length === 1 ? '' : 's') + ' in Report V2';
+    document.getElementById('policy-desc').textContent =
+      'This campaign contains independent model decisions by capability class. Open Report V2 for winners and Pareto alternatives; this legacy report does not reduce them to a global winner.';
+    return;
+  }
+  document.getElementById('policy-status').textContent =
+    alternatives.length > 1
+      ? alternatives.length + ' balanced alternatives'
+      : decision.status === 'winner' ? 'winner' : notEvaluated ? 'not evaluated' : 'no-winner';
+  const errors = Array.isArray(decision.constraintErrors) ? decision.constraintErrors : [];
+  document.getElementById('policy-desc').textContent =
+    notEvaluated
+      ? 'This diagnostic benchmark recorded measurements only; no recommendation policy was requested or evaluated.'
+      : decision.reason === 'incomplete_balanced_evidence'
+      ? 'Best-balanced evidence is incomplete; no unique recommendation or launcher was selected.'
+        : decision.reason === 'ambiguous_balanced_tradeoff'
+          ? 'The measured Pareto frontier contains distinct tradeoffs; alternatives are shown without inventing a unique recommendation or launcher.'
+      : decision.reason === 'incomplete_candidate_coverage'
+        ? 'Required target evidence is missing for at least one structurally eligible placement; no launcher was selected.'
+        : decision.reason === 'ambiguous_top_candidates'
+          ? 'The top candidates are indistinguishable under the selected category; no cross-model tie-break was invented.'
+          : decision.reason === 'recommendation_session_mismatch'
+            ? 'Persisted recommendation belongs to a different benchmark session and was rejected.'
+            : decision.reason === 'recommendation_session_provenance_missing' || decision.reason === 'latest_session_provenance_missing'
+              ? 'Recommendation session provenance is incomplete; no launcher is shown.'
+      : errors.length > 0
+        ? 'Missing or invalid constraints: ' + errors.join(', ') + '.'
+        : decision.status === 'winner'
+          ? 'Selected from measured target evidence by the canonical TypeScript policy.'
+          : 'No eligible candidate satisfied the selected constraints and required target evidence.';
 }
 
-// Delegated click handler for the dynamic '↓ bat' links sprinkled in the
-// models list and the per-config sub-tables. Each carries its config id in
-// data-cfg-id.
-document.addEventListener('click', e => {
-  const link = e.target.closest('[data-cfg-id]');
-  if (!link) return;
-  e.preventDefault();
-  const d = DATA.find(x => x.id === link.dataset.cfgId);
-  if (d) downloadBat(d);
-});
+function renderBalancedAlternatives() {
+  const section = document.getElementById('balanced-alternatives');
+  const count = document.getElementById('balanced-alternatives-count');
+  const desc = document.getElementById('balanced-alternatives-desc');
+  const rows = document.getElementById('balanced-alternatives-rows');
+  if (!section || !count || !desc || !rows) return;
+  const alternatives = currentBalancedAlternatives;
+  section.hidden = alternatives.length <= 1;
+  if (alternatives.length <= 1) {
+    count.textContent = '';
+    desc.textContent = '';
+    rows.innerHTML = '';
+    return;
+  }
+  const decision = effectivePolicyDecision();
+  count.textContent = alternatives.length + ' non-dominated configs';
+  desc.textContent = decision.reason === 'incomplete_balanced_evidence'
+    ? 'The available measurements do not support a complete unique recommendation. Absolute observed axes are retained for audit.'
+    : 'Each config is better on at least one measured absolute axis and worse on another. None is labelled as the unique winner, and no launcher is emitted.';
+  rows.innerHTML = alternatives.map(alternative => {
+    const candidate = alternative.candidate || {};
+    const baseline = candidate.baseline || {};
+    const model = candidate.model || baseline.model || 'unknown model';
+    const runConfigId = candidate.runConfigId || baseline.id || 'unknown config';
+    const label = baseline.label && baseline.label !== runConfigId
+      ? '<div class="meta">' + escapeHtml(baseline.label) + '</div>'
+      : '';
+    return '<tr>' +
+      '<td><b>' + escapeHtml(model) + '</b><br><code>' + escapeHtml(runConfigId) + '</code>' + label + '</td>' +
+      '<td>' + balancedAxesHtml(alternative) + '</td>' +
+      '<td>' + balancedTradeoffsHtml(alternative) + '</td>' +
+      '</tr>';
+  }).join('');
+}
 
 // Click a config row in the lean drilldown table to re-target the comparison
-// radar at that config (vanilla stays the reference). The bat link inside the
-// row keeps its own handler above, so guard against it here.
+// radar at that config (vanilla stays the reference). The canonical launcher
+// link keeps its normal navigation, so guard against it here.
 document.addEventListener('click', e => {
   if (e.target.closest('.bat-link')) return;
   const row = e.target.closest('tr.cfg-row[data-select-cfg]');
@@ -1043,9 +894,6 @@ function winnerSummary(w, configs) {
   if (+w.gpu_temp_peak_c > 0) {
     parts.push('<span class="winner-stat">' + w.gpu_temp_peak_c + '°C</span>');
   }
-  if (w._fallback) {
-    parts.push('<span class="winner-stat meta" title="No config of this model qualifies for the selected filter; speed winner shown instead.">(speed fallback)</span>');
-  }
   const claim = vanillaClaim(w, configs);
   if (claim) parts.push(claim);
   return parts.join(' · ');
@@ -1060,6 +908,18 @@ function winnerSummary(w, configs) {
 
 // A config is a real, pickable candidate (not a control, not a diagnostic
 // workload row). These are what the lean drilldown table and the radar use.
+function rowRole(c) {
+  const explicit = c && c.row_role;
+  const fairTarget = c && typeof c.fair_control_target_id === 'string'
+    ? c.fair_control_target_id.trim()
+    : '';
+  if (explicit === 'fair_control') return fairTarget ? 'fair_control' : 'diagnostic';
+  if (explicit === 'candidate' || explicit === 'raw_control' || explicit === 'diagnostic') return explicit;
+  if (c && c.control_kind === 'vanilla') return 'raw_control';
+  if (c && c.control_kind === 'vanilla-matched') return fairTarget ? 'fair_control' : 'diagnostic';
+  if (c && (c.control_kind || (c.workload_kind && c.workload_kind !== 'baseline'))) return 'diagnostic';
+  return 'candidate';
+}
 function isRealConfig(c) {
   return rowRole(c) === 'candidate';
 }
@@ -1351,30 +1211,44 @@ function renderModelsList() {
   for (const d of VIEW) {
     (byModel[d.model] = byModel[d.model] || []).push(d);
   }
-  // Sort models by their winner's score descending (so the "best" models
-  // float to the top of the list). Models with no winner sink to the bottom.
+  // Put the one globally recommended model first, then order remaining
+  // diagnostic model views by their best successful measured eval.
   const sortedModels = Object.keys(byModel).sort((a, b) => {
     const wa = currentWinners[a], wb = currentWinners[b];
-    if (!wa) return 1;
-    if (!wb) return -1;
-    return (wb._score || 0) - (wa._score || 0);
+    if (Boolean(wa) !== Boolean(wb)) return wa ? -1 : 1;
+    const aa = currentBalancedAlternatives.some(item =>
+      (item.candidate && (item.candidate.model || (item.candidate.baseline && item.candidate.baseline.model))) === a);
+    const ab = currentBalancedAlternatives.some(item =>
+      (item.candidate && (item.candidate.model || (item.candidate.baseline && item.candidate.baseline.model))) === b);
+    if (aa !== ab) return aa ? -1 : 1;
+    const best = model => Math.max(-Infinity, ...byModel[model].filter(row => row.ok).map(row => +row.eval_tps || 0));
+    return best(b) - best(a);
   });
 
   el.innerHTML = '';
   for (const model of sortedModels) {
     const configs = byModel[model].slice().sort((a, b) => (+b.eval_tps || 0) - (+a.eval_tps || 0));
     const w = currentWinners[model];
+    const modelAlternatives = currentBalancedAlternatives.filter(item =>
+      (item.candidate && (item.candidate.model || (item.candidate.baseline && item.candidate.baseline.model))) === model);
+    const hasSuccessfulConfig = configs.some(config => config.ok);
 
-    const allFailed = !w;
+    const allFailed = !hasSuccessfulConfig;
     const summaryHtml = w
       ? '<span class="model-name">' + escapeHtml(model) + '</span>' +
         '<span class="winner-summary">' + winnerSummary(w, configs) + '</span>' +
         '<span class="winner-actions">' +
-          (WINNERS_BY_MODEL[model] ? '<a class="bat-link" href="bats/' + WINNERS_BY_MODEL[model].bat + '" title="Pre-generated by the engine (safety-first pick)">default bat</a>' : '') +
-          ' <a class="bat-link" href="#" data-cfg-id="' + w.id + '" title="Generate a .bat for this exact config (client-side)">&darr; bat</a>' +
+          (WINNERS_BY_MODEL[model] ? '<a class="bat-link" href="bats/' + WINNERS_BY_MODEL[model].bat + '" title="Canonical policy launcher">recommended launcher</a>' : '') +
         '</span>'
+      : modelAlternatives.length
+        ? '<span class="model-name">' + escapeHtml(model) + '</span>' +
+          '<span class="balanced-marker">Balanced alternative' + (modelAlternatives.length === 1 ? '' : 's') +
+            ' (' + modelAlternatives.length + ' config' + (modelAlternatives.length === 1 ? '' : 's') + ')</span>' +
+          '<span></span>'
       : '<span class="model-name">' + escapeHtml(model) + '</span>' +
-        '<span class="fail-summary">' + noWinnerSummary(configs) + '</span>' +
+        '<span class="' + (allFailed ? 'fail-summary' : 'meta') + '">' +
+          (allFailed ? noWinnerSummary(configs) : configs.filter(config => config.ok).length + ' successful measured config(s) · not the global recommendation') +
+        '</span>' +
         '<span></span>';
 
     // The radar compares vanilla against the selected config (default = winner
@@ -1415,14 +1289,13 @@ function renderModelsList() {
               '<td class="num"><b>' + fmt1(c.eval_tps) + '</b></td>' +
               '<td class="' + fitClass(c) + '">' + fitLabel(c) + '</td>' +
               '<td title="' + escapeHtml(recommendationTitle(c)) + '">' + recommendationLabel(c) + '</td>' +
-              '<td>' + (isRealConfig(c) ? '<a class="bat-link" href="#" data-cfg-id="' + c.id + '">&darr; bat</a>' : '') + '</td>' +
               '</tr>';
     }
     const configsCard =
       '<div class="compare-card compare-configs"><h4>Configs</h4>' +
         '<table><thead><tr>' +
           '<th>Configuration</th><th class="num">Context size</th><th class="num">Key/Value</th>' +
-          '<th class="num">Prompt t/s</th><th class="num">Eval t/s</th><th>Fit</th><th>Recommendation</th><th></th>' +
+          '<th class="num">Prompt t/s</th><th class="num">Eval t/s</th><th>Fit</th><th>Row assessment</th>' +
         '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 
     // Diagnostics audit table: keeps fair controls, ablations, and workload
@@ -1445,7 +1318,7 @@ function renderModelsList() {
       ? '<table><thead><tr>' +
           '<th>Config</th><th>Workload</th><th>Launch profile</th>' +
           '<th class="num">Prompt t/s</th><th class="num">Eval t/s</th>' +
-          '<th class="num">VRAM run</th><th class="num">Shared spill</th><th>Fit</th>' +
+          '<th class="num">VRAM run</th><th class="num">Shared alloc</th><th>Fit</th>' +
         '</tr></thead><tbody>' + diagRows + '</tbody></table>'
       : '';
     // Per-config throughput & memory bars (folded in from the old global
@@ -1464,7 +1337,7 @@ function renderModelsList() {
           summaryHtml +
         '</summary>' +
         '<div class="config-list">' +
-          coldLoadSummary(w || configs[0]) +
+          coldLoadSummary(w || selected || configs[0]) +
           calibrationSummary(configs) +
           comparisonPanel(model, configs, selected, configsCard) +
           diagHtml +
@@ -1501,7 +1374,7 @@ function benchmarkVramUsedMib(d) {
 
 function confirmedSharedMib(d) {
   const shared = Math.max(0, +d.shared_peak_mib || 0);
-  return shared > CONFIRM_MIB ? shared : 0;
+  return shared >= sharedMaterialMib ? shared : 0;
 }
 
 function totalMemoryUsedMib(d) {
@@ -1531,7 +1404,7 @@ function memoryUsageNote(d) {
   return metricChip('total', totalMemoryUsedMib(d) + ' MiB') +
          metricChip('run VRAM', vram + ' MiB') +
          metricChip('RAM', ram + ' MiB') +
-         metricChip('shared spill', shared > 0 ? '+' + shared + ' MiB' : '-');
+         metricChip('shared alloc', shared > 0 ? '+' + shared + ' MiB' : '-');
 }
 
 function vramUsageNote(d) {
@@ -1661,8 +1534,9 @@ function metricBars(configs, m, labelFn) {
     const value = m.valueOf(d);
     const pct = Math.min(100, (value / maxv) * 100);
     const fillStyle = 'width:' + pct + '%;' + (m.grad ? 'background:' + speedGradient(value, m.grad) + ';' : '');
-    const badge = d.wddm_flag_shared_pos ? ' <span class="wddm">[WDDM +' + d.shared_peak_mib + 'MiB]</span>' :
-                  d.vram_flag_low_headroom ? ' <span class="wddm">[VRAM low headroom]</span>' : '';
+    const badge = d.wddm_flag_shared_pos
+      ? ' <span class="wddm">[shared +' + d.shared_peak_mib + 'MiB]</span>'
+      : '';
     const annHtml = m.annotate ? '<div class="ann">' + m.annotate(d) + '</div>' : '';
     const winCls = isWinnerId(d.id) ? ' is-winner' : '';
     return '<div class="bar-row mode-' + m.key + (m.annotate ? ' bar-row-ann' : '') + winCls + '">' +
@@ -1694,18 +1568,28 @@ function modelDiagnosticBars(model, configs) {
     '</div>';
 }
 
-// Global "Complete session leaderboard": one bar per model (its winner under
-// the current filter), compared head to head. Same metric tabs as diagnostics.
+// Global canonical recommendation: zero or one bar from the TypeScript policy.
+// The metric tabs expose the measured dimensions of that selected config.
 function renderLeaderboard() {
   const el = document.getElementById('leaderboard-bars');
   if (!el) return;
   const winners = Object.values(currentWinners).filter(Boolean);
+  const decision = effectivePolicyDecision();
+  const notEvaluated = decision.status === 'not-evaluated' || decision.reason === 'recommendation_not_requested';
   const m = BAR_METRICS.find(x => x.key === STATE.bars) || BAR_METRICS[0];
-  el.innerHTML = winners.length
-    ? metricBars(winners, m, d => '<span class="level-' + lvl(d) + '">[' + lvl(d) + ']</span> ' + escapeHtml(d.model))
-    : '<p class="meta">No winners for the current filter.</p>';
+  el.innerHTML = notEvaluated
+    ? '<p class="meta">Recommendation was not requested for this diagnostic benchmark.</p>'
+    : currentBalancedAlternatives.length > 1
+    ? '<p class="meta">No unique winner: see the Balanced alternatives table for the measured absolute axes and pairwise tradeoffs.</p>'
+    : winners.length
+      ? metricBars(winners, m, d => '<span class="level-' + lvl(d) + '">[' + lvl(d) + ']</span> ' + escapeHtml(d.model))
+      : '<p class="meta">No canonical winner for the current session.</p>';
   const count = document.getElementById('leaderboard-count');
-  if (count) count.textContent = winners.length + ' models · winner each';
+  if (count) count.textContent = notEvaluated
+    ? 'not evaluated'
+    : currentBalancedAlternatives.length > 1
+      ? currentBalancedAlternatives.length + ' balanced alternatives'
+      : winners.length === 1 ? '1 winner' : 'no winner';
 }
 
 // ===========================================================================
@@ -1988,10 +1872,10 @@ timelineRun.addEventListener('change', () => {
 // WDDM watchlist (scope-aware: recomputed per rerender from VIEW)
 // ===========================================================================
 function renderWddmWatchlist() {
-  const flagged = VIEW.filter(d => d.ok && (d.wddm_flag_shared_pos || d.vram_flag_low_headroom));
+  const flagged = VIEW.filter(d => d.ok && d.wddm_flag_shared_pos);
   const wddmEl = document.getElementById('wddm-list');
   if (flagged.length === 0) {
-    wddmEl.innerHTML = '<p class="meta">None. No shared-memory spillover detected in the visible scope.</p>';
+    wddmEl.innerHTML = '<p class="meta">None. No material shared allocation in the visible scope.</p>';
     return;
   }
   let html = '<table><thead><tr><th>ID</th><th>Label</th><th class="num">VRAM</th><th class="num">Shared</th><th class="num">Sat.</th><th class="num">Eval t/s</th></tr></thead><tbody>';
@@ -2020,7 +1904,7 @@ function fitLabel(c) {
       case 'vram-pressure': return 'VRAM pressure';
       case 'shared-allocated': return 'shared allocated';
       case 'spill-risk': return 'might spill at high context';
-      case 'spill-confirmed': return 'spill confirmed';
+      case 'spill-confirmed': return 'correlated spill evidence';
       case 'mixed-expected': return 'mixed by design';
       case 'mixed-pressure': return 'mixed pressure (legacy)';
       case 'memory-failed': return 'memory failed';
@@ -2031,7 +1915,7 @@ function fitLabel(c) {
     if (c.memory_state === 'saturated') return 'fits · VRAM saturated';
     switch (c.fit_status) {
       case 'success':            return 'fits OK';
-      case 'failed_but_running': return 'vram overflow';
+      case 'not_fit':            return 'llama.cpp projection: not fit';
       case 'unknown':            return 'unknown';
       default:                   return c.fit_status || '-';
     }
@@ -2096,7 +1980,7 @@ function recommendationLabel(c) {
 function recommendationTitle(c) {
   if (!c) return '';
   const parts = [];
-  if (c.recommendation) parts.push('recommendation: ' + c.recommendation);
+  if (c.recommendation) parts.push('row assessment: ' + c.recommendation);
   if (c.resource_fit) parts.push('resource fit: ' + c.resource_fit);
   if (c.decode_usability || c.response_usability) parts.push('usability: decode ' + (c.decode_usability || '?') + ' / response ' + (c.response_usability || '?'));
   else if (c.usability) parts.push('usability: ' + c.usability);
@@ -2145,7 +2029,7 @@ function noWinnerSummary(configs) {
     reasons.add(c.failure_reason || 'other');
     if (c.unsupported_architecture) archs.add(c.unsupported_architecture);
   }
-  if (reasons.size === 0) return 'no ok config for this model';
+  if (reasons.size === 0) return 'successful measurements; not the global recommendation';
   if (reasons.size === 1) {
     const reason = [...reasons][0];
     let txt = failureLabel(reason);
@@ -2205,8 +2089,8 @@ function launchProfileLabel(d) {
   const v = requestedOrDefault(d.requested_cache_type_v);
   const cache = k === v ? k : k + '/' + v;
   const layers = d.layers_offloaded || (d.requested_gpu_layers != null ? 'req ' + d.requested_gpu_layers : 'default');
-  const slots = d.effective_parallel_slots != null ? ' Â· slots ' + d.effective_parallel_slots : '';
-  return 'ctx ' + reqCtx + '→' + effCtx + ' Â· cache ' + cache + ' Â· ' + layers + slots;
+  const slots = d.effective_parallel_slots != null ? ' | slots ' + d.effective_parallel_slots : '';
+  return 'ctx ' + reqCtx + '->' + effCtx + ' | cache ' + cache + ' | ' + layers + slots;
 }
 
 function launchProfileTitle(d) {
@@ -2225,7 +2109,7 @@ function launchProfileTitle(d) {
   } else if (isVanillaMatched(d)) {
     parts.push('matched vanilla constrains llama.cpp to the comparison context/profile; it is safer for throughput claims than the raw default control');
   }
-  return parts.join(' Â· ');
+  return parts.join(' | ');
 }
 
 function calibrationSummary(configs) {

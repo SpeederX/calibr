@@ -26,6 +26,9 @@ const sources = [
   // bundling it, `report` throws "Missing report.template.html" on a
   // fresh npm install.
   { src: join(repoRoot, "report.template.html"), required: true },
+  // V2 is emitted alongside the established report so the decision-first
+  // surface can evolve without removing the existing diagnostic report.
+  { src: join(repoRoot, "report.v2.template.html"), required: true },
 ];
 
 const engineModules = existsSync(engineModulesDir)

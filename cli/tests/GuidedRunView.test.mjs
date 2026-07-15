@@ -5,14 +5,47 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildAllArgs, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, countGgufModels, isSelectableModelGguf, modelNameFromGgufFileName, policyForBenchmarkScope, reconcileGuidedModelSelection, scanLocalModelNames } from "../dist/guidedRun/GuidedRunView.js";
+import { DEFAULT_EVAL_FLOOR_PROFILE, GUIDED_SELECTABLE_CAPABILITY_CLASSES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, modelNameFromGgufFileName, policyForBenchmarkScope, recommendedMinimumObservedTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
 
 const base = {
   decision: null, modelFolder: "", fetchCatalog: true, model: null, customIds: "",
-  currentPreset: "low", runs: 0, downloadRetention: "cleanup", preferSpeed: false,
+  currentPreset: "low", runs: 0, downloadRetention: "cleanup",
+  recommendationCategory: "fastest-usable-eval", evalFloorProfile: "fast-chat",
   minimalPolling: false, rerunAll: false, workloadSweep: "baseline",
 };
 
+test("Guided capability filters expose only measured classes", () => {
+  assert.deepEqual(GUIDED_SELECTABLE_CAPABILITY_CLASSES, ["micro", "small", "medium", "large", "xlarge", "frontier"]);
+});
+
+test("one selected custom context becomes the targeted context", () => {
+  assert.equal(targetContextFromSelection([65536], true), 65536);
+  assert.equal(targetContextFromSelection([32768, 65536], true), null);
+  assert.equal(targetContextFromSelection([65536], false), null);
+});
+test("recommended KV evidence uses the approved absolute slack", () => {
+  assert.equal(recommendedMinimumObservedTokens(16384), 15360);
+  assert.equal(recommendedMinimumObservedTokens(512), 1);
+});
+
+test("Guided targeted sessions default to chat and expose every usable decode floor", () => {
+  assert.equal(DEFAULT_EVAL_FLOOR_PROFILE, "chat");
+  assert.deepEqual({
+    crawl: evalFloorTps("crawl"),
+    slow: evalFloorTps("slow"),
+    chat: evalFloorTps("chat"),
+    "fast-chat": evalFloorTps("fast-chat"),
+    "coding-agent": evalFloorTps("coding-agent"),
+    "ultra-fast": evalFloorTps("ultra-fast"),
+  }, {
+    crawl: 0,
+    slow: 3,
+    chat: 7,
+    "fast-chat": 15,
+    "coding-agent": 40,
+    "ultra-fast": 100,
+  });
+});
 test("preset path: -FetchCatalog -Preset low", () => {
   assert.deepEqual(buildAllArgs(base).args, ["all", "-FetchCatalog", "-Preset", "low"]);
 });
@@ -51,6 +84,11 @@ test("catalog model choices can be narrowed by preset scope", () => {
   assert.deepEqual(catalogModelNamesForScope(catalog, presets, "all"), ["High B", "Low A"]);
   assert.deepEqual(catalogModelNamesForScope(catalog, presets, "low"), ["Low A"]);
   assert.deepEqual(catalogModelNamesForScope(catalog, presets, "high"), ["High B"]);
+  assert.deepEqual(catalogExactModelChoices(catalog).map(choice => choice.value), [
+    "catalog:high-b-q4",
+    "catalog:high-b-q8",
+    "catalog:low-a-q4",
+  ]);
 });
 
 test("multi-tier scope expands to an explicit catalog id list", () => {
@@ -102,16 +140,151 @@ test("diagnostic workload sweep passes through explicitly", () => {
 });
 
 test("benchmark scope maps to workload and speed-curve policy", () => {
-  assert.deepEqual(policyForBenchmarkScope("baseline"), { workloadSweep: "baseline", fullSpeedCurve: false });
-  assert.deepEqual(policyForBenchmarkScope("load-curves"), { workloadSweep: "all", fullSpeedCurve: false });
-  assert.deepEqual(policyForBenchmarkScope("exhaustive"), { workloadSweep: "all", fullSpeedCurve: true });
+  assert.deepEqual(policyForBenchmarkScope("baseline"), { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: false });
+  assert.deepEqual(policyForBenchmarkScope("load-curves"), { workloadSweep: "all", fullSpeedCurve: false, optimizeModel: false, compareModels: false });
+  assert.deepEqual(policyForBenchmarkScope("exhaustive"), { workloadSweep: "all", fullSpeedCurve: true, optimizeModel: false, compareModels: false });
+  assert.deepEqual(policyForBenchmarkScope("optimize-model"), { workloadSweep: "baseline", fullSpeedCurve: true, optimizeModel: true, compareModels: false });
+  assert.deepEqual(policyForBenchmarkScope("compare-models"), { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: true });
   assert.deepEqual(buildAllArgs({ ...base, workloadSweep: "all", fullSpeedCurve: true }).args,
     ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "all", "-FullSpeedCurve"]);
 });
 
+test("optimize-model emits one exact model target and fresh-run arguments", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    optimizeTarget: {
+      contextTokens: 65536,
+      parallelism: 1,
+      workloadKind: "kv-fill",
+      targetTokens: 60000,
+      minimumObservedTokens: 59000,
+      primaryKvProfile: "q8_0",
+    },
+  }).args;
+  assert.equal(args[args.indexOf("-CatalogId") + 1], "qwen35-4b-q4km");
+  assert.equal(args.includes("-Model"), false);
+  assert.equal(args[args.indexOf("-BenchmarkScope") + 1], "optimize-model");
+  assert.equal(args[args.indexOf("-TargetContextTokens") + 1], "65536");
+  assert.equal(args[args.indexOf("-TargetMinimumObservedTokens") + 1], "59000");
+  assert.equal(args[args.indexOf("-TargetPrimaryKvProfile") + 1], "q8_0");
+  assert.ok(args.includes("-Force"));
+});
+
+test("compare-models shallow run carries exact context, non-default parallelism, and f16 KV", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "compare-models",
+    model: null,
+    downloadRetention: "cleanup",
+    optimizeTarget: {
+      contextTokens: 65536,
+      parallelism: 4,
+      workloadKind: "kv-fill",
+      targetTokens: 60000,
+      minimumObservedTokens: 59000,
+      primaryKvProfile: "f16",
+    },
+  }).args;
+  assert.equal(args[args.indexOf("-BenchmarkScope") + 1], "compare-models");
+  assert.equal(args[args.indexOf("-ContextSizes") + 1], "65536");
+  assert.equal(args[args.indexOf("-TargetParallelism") + 1], "4");
+  assert.equal(args[args.indexOf("-TargetPrimaryKvProfile") + 1], "f16");
+  assert.equal(args.includes("-TargetWorkloadKind"), false);
+  assert.equal(args.includes("-FullSpeedCurve"), false);
+  assert.equal(args[args.indexOf("-DownloadRetention") + 1], "keep-all");
+  assert.ok(args.includes("-Force"));
+});
+
+test("local compare-models passes exact GGUF paths as JSON without scalar model filters", () => {
+  const modelPaths = [
+    "D:\\calibr models\\Qwen,3.5-4B-Q4_K_M.gguf",
+    "D:\\calibr models\\Gemma E2B-Q8_0.gguf",
+  ];
+  const result = buildAllArgs({
+    ...base,
+    fetchCatalog: false,
+    benchmarkScope: "compare-models",
+    model: "must-not-leak",
+    modelPaths,
+    customIds: "must-not-leak",
+    optimizeTarget: {
+      contextTokens: 65536,
+      parallelism: 1,
+      workloadKind: "kv-fill",
+      targetTokens: 16384,
+      minimumObservedTokens: 15360,
+      primaryKvProfile: "f16",
+    },
+  });
+  const pathsIndex = result.args.indexOf("-ModelPathsJson");
+  assert.ok(pathsIndex >= 0);
+  assert.deepEqual(JSON.parse(result.args[pathsIndex + 1]), modelPaths);
+  assert.equal(result.args.includes("-Model"), false);
+  assert.equal(result.args.includes("-ModelPath"), false);
+  assert.equal(result.args.includes("-CatalogId"), false);
+  assert.match(result.label, /-ModelPathsJson <2 exact paths>/);
+  assert.doesNotMatch(result.label, /Qwen,3\.5/);
+});
+test("local optimize-model selects one exact GGUF path instead of a shared model name", () => {
+  const modelPath = "D:\\models\\Qwen3.5-4B-Q8_0.gguf";
+  const args = buildAllArgs({
+    ...base,
+    fetchCatalog: false,
+    benchmarkScope: "optimize-model",
+    model: `path:${modelPath}`,
+    optimizeTarget: {
+      contextTokens: 65536,
+      parallelism: 1,
+      workloadKind: "prefill",
+      targetTokens: 32000,
+      minimumObservedTokens: 31000,
+      primaryKvProfile: "f16",
+    },
+  }).args;
+  assert.equal(args[args.indexOf("-ModelPath") + 1], modelPath);
+  assert.equal(args.includes("-Model"), false);
+  assert.deepEqual(decodeExactModelSelection(`path:${modelPath}`), { modelPath });
+});
+
+test("optimize-model rejects minimal polling because balanced RAM evidence would be missing", () => {
+  assert.throws(() => buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    minimalPolling: true,
+    optimizeTarget: {
+      contextTokens: 65536,
+      parallelism: 1,
+      workloadKind: "kv-fill",
+      targetTokens: 60000,
+      minimumObservedTokens: 59000,
+      primaryKvProfile: "q8_0",
+    },
+  }), /require full telemetry/);
+});
+
+test("catalog optimize-model keeps the selected file so a unique launcher can remain usable", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "Qwen3.5-4B",
+    optimizeTarget: {
+      contextTokens: 65536,
+      parallelism: 1,
+      workloadKind: "kv-fill",
+      targetTokens: 60000,
+      minimumObservedTokens: 59000,
+      primaryKvProfile: "q8_0",
+    },
+  }).args;
+  assert.equal(args[args.indexOf("-DownloadRetention") + 1], "keep-all");
+});
+
 test("download retention passes through as -DownloadRetention", () => {
-  assert.deepEqual(buildAllArgs({ ...base, downloadRetention: "keep-top-3" }).args,
-    ["all", "-FetchCatalog", "-Preset", "low", "-DownloadRetention", "keep-top-3"]);
+  assert.deepEqual(buildAllArgs({ ...base, downloadRetention: "keep-all" }).args,
+    ["all", "-FetchCatalog", "-Preset", "low", "-DownloadRetention", "keep-all"]);
 });
 
 test("VRAM warning threshold passes through as a run-scoped override", () => {
@@ -122,6 +295,46 @@ test("VRAM warning threshold passes through as a run-scoped override", () => {
 test("model folder passes through as scan path and download destination", () => {
   assert.deepEqual(buildAllArgs({ ...base, modelFolder: "D:\\models" }).args,
     ["all", "-ScanPath", "D:\\models", "-Destination", "D:\\models", "-FetchCatalog", "-Preset", "low"]);
+});
+
+test("diagnostic scopes omit recommendation arguments", () => {
+  const args = buildAllArgs({
+    ...base,
+    recommendationCategory: "right-sized",
+    evalFloorProfile: "chat",
+  }).args;
+  assert.equal(args.includes("-RecommendationCategory"), false);
+  assert.equal(args.includes("-EvalFloorProfile"), false);
+});
+
+test("targeted scopes require and emit recommendation arguments", () => {
+  const target = {
+    contextTokens: 65536,
+    parallelism: 1,
+    workloadKind: "kv-fill",
+    targetTokens: 60000,
+    minimumObservedTokens: 59000,
+    primaryKvProfile: "f16",
+  };
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "right-sized",
+    evalFloorProfile: "chat",
+    optimizeTarget: target,
+  }).args;
+  assert.equal(evalFloorTps("chat"), 7);
+  assert.equal(args[args.indexOf("-RecommendationCategory") + 1], "right-sized");
+  assert.equal(args[args.indexOf("-EvalFloorProfile") + 1], "chat");
+  assert.throws(() => buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: null,
+    evalFloorProfile: null,
+    optimizeTarget: target,
+  }), /require a recommendation category and eval floor profile/);
 });
 
 test("model folder scan returns 0 for empty or missing paths", () => {
@@ -140,6 +353,10 @@ test("model folder scan counts local gguf files and exposes model names", () => 
     writeFileSync(join(root, "notes.txt"), "ignore");
     assert.equal(countGgufModels(root), 2);
     assert.deepEqual(scanLocalModelNames(root), ["Gemma-4-E2B-it", "Qwen3.5-9B"]);
+    assert.deepEqual(scanLocalModelChoices(root).map(choice => choice.label), [
+      "Gemma-4-E2B-it.F16.gguf",
+      "Qwen3.5-9B-Q4_K_M.gguf",
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -154,4 +371,56 @@ test("mmproj gguf files are support assets, not selectable models", () => {
 test("local model name parser mirrors common variant suffixes", () => {
   assert.equal(modelNameFromGgufFileName("Qwen3.5-9B-Q4_K_M.gguf"), "Qwen3.5-9B");
   assert.equal(modelNameFromGgufFileName("Phi-4-mini-instruct.Q8_0.gguf"), "Phi-4-mini-instruct");
+  assert.equal(
+    modelNameFromGgufFileName("Qwen3.5-122B-A10B-UD-Q3_K_XL-00001-of-00002.gguf"),
+    "Qwen3.5-122B-A10B",
+  );
+});
+
+test("local model scan exposes one entry for a complete GGUF shard set", () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-model-shards-"));
+  try {
+    const first = "Qwen3.5-122B-A10B-UD-Q3_K_XL-00001-of-00002.gguf";
+    const second = "Qwen3.5-122B-A10B-UD-Q3_K_XL-00002-of-00002.gguf";
+    writeFileSync(join(root, first), "stub");
+    writeFileSync(join(root, second), "stub");
+
+    assert.equal(isSelectableModelGguf(first), true);
+    assert.equal(isSelectableModelGguf(second), false);
+    assert.equal(countGgufModels(root), 1);
+    assert.deepEqual(scanLocalModelChoices(root).map(choice => ({
+      label: choice.label,
+      model: choice.model,
+      modelPath: choice.modelPath,
+      modelSizeBytes: choice.modelSizeBytes,
+      shardPaths: choice.shardPaths,
+    })), [{
+      label: first,
+      model: "Qwen3.5-122B-A10B",
+      modelPath: join(root, first),
+      modelSizeBytes: 8,
+      shardPaths: [join(root, first), join(root, second)],
+    }]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("local model scan omits incomplete GGUF shard sets", () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-incomplete-shards-"));
+  try {
+    writeFileSync(
+      join(root, "Gemma-4-27B-Q4_K_M-00001-of-00003.gguf"),
+      "stub",
+    );
+    writeFileSync(
+      join(root, "Gemma-4-27B-Q4_K_M-00003-of-00003.gguf"),
+      "stub",
+    );
+
+    assert.equal(countGgufModels(root), 0);
+    assert.deepEqual(scanLocalModelChoices(root), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

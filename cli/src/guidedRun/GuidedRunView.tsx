@@ -24,9 +24,33 @@ import {
   type TraceContext,
 } from "../engine.js";
 import { CustomScopeView } from "./CustomScopeView.js";
+import {
+  TargetContextChoiceView,
+  targetContextCapacityLabel,
+} from "./TargetContextChoiceView.js";
+import {
+  formatPickerModelMetadata,
+  localPickerModelMetadata,
+  readLocalPickerMetadataCache,
+} from "./pickerModelMetadata.js";
+import {
+  CAPABILITY_CLASSES,
+  type CapabilityClassFilter,
+  type MultiModelCampaignSpec,
+} from "./multiModelCampaign.js";
+import {
+  EVAL_FLOOR_PROFILES,
+  EVAL_FLOOR_PROFILE_VALUES,
+  type EvalFloorProfile as WinnerEvalFloorProfile,
+} from "../engine/results/winnerPolicy.js";
+
+export const GUIDED_SELECTABLE_CAPABILITY_CLASSES = CAPABILITY_CLASSES.filter(
+  (capabilityClass) => capabilityClass !== "unknown",
+);
 
 interface Props {
   onRun: (args: string[], label: string, trace?: TraceContext) => void;
+  onCampaign?: (campaign: MultiModelCampaignSpec) => void;
   onCancel: () => void;
   session?: GuidedRunSession;
   onSessionChange?: (patch: Partial<GuidedRunSession>) => void;
@@ -47,12 +71,21 @@ function readDiscoveredModelNames(): string[] {
 }
 
 const ALL_RUNS_VALUES: number[] = [0, 1, 3, 5];
-const DOWNLOAD_RETENTION_VALUES = ["cleanup", "keep-all", "keep-top-3", "keep-top-1"] as const;
+const DOWNLOAD_RETENTION_VALUES = ["cleanup", "keep-all"] as const;
 export type DownloadRetention = (typeof DOWNLOAD_RETENTION_VALUES)[number];
 const WORKLOAD_SWEEP_VALUES = ["baseline", "prefill", "kv-fill", "all"] as const;
 export type WorkloadSweep = (typeof WORKLOAD_SWEEP_VALUES)[number];
-const BENCHMARK_SCOPE_VALUES = ["baseline", "load-curves", "exhaustive"] as const;
+const BENCHMARK_SCOPE_VALUES = ["baseline", "load-curves", "exhaustive", "optimize-model", "compare-models"] as const;
 export type BenchmarkScope = (typeof BENCHMARK_SCOPE_VALUES)[number];
+const TARGET_WORKLOAD_KIND_VALUES = ["kv-fill", "prefill"] as const;
+export type TargetWorkloadKind = (typeof TARGET_WORKLOAD_KIND_VALUES)[number];
+const PRIMARY_KV_PROFILE_VALUES = ["f16", "q8_0"] as const;
+export type PrimaryKvProfile = (typeof PRIMARY_KV_PROFILE_VALUES)[number];
+const GUIDED_TARGET_PROVENANCE = "guided-run-explicit";
+const RECOMMENDATION_CATEGORY_VALUES = ["fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model"] as const;
+export type RecommendationCategory = (typeof RECOMMENDATION_CATEGORY_VALUES)[number];
+export type EvalFloorProfile = WinnerEvalFloorProfile;
+export const DEFAULT_EVAL_FLOOR_PROFILE: EvalFloorProfile = "chat";
 const DEFAULT_VRAM_WARNING_PCT = 10;
 const VRAM_WARNING_STEP = 5;
 
@@ -69,8 +102,6 @@ function previous<T>(values: readonly T[], current: T): T {
 function retentionLabel(policy: DownloadRetention): string {
   switch (policy) {
     case "keep-all": return "keep all (store downloaded models in the model folder)";
-    case "keep-top-3": return "keep top 3 results";
-    case "keep-top-1": return "keep top 1 result";
     default: return "yes (delete each downloaded model when its bench finishes)";
   }
 }
@@ -88,20 +119,71 @@ function benchmarkScopeLabel(scope: BenchmarkScope): string {
   switch (scope) {
     case "load-curves": return "baseline + prefill/KV load curves";
     case "exhaustive": return "exhaustive (load curves + full speed curve)";
+    case "optimize-model": return "optimize one model (full target placement curve)";
+    case "compare-models": return "Compare models (shallow groups + target curves)";
     default: return "baseline (fast calibration only)";
   }
 }
 
-export function policyForBenchmarkScope(scope: BenchmarkScope): { workloadSweep: WorkloadSweep; fullSpeedCurve: boolean } {
+export function evalFloorTps(profile: EvalFloorProfile): number {
+  return EVAL_FLOOR_PROFILES[profile].evalFloorTps;
+}
+
+export const RECOMMENDED_KV_EVIDENCE_SLACK_TOKENS = 1024;
+
+export function recommendedMinimumObservedTokens(targetTokens: number): number {
+  return Math.max(1, Math.trunc(targetTokens) - RECOMMENDED_KV_EVIDENCE_SLACK_TOKENS);
+}
+
+export function targetContextFromSelection(
+  contextSizes: readonly number[] | null | undefined,
+  targeted: boolean,
+): number | null {
+  if (!targeted || contextSizes?.length !== 1) return null;
+  const value = Math.trunc(contextSizes[0]!);
+  return value > 0 ? value : null;
+}
+
+function recommendationCategoryLabel(category: RecommendationCategory | null): string {
+  if (!category) return "<choose>";
+  if (category === "best-balanced-model") return "Best-balanced model (experimental)";
+  return category === "fastest-usable-eval" ? category : category + " (experimental)";
+}
+
+function evalFloorProfileLabel(profile: EvalFloorProfile | null): string {
+  if (!profile) return "<choose>";
+  const operator = profile === "crawl" ? ">" : ">=";
+  return profile + " (eval " + operator + " " + evalFloorTps(profile) + " tok/s)";
+}
+
+export function policyForBenchmarkScope(scope: BenchmarkScope): {
+  workloadSweep: WorkloadSweep;
+  fullSpeedCurve: boolean;
+  optimizeModel: boolean;
+  compareModels: boolean;
+} {
   switch (scope) {
-    case "load-curves": return { workloadSweep: "all", fullSpeedCurve: false };
-    case "exhaustive": return { workloadSweep: "all", fullSpeedCurve: true };
-    default: return { workloadSweep: "baseline", fullSpeedCurve: false };
+    case "load-curves": return { workloadSweep: "all", fullSpeedCurve: false, optimizeModel: false, compareModels: false };
+    case "exhaustive": return { workloadSweep: "all", fullSpeedCurve: true, optimizeModel: false, compareModels: false };
+    case "optimize-model": return { workloadSweep: "baseline", fullSpeedCurve: true, optimizeModel: true, compareModels: false };
+    case "compare-models": return { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: true };
+    default: return { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: false };
   }
 }
 
+export interface GuidedOptimizeTarget {
+  contextTokens: number;
+  parallelism: number;
+  workloadKind: TargetWorkloadKind;
+  targetTokens: number;
+  minimumObservedTokens: number;
+  primaryKvProfile: PrimaryKvProfile;
+}
+
 export function modelNameFromGgufFileName(fileName: string): string {
-  const base = fileName.replace(/\.gguf$/i, "");
+  const base = fileName
+    .replace(/\.gguf$/i, "")
+    .replace(/-\d{5}-of-\d{5}$/i, "");
   const patterns = [
     /^(.+?)[.-](UD-Q\d+_K_XL)$/i,
     /^(.+?)[.-](UD-Q\d+_K_M)$/i,
@@ -118,15 +200,43 @@ export function modelNameFromGgufFileName(fileName: string): string {
   return base;
 }
 
-export function isSelectableModelGguf(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  return lower.endsWith(".gguf") && !lower.startsWith("mmproj");
+interface GgufShardIdentity {
+  base: string;
+  index: number;
+  total: number;
 }
 
-export function scanLocalModelNames(root: string): string[] {
+function ggufShardIdentity(fileName: string): GgufShardIdentity | null {
+  const match = fileName.match(/^(?<base>.+)-(?<index>\d{5})-of-(?<total>\d{5})\.gguf$/i);
+  if (!match?.groups) return null;
+  return {
+    base: match.groups.base,
+    index: Number.parseInt(match.groups.index, 10),
+    total: Number.parseInt(match.groups.total, 10),
+  };
+}
+
+export function isSelectableModelGguf(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  if (!lower.endsWith(".gguf") || lower.startsWith("mmproj")) return false;
+  const shard = ggufShardIdentity(fileName);
+  return !shard || (shard.index === 1 && shard.total >= 1);
+}
+
+export interface GuidedModelChoice {
+  value: string;
+  label: string;
+  model: string;
+  catalogId?: string;
+  modelPath?: string;
+  modelSizeBytes?: number;
+  shardPaths?: readonly string[];
+}
+
+export function scanLocalModelChoices(root: string): GuidedModelChoice[] {
   if (!root.trim() || !existsSync(root)) return [];
   const stack = [root];
-  const names = new Set<string>();
+  const choices: GuidedModelChoice[] = [];
   while (stack.length > 0) {
     const dir = stack.pop()!;
     let entries: string[] = [];
@@ -135,18 +245,80 @@ export function scanLocalModelNames(root: string): string[] {
     } catch {
       continue;
     }
+    const files: Array<{ entry: string; path: string; sizeBytes: number }> = [];
     for (const entry of entries) {
       const path = resolve(dir, entry);
       try {
         const st = statSync(path);
         if (st.isDirectory()) stack.push(path);
-        else if (st.isFile() && isSelectableModelGguf(entry)) names.add(modelNameFromGgufFileName(entry));
+        else if (st.isFile()) files.push({ entry, path, sizeBytes: st.size });
       } catch {
         // Ignore files that disappear or cannot be read during the scan.
       }
     }
+    for (const file of files) {
+      if (!isSelectableModelGguf(file.entry)) continue;
+      const shard = ggufShardIdentity(file.entry);
+      let modelFiles = [file];
+      if (shard) {
+        const siblings = files.flatMap((candidate) => {
+          const sibling = ggufShardIdentity(candidate.entry);
+          return sibling
+            && sibling.base.toLowerCase() === shard.base.toLowerCase()
+            && sibling.total === shard.total
+            && sibling.index >= 1
+            && sibling.index <= shard.total
+            ? [{ ...candidate, shardIndex: sibling.index }]
+            : [];
+        }).sort((left, right) => left.shardIndex - right.shardIndex);
+        const siblingIndexes = new Set(siblings.map(sibling => sibling.shardIndex));
+        const complete = Array.from(
+          { length: shard.total },
+          (_, index) => index + 1,
+        ).every(index => siblingIndexes.has(index));
+        if (!complete) continue;
+        modelFiles = siblings;
+      }
+      choices.push({
+        value: `path:${file.path}`,
+        label: file.entry,
+        model: modelNameFromGgufFileName(file.entry),
+        modelPath: file.path,
+        modelSizeBytes: modelFiles.reduce((sum, modelFile) => sum + modelFile.sizeBytes, 0),
+        shardPaths: modelFiles.map(modelFile => modelFile.path),
+      });
+    }
   }
-  return [...names].sort();
+  return choices.sort((left, right) => left.label.localeCompare(right.label));
+}
+export function scanLocalModelNames(root: string): string[] {
+  return [...new Set(scanLocalModelChoices(root).map(choice => choice.model))].sort();
+}
+
+export function catalogExactModelChoices(entries: CatalogEntry[]): GuidedModelChoice[] {
+  return entries
+    .filter(entry => isSelectableModelGguf(entry.hf_file) && !entry.model.toLowerCase().startsWith("mmproj"))
+    .map(entry => ({
+      value: `catalog:${entry.id}`,
+      label: `${entry.model} [${entry.variant ?? entry.hf_file}]`,
+      model: entry.model,
+      catalogId: entry.id,
+    }))
+    .sort((left, right) => left.label.localeCompare(right.label));
+}
+
+export function decodeExactModelSelection(value: string | null): {
+  catalogId?: string;
+  modelPath?: string;
+} | null {
+  if (!value) return null;
+  if (value.startsWith("catalog:") && value.length > "catalog:".length) {
+    return { catalogId: value.slice("catalog:".length) };
+  }
+  if (value.startsWith("path:") && value.length > "path:".length) {
+    return { modelPath: value.slice("path:".length) };
+  }
+  return null;
 }
 
 export function catalogModelNamesForScope(
@@ -225,29 +397,7 @@ function compactPath(path: string, max = 58): string {
 }
 
 export function countGgufModels(root: string): number {
-  if (!root.trim() || !existsSync(root)) return 0;
-  const stack = [root];
-  let count = 0;
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      const path = resolve(dir, entry);
-      try {
-        const st = statSync(path);
-        if (st.isDirectory()) stack.push(path);
-        else if (st.isFile() && isSelectableModelGguf(entry)) count++;
-      } catch {
-        // Ignore files that disappear or cannot be read during the scan.
-      }
-    }
-  }
-  return count;
+  return scanLocalModelChoices(root).length;
 }
 
 export type LlamaDecisionLike =
@@ -260,17 +410,21 @@ export interface AllArgsOpts {
   modelFolder: string;
   fetchCatalog: boolean;
   model: string | null;
+  modelPaths?: readonly string[] | null;
   customIds: string;
   currentPreset: string;
   runs: number;
   downloadRetention: DownloadRetention;
-  preferSpeed: boolean;
+  recommendationCategory?: RecommendationCategory | null;
+  evalFloorProfile?: EvalFloorProfile | null;
   minimalPolling: boolean;
   vramUsageWarningPct?: number | null;
   rerunAll: boolean;
   contextSizes?: number[] | null;
   workloadSweep: WorkloadSweep;
   fullSpeedCurve?: boolean;
+  benchmarkScope?: BenchmarkScope;
+  optimizeTarget?: GuidedOptimizeTarget | null;
 }
 
 // Pure arg builder for `all` (exported for tests). A fixed model overrides the
@@ -279,6 +433,18 @@ export interface AllArgsOpts {
 export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } {
   const args: string[] = ["all"];
   const parts: string[] = [];
+  const optimizeModel = o.benchmarkScope === "optimize-model";
+  const compareModels = o.benchmarkScope === "compare-models";
+  const targetedScope = optimizeModel || compareModels;
+  if (targetedScope && o.minimalPolling) {
+    throw new Error("targeted campaigns require full telemetry for balanced resource evidence");
+  }
+  if (targetedScope && (!o.recommendationCategory || !o.evalFloorProfile)) {
+    throw new Error("targeted campaigns require a recommendation category and eval floor profile");
+  }
+  const effectiveDownloadRetention = targetedScope && o.fetchCatalog
+    ? "keep-all"
+    : o.downloadRetention;
   if (o.decision?.kind === "download") {
     args.push("-AutoFetchLlama"); parts.push("-AutoFetchLlama");
     if (o.decision.build) { args.push("-LlamaCppBuild", o.decision.build); parts.push(`-LlamaCppBuild ${o.decision.build}`); }
@@ -293,14 +459,30 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
     }
   }
   if (o.fetchCatalog) { args.push("-FetchCatalog"); parts.push("-FetchCatalog"); }
-  if (o.model) {
+  const exactModel = optimizeModel ? decodeExactModelSelection(o.model) : null;
+  const localComparePaths = compareModels && !o.fetchCatalog
+    ? [...new Set((o.modelPaths ?? []).filter(path => path.trim().length > 0))]
+    : [];
+  if (compareModels && !o.fetchCatalog) {
+    if (localComparePaths.length > 0) {
+      const pathsJson = JSON.stringify(localComparePaths);
+      args.push("-ModelPathsJson", pathsJson);
+      parts.push(`-ModelPathsJson <${localComparePaths.length} exact paths>`);
+    }
+  } else if (exactModel?.catalogId) {
+    args.push("-CatalogId", exactModel.catalogId);
+    parts.push(`-CatalogId "${exactModel.catalogId}"`);
+  } else if (exactModel?.modelPath) {
+    args.push("-ModelPath", exactModel.modelPath);
+    parts.push(`-ModelPath "${exactModel.modelPath}"`);
+  } else if (o.model) {
     args.push("-Model", o.model); parts.push(`-Model "${o.model}"`);
   } else if (o.fetchCatalog && o.customIds) {
     args.push("-CatalogId", o.customIds); parts.push(`-CatalogId "${o.customIds}"`);
   } else if (o.fetchCatalog && o.currentPreset !== "all" && o.currentPreset !== "custom") {
     args.push("-Preset", o.currentPreset); parts.push(`-Preset ${o.currentPreset}`);
   }
-  const customContextSizes = o.fetchCatalog && o.customIds && o.contextSizes && o.contextSizes.length > 0
+  const customContextSizes = !compareModels && o.fetchCatalog && o.customIds && o.contextSizes && o.contextSizes.length > 0
     ? o.contextSizes
     : null;
   if (customContextSizes) {
@@ -312,13 +494,50 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
     parts.push(`-WorkloadSweep ${o.workloadSweep}`);
   }
   if (o.fullSpeedCurve) { args.push("-FullSpeedCurve"); parts.push("-FullSpeedCurve"); }
-  if (o.runs > 0)        { args.push("-Runs", String(o.runs)); parts.push(`-Runs ${o.runs}`); }
-  if (o.downloadRetention !== "cleanup") {
-    args.push("-DownloadRetention", o.downloadRetention);
-    parts.push(`-DownloadRetention ${o.downloadRetention}`);
+  if (targetedScope) {
+    const target = o.optimizeTarget;
+    if (!target) throw new Error(`${o.benchmarkScope} requires an explicit target`);
+    args.push("-BenchmarkScope", optimizeModel ? "optimize-model" : "compare-models");
+    parts.push(`-BenchmarkScope ${optimizeModel ? "optimize-model" : "compare-models"}`);
+    args.push("-TargetContextTokens", String(target.contextTokens));
+    args.push("-TargetContextProvenance", GUIDED_TARGET_PROVENANCE);
+    args.push("-TargetParallelism", String(target.parallelism));
+    args.push("-TargetParallelismProvenance", GUIDED_TARGET_PROVENANCE);
+    args.push("-TargetPrimaryKvProfile", target.primaryKvProfile);
+    args.push("-TargetPrimaryKvProfileProvenance", GUIDED_TARGET_PROVENANCE);
+    parts.push(
+      `-TargetContextTokens ${target.contextTokens}`,
+      `-TargetParallelism ${target.parallelism}`,
+      `-TargetPrimaryKvProfile ${target.primaryKvProfile}`,
+    );
+    if (compareModels) {
+      args.push("-ContextSizes", String(target.contextTokens));
+      parts.push(`-ContextSizes ${target.contextTokens}`);
+    } else {
+      args.push("-TargetWorkloadKind", target.workloadKind);
+      args.push("-TargetTokens", String(target.targetTokens));
+      args.push("-TargetTokensProvenance", GUIDED_TARGET_PROVENANCE);
+      args.push("-TargetMinimumObservedTokens", String(target.minimumObservedTokens));
+      args.push("-TargetMinimumObservedTokensProvenance", GUIDED_TARGET_PROVENANCE);
+      parts.push(
+        `-TargetWorkloadKind ${target.workloadKind}`,
+        `-TargetTokens ${target.targetTokens}`,
+        `-TargetMinimumObservedTokens ${target.minimumObservedTokens}`,
+      );
+    }
   }
-  if (o.rerunAll)        { args.push("-Force");          parts.push("-Force"); }
-  if (o.preferSpeed)     { args.push("-PreferSpeed");    parts.push("-PreferSpeed"); }
+  if (o.runs > 0)        { args.push("-Runs", String(o.runs)); parts.push(`-Runs ${o.runs}`); }
+  if (effectiveDownloadRetention !== "cleanup") {
+    args.push("-DownloadRetention", effectiveDownloadRetention);
+    parts.push(`-DownloadRetention ${effectiveDownloadRetention}`);
+  }
+  if (targetedScope) {
+    args.push("-RecommendationCategory", o.recommendationCategory!);
+    parts.push("-RecommendationCategory " + o.recommendationCategory);
+    args.push("-EvalFloorProfile", o.evalFloorProfile!);
+    parts.push("-EvalFloorProfile " + o.evalFloorProfile);
+  }
+  if (o.rerunAll || targetedScope) { args.push("-Force"); parts.push("-Force"); }
   if (o.minimalPolling)  { args.push("-MinimalPolling"); parts.push("-MinimalPolling"); }
   if (typeof o.vramUsageWarningPct === "number" && Number.isFinite(o.vramUsageWarningPct)) {
     args.push("-VramUsageWarningPct", String(o.vramUsageWarningPct));
@@ -326,6 +545,8 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
   }
   return { args, label: parts.length ? `all ${parts.join(" ")}` : "all" };
 }
+
+type TargetNumberField = "contextTokens" | "parallelism" | "targetTokens" | "minimumObservedTokens";
 
 // Three phases:
 //   form        - user toggles options for `calibr all`
@@ -344,6 +565,8 @@ type Phase =
   | { kind: "modelFolderInput"; error?: string }
   | { kind: "modelFolderCreate"; path: string }
   | { kind: "modelFolderSaved"; path: string; count: number; created: boolean }
+  | { kind: "targetContextChoice" }
+  | { kind: "targetNumberInput"; field: TargetNumberField; error?: string }
   | {
       kind: "gate";
       required: number;
@@ -366,22 +589,32 @@ export interface GuidedRunSession {
   model?: string | null;
   currentPreset?: string;
   customIds?: string;
+  customModelPaths?: string[] | null;
   customCtxSizes?: number[] | null;
   workloadSweep?: WorkloadSweep;
   benchmarkScope?: BenchmarkScope;
+  recommendationCategory?: RecommendationCategory | null;
+  evalFloorProfile?: EvalFloorProfile;
+  targetContextTokens?: number | null;
+  targetParallelism?: number | null;
+  targetWorkloadKind?: TargetWorkloadKind | null;
+  targetTokens?: number | null;
+  targetMinimumObservedTokens?: number | null;
+  targetPrimaryKvProfile?: PrimaryKvProfile | null;
+  targetCustom?: boolean;
   runs?: number;
   downloadRetention?: DownloadRetention;
-  preferSpeed?: boolean;
   minimalPolling?: boolean;
   vramUsageWarningPct?: number;
   llamaDecision?: LlamaDecision | null;
+  capabilityClassFilter?: CapabilityClassFilter;
 }
 
 function clampVramWarningPct(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value / VRAM_WARNING_STEP) * VRAM_WARNING_STEP));
 }
 
-export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Props) {
+export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionChange }: Props) {
   // 'all' is the typical "I want everything" path; defaulting fetch on
   // matches what most users want (download the curated catalog + bench it).
   // Users with their own .gguf collections in the model folder toggle it off
@@ -395,9 +628,40 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
   }, [cfg]);
   const [modelFolder, setModelFolder] = useState<string>(() => session?.modelFolder || configuredModelFolder || currentPath);
   const [modelFolderDraft, setModelFolderDraft] = useState<string>("");
-  const [downloadRetention, setDownloadRetention] = useState<DownloadRetention>(session?.downloadRetention ?? "cleanup");
-  const [preferSpeed, setPreferSpeed] = useState<boolean>(session?.preferSpeed ?? false);
-  const [minimalPolling, setMinimalPolling] = useState<boolean>(session?.minimalPolling ?? false);
+  const [downloadRetention, setDownloadRetention] = useState<DownloadRetention>(
+    (session?.benchmarkScope === "optimize-model" || session?.benchmarkScope === "compare-models") && (session.fetchCatalog ?? true)
+      ? "keep-all"
+      : session?.downloadRetention ?? "cleanup",
+  );
+  const [recommendationCategory, setRecommendationCategory] = useState<RecommendationCategory | null>(session?.recommendationCategory ?? null);
+  const [evalFloorProfile, setEvalFloorProfile] = useState<EvalFloorProfile>(
+    session?.evalFloorProfile ?? DEFAULT_EVAL_FLOOR_PROFILE,
+  );
+  const [targetContextTokens, setTargetContextTokens] = useState<number | null>(session?.targetContextTokens ?? null);
+  const [targetParallelism, setTargetParallelism] = useState<number | null>(session?.targetParallelism ?? 1);
+  const [targetWorkloadKind, setTargetWorkloadKind] = useState<TargetWorkloadKind | null>(session?.targetWorkloadKind ?? "kv-fill");
+  const [targetTokens, setTargetTokens] = useState<number | null>(session?.targetTokens ?? null);
+  const [targetMinimumObservedTokens, setTargetMinimumObservedTokens] = useState<number | null>(
+    session?.targetMinimumObservedTokens
+      ?? (session?.targetTokens ? recommendedMinimumObservedTokens(session.targetTokens) : null),
+  );
+  const [targetPrimaryKvProfile, setTargetPrimaryKvProfile] = useState<PrimaryKvProfile | null>(session?.targetPrimaryKvProfile ?? "f16");
+  const [targetCustom, setTargetCustom] = useState<boolean>(session?.targetCustom ?? (
+    (session?.targetParallelism ?? 1) !== 1
+      || (session?.targetWorkloadKind ?? "kv-fill") !== "kv-fill"
+      || (session?.targetPrimaryKvProfile ?? "f16") !== "f16"
+      || (session?.targetTokens !== null
+        && session?.targetTokens !== undefined
+        && session?.targetMinimumObservedTokens !== null
+        && session?.targetMinimumObservedTokens !== undefined
+        && session.targetMinimumObservedTokens !== recommendedMinimumObservedTokens(session.targetTokens))
+  ));
+  const [capabilityClassFilter, setCapabilityClassFilter] = useState<CapabilityClassFilter>(session?.capabilityClassFilter === "unknown" ? null : session?.capabilityClassFilter ?? null);
+  const [targetNumberDraft, setTargetNumberDraft] = useState<string>("");
+  const [selectionError, setSelectionError] = useState<string | null>(null);
+  const [minimalPolling, setMinimalPolling] = useState<boolean>(
+    session?.benchmarkScope === "optimize-model" || session?.benchmarkScope === "compare-models" ? false : session?.minimalPolling ?? false,
+  );
   const [vramUsageWarningPct, setVramUsageWarningPct] = useState<number>(() => {
     const raw = session?.vramUsageWarningPct ?? cfg.preferences?.vram_usage_warning_pct ?? DEFAULT_VRAM_WARNING_PCT;
     return typeof raw === "number" && Number.isFinite(raw) ? clampVramWarningPct(raw) : DEFAULT_VRAM_WARNING_PCT;
@@ -411,12 +675,40 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
   // result here; when set, buildArgs ignores the named preset and passes
   // -CatalogId with the comma-list of picked catalog ids.
   const [customIds, setCustomIds] = useState<string>(session?.customIds ?? "");
+  const [customModelPaths, setCustomModelPaths] = useState<string[] | null>(session?.customModelPaths ?? null);
   const [customCtxSizes, setCustomCtxSizes] = useState<number[] | null>(session?.customCtxSizes ?? null);
+  const configuredTargetContextOptions = useMemo<number[]>(() => {
+    if (!Array.isArray(cfg.context_candidates)) return [];
+    return [...new Set(cfg.context_candidates
+      .map((candidate: unknown) => {
+        if (typeof candidate === "number") return candidate;
+        if (candidate && typeof candidate === "object" && "ctx" in candidate) {
+          return Number((candidate as { ctx?: unknown }).ctx);
+        }
+        return Number.NaN;
+      })
+      .filter((value: number) => Number.isSafeInteger(value) && value > 0))]
+      .sort((left, right) => left - right);
+  }, [cfg]);
+  const selectedTargetContextOptions = useMemo<number[]>(() => {
+    const selected = customCtxSizes?.length
+      ? customCtxSizes
+      : customIds
+        ? configuredTargetContextOptions
+        : [];
+    return [...new Set(selected
+      .filter(value => Number.isSafeInteger(value) && value > 0))]
+      .sort((left, right) => left - right);
+  }, [customCtxSizes, customIds, configuredTargetContextOptions]);
+  const availableTargetContextOptions = selectedTargetContextOptions.length > 0
+    ? selectedTargetContextOptions
+    : configuredTargetContextOptions;
   const [runs, setRuns] = useState<number>(session?.runs ?? 0);
   const [benchmarkScope, setBenchmarkScope] = useState<BenchmarkScope>(
     session?.benchmarkScope ?? (session?.workloadSweep && session.workloadSweep !== "baseline" ? "load-curves" : "baseline"),
   );
   const scopePolicy = policyForBenchmarkScope(benchmarkScope);
+  const targetedScope = scopePolicy.optimizeModel || scopePolicy.compareModels;
   const [llamaDecision, setLlamaDecision] = useState<LlamaDecision | null>(session?.llamaDecision ?? null);
   const [llamaVersionInput, setLlamaVersionInput] = useState<string>("");
   const [llamaCandidates, setLlamaCandidates] = useState<LlamaServerCandidate[]>([]);
@@ -428,7 +720,37 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
   const catalog = useMemo(readModelCatalog, []);
   const destination = modelFolder.trim() || currentPath;
   const modelFolderDisplay = configuredModelFolder || modelFolder !== currentPath ? compactPath(destination) : "<CURRENT_PATH>";
-  const localModels = useMemo<string[]>(() => scanLocalModelNames(destination), [destination]);
+  const localExactModelChoices = useMemo<GuidedModelChoice[]>(
+    () => scanLocalModelChoices(destination),
+    [destination],
+  );
+  const localModels = useMemo<string[]>(
+    () => [...new Set(localExactModelChoices.map(choice => choice.model))].sort(),
+    [localExactModelChoices],
+  );
+  const localPickerMetadataRecords = useMemo(
+    () => readLocalPickerMetadataCache(CALIBR_CATALOG),
+    [destination],
+  );
+  const localCustomScopeChoices = useMemo(
+    () => localExactModelChoices.flatMap(choice => {
+      if (!choice.modelPath) return [];
+      const metadata = localPickerModelMetadata(
+        choice.modelPath,
+        choice.modelSizeBytes ?? null,
+        localPickerMetadataRecords,
+      );
+      const metadataLabel = formatPickerModelMetadata(metadata);
+      return [{
+        value: choice.modelPath,
+        label: choice.label,
+        searchText: `${choice.modelPath} ${choice.label} ${choice.model} ${metadataLabel}`,
+        sizeBytes: metadata.sizeBytes ?? undefined,
+        meta: metadataLabel,
+      }];
+    }),
+    [localExactModelChoices, localPickerMetadataRecords],
+  );
   const runsDefault = useMemo<number>(() => {
     const v = cfg?.bench?.runs_per_config;
     return typeof v === "number" && v > 0 ? v : 3;
@@ -464,18 +786,64 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     return starterIdx >= 0 ? starterIdx : 0;
   });
   const currentPreset = presetNames[presetIdx] ?? "all";
+  const scopedCatalogEntries = useMemo<CatalogEntry[]>(() => {
+    if (currentPreset === "all" || currentPreset === "custom") return catalog;
+    const preset = presets[currentPreset];
+    if (!preset || preset.models === "*") return catalog;
+    return Array.isArray(preset.models)
+      ? filterCatalog(catalog, { catalogId: preset.models.join(",") })
+      : catalog;
+  }, [catalog, presets, currentPreset]);
   const scopedCatalogModels = useMemo<string[]>(
     () => catalogModelNamesForScope(catalog, presets, currentPreset),
     [catalog, presets, currentPreset],
   );
   // In catalog mode, model selection is scoped by the selected preset/tier.
   // In local-folder mode, it lists local .gguf models found in the selected folder.
-  const models = useMemo<string[]>(() => {
-    if (!fetchCatalog) return localModels;
-    if (customIds) return catalogModelNamesForCatalogIds(catalog, customIds);
-    return scopedCatalogModels;
-  }, [catalog, customIds, currentPreset, fetchCatalog, localModels, scopedCatalogModels]);
+  const guidedModelChoices = useMemo<GuidedModelChoice[]>(() => {
+    if (scopePolicy.optimizeModel) {
+      if (!fetchCatalog) return localExactModelChoices;
+      const entries = customIds
+        ? filterCatalog(catalog, { catalogId: customIds })
+        : scopedCatalogEntries;
+      return catalogExactModelChoices(entries);
+    }
+    if (!fetchCatalog) {
+      if (scopePolicy.compareModels) {
+        if (!customModelPaths?.length) return localExactModelChoices;
+        const selectedPaths = new Set(customModelPaths);
+        return localExactModelChoices.filter(choice =>
+          choice.modelPath !== undefined && selectedPaths.has(choice.modelPath));
+      }
+      return localModels.map(name => ({ value: name, label: name, model: name }));
+    }
+    const names = customIds
+      ? catalogModelNamesForCatalogIds(catalog, customIds)
+      : scopedCatalogModels;
+    return names.map(name => ({ value: name, label: name, model: name }));
+  }, [
+    benchmarkScope,
+    catalog,
+    customIds,
+    customModelPaths,
+    fetchCatalog,
+    localExactModelChoices,
+    localModels,
+    scopedCatalogEntries,
+    scopedCatalogModels,
+  ]);
+  const models = useMemo<string[]>(
+    () => guidedModelChoices.map(choice => choice.value),
+    [guidedModelChoices],
+  );
+  const distinctGuidedModelCount = useMemo(
+    () => new Set(guidedModelChoices.map(choice => choice.model)).size,
+    [guidedModelChoices],
+  );
   const modelChoices = useMemo<(string | null)[]>(() => [null, ...models], [models]);
+  const selectedModelChoice = model === null
+    ? null
+    : guidedModelChoices.find(choice => choice.value === model) ?? null;
   useEffect(() => {
     const nextModel = reconcileGuidedModelSelection(model, models);
     if (nextModel !== model) {
@@ -491,6 +859,11 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     return Array.isArray(p.models) ? p.models.length : 0;
   })();
   const presetLabel = (() => {
+    if (!fetchCatalog) {
+      return scopePolicy.compareModels && customModelPaths?.length
+        ? `custom selection - ${customModelPaths.length} local files`
+        : "all local files";
+    }
     if (customIds) {
       const count = customIds.split(",").filter(Boolean).length;
       if (selectedScopeNames.length > 1) return `${selectedScopeNames.join(" + ")} · ${count} entries`;
@@ -502,27 +875,76 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     return `${p.label} · ${presetCount ?? "?"} entries${p.max_ctx ? `, max ctx ${p.max_ctx}` : ""}`;
   })();
 
+  const optimizeTarget: GuidedOptimizeTarget | null = targetContextTokens !== null
+    && targetParallelism !== null
+    && targetWorkloadKind !== null
+    && targetTokens !== null
+    && targetMinimumObservedTokens !== null
+    && targetPrimaryKvProfile !== null
+    ? {
+        contextTokens: targetContextTokens,
+        parallelism: targetParallelism,
+        workloadKind: targetWorkloadKind,
+        targetTokens,
+        minimumObservedTokens: targetMinimumObservedTokens,
+        primaryKvProfile: targetPrimaryKvProfile,
+      }
+    : null;
+  const effectiveDownloadRetention: DownloadRetention = targetedScope && fetchCatalog
+    ? "keep-all"
+    : downloadRetention;
+  const targetEvidenceLabel = targetWorkloadKind === "prefill"
+    ? "minimum prompt evidence"
+    : "minimum cached evidence";
+  const targetMethodSummary = targetTokens === null || targetMinimumObservedTokens === null
+    ? "kv-fill - parallel 1 - KV f16"
+    : `kv-fill - parallel 1 - KV f16 - cached evidence >= ${targetMinimumObservedTokens} tokens`;
+  const targetedRetentionLabel = scopePolicy.compareModels
+    ? "keep selected models (required for target curves)"
+    : "keep selected model (required for target curve and launcher)";
+
   const rows = [
     { kind: "llama"    as const, label: `llama.cpp:       ${llamaLabel}`, disabled: llamaConfigured },
     { kind: "folder"   as const, label: `local folder:    ${modelFolderDisplay}` },
     { kind: "fetch"    as const, label: `source:          ${fetchCatalog ? "catalog downloads" : "local folder"}` },
-    { kind: "preset"   as const, label: `scope:           ${presetLabel}`, disabled: !fetchCatalog },
-    { kind: "model"    as const, label: `model:           ${model === null ? (fetchCatalog ? "all in scope" : "all local models") : model}` },
+    { kind: "preset"   as const, label: `scope:           ${presetLabel}`, disabled: !fetchCatalog && !scopePolicy.compareModels },
+    { kind: "model"    as const, label: `model:           ${selectedModelChoice?.label ?? (fetchCatalog ? "all in scope" : "all local models")}`, disabled: scopePolicy.compareModels },
     { kind: "scope"    as const, label: `benchmark scope: ${benchmarkScopeLabel(benchmarkScope)}` },
+    ...(targetedScope ? [
+      { kind: "targetSetup" as const, label: `target setup:    ${targetCustom ? "Custom" : "Recommended"}`, indent: 2 },
+      { kind: "targetContext" as const, label: `context capacity: ${targetContextCapacityLabel(targetContextTokens, selectedTargetContextOptions)}`, indent: 4 },
+      { kind: "targetTokens" as const, label: `validation depth: ${targetTokens ?? "<choose>"} tokens`, indent: 4 },
+      ...(targetCustom ? [
+        { kind: "targetParallel" as const, label: `parallelism:      ${targetParallelism ?? "<choose>"}`, indent: 4 },
+        { kind: "targetKind" as const, label: `workload:         ${targetWorkloadKind ?? "<choose>"}`, indent: 4 },
+        { kind: "targetMinimum" as const, label: `${targetEvidenceLabel}: ${targetMinimumObservedTokens ?? "<choose>"} tokens`, indent: 4 },
+        { kind: "targetKv" as const, label: `KV precision:     ${targetPrimaryKvProfile ?? "<choose>"}`, indent: 4 },
+      ] : [
+        { kind: "targetSummary" as const, label: targetMethodSummary, indent: 4, disabled: true },
+      ]),
+    ] : []),
+    ...(scopePolicy.compareModels ? [
+      { kind: "capabilityClass" as const, label: `capability groups: ${capabilityClassFilter ?? "all classes"}`, indent: 2 },
+    ] : []),
+    ...(targetedScope ? [
+      { kind: "category" as const, label: "recommendation:  " + recommendationCategoryLabel(recommendationCategory), indent: 2, disabled: scopePolicy.compareModels },
+      { kind: "floor"    as const, label: "eval floor:      " + evalFloorProfileLabel(evalFloorProfile), indent: 2 },
+    ] : []),
     { kind: "runs"     as const, label: `runs per config: ${runs === 0 ? `default (${runsDefault} from config)` : String(runs)}` },
-    { kind: "rotate"   as const, label: `auto-cleanup:    ${retentionLabel(downloadRetention)}` },
-    { kind: "prefer"   as const, label: `winner rule:     ${preferSpeed ? "speed   (pick the fastest config even if it spills VRAM into RAM)" : "balanced (default — prefer configs that don't spill VRAM; speed breaks ties)"}` },
-    { kind: "polling"  as const, label: `live metrics:    ${minimalPolling ? "minimal (lowest overhead; no GPU power / temp / RAM / disk strip)" : "full    (default — GPU/RAM/disk strip + extended fields in results)"}` },
+    { kind: "rotate"   as const, label: `auto-cleanup:    ${targetedScope && fetchCatalog ? targetedRetentionLabel : retentionLabel(effectiveDownloadRetention)}`, disabled: targetedScope && fetchCatalog },
+    { kind: "polling"  as const, label: `live metrics:    ${targetedScope ? "full (required for balanced resource evidence)" : minimalPolling ? "minimal (lowest overhead; no GPU power / temp / RAM / disk strip)" : "full    (default - GPU/RAM/disk strip + extended fields in results)"}`, disabled: targetedScope },
     { kind: "advanced" as const, label: `advanced settings: VRAM warning at ${vramUsageWarningPct}% baseline` },
-    { kind: "run"      as const, label: "> start all" },
+    { kind: "run"      as const, label: scopePolicy.compareModels ? "> start Compare models" : scopePolicy.optimizeModel ? "> start Optimize model" : "> start guided run" },
     { kind: "cancel"   as const, label: "  cancel" },
   ];
 
   // Build args. rerunAll toggles -Force; chosen after the cache prompt
   // (or unconditionally false if the cache is empty and the prompt is skipped).
-  const contextSizesForRun = customIds && customCtxSizes && customCtxSizes.length > 0 ? customCtxSizes : null;
+  const contextSizesForRun = targetedScope && optimizeTarget
+    ? [optimizeTarget.contextTokens]
+    : customIds && customCtxSizes && customCtxSizes.length > 0 ? customCtxSizes : null;
   const buildArgs = (rerunAll: boolean, decision: LlamaDecision | null = llamaDecision) =>
-    buildAllArgs({ decision, modelFolder: destination, fetchCatalog, model, customIds, currentPreset, runs, downloadRetention, preferSpeed, minimalPolling, vramUsageWarningPct, rerunAll, contextSizes: contextSizesForRun, workloadSweep: scopePolicy.workloadSweep, fullSpeedCurve: scopePolicy.fullSpeedCurve });
+    buildAllArgs({ decision, modelFolder: destination, fetchCatalog, model, modelPaths: customModelPaths, customIds, currentPreset, runs, downloadRetention: effectiveDownloadRetention, recommendationCategory, evalFloorProfile, minimalPolling, vramUsageWarningPct, rerunAll, contextSizes: contextSizesForRun, workloadSweep: scopePolicy.workloadSweep, fullSpeedCurve: scopePolicy.fullSpeedCurve, benchmarkScope, optimizeTarget });
 
   const traceForRun = (rerunAll: boolean, decision: LlamaDecision | null = llamaDecision): TraceContext => {
     const setup = llamaConfigured
@@ -532,13 +954,15 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
         : decision?.kind === "local"
           ? "local llama.cpp"
           : "llama.cpp unresolved";
-    const modelScope = model
-      ? `model ${model}`
-      : customIds
-        ? `custom picks ${customIds}`
-        : currentPreset === "custom"
-          ? `custom picks ${customIds || "(pending)"}`
-          : `preset ${currentPreset}`;
+    const modelScope = selectedModelChoice
+      ? `model ${selectedModelChoice.label}`
+      : !fetchCatalog && customModelPaths?.length
+        ? `custom local selection (${customModelPaths.length} files)`
+        : customIds
+          ? `custom picks ${customIds}`
+          : currentPreset === "custom"
+            ? `custom picks ${customIds || "(pending)"}`
+            : `preset ${currentPreset}`;
     return {
       flow: "guided run",
       action: "start",
@@ -549,15 +973,31 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
         modelFolder: "<model_folder_dir>",
         fetchCatalog,
         preset: currentPreset,
-        model,
+        model: selectedModelChoice?.label ?? null,
         customIds,
+        customModelPathCount: customModelPaths?.length ?? 0,
         contextSizes: contextSizesForRun,
         benchmarkScope,
         workloadSweep: scopePolicy.workloadSweep,
         fullSpeedCurve: scopePolicy.fullSpeedCurve,
+        recommendationCategory,
+        evalFloorProfile,
+        evalFloorTps: evalFloorProfile ? evalFloorTps(evalFloorProfile) : null,
+        optimizeTarget: targetedScope && optimizeTarget ? {
+          contextTokens: optimizeTarget.contextTokens,
+          contextProvenance: GUIDED_TARGET_PROVENANCE,
+          parallelism: optimizeTarget.parallelism,
+          parallelismProvenance: GUIDED_TARGET_PROVENANCE,
+          workloadKind: optimizeTarget.workloadKind,
+          targetTokens: optimizeTarget.targetTokens,
+          targetTokensProvenance: GUIDED_TARGET_PROVENANCE,
+          minimumObservedTokens: optimizeTarget.minimumObservedTokens,
+          minimumObservedTokensProvenance: GUIDED_TARGET_PROVENANCE,
+          primaryKvProfile: optimizeTarget.primaryKvProfile,
+          primaryKvProfileProvenance: GUIDED_TARGET_PROVENANCE,
+        } : null,
         runs,
-        downloadRetention,
-        preferSpeed,
+        downloadRetention: effectiveDownloadRetention,
         minimalPolling,
         vramUsageWarningPct,
         rerunAll,
@@ -565,11 +1005,59 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     };
   };
 
+  const buildCampaign = (decision: LlamaDecision | null = llamaDecision): MultiModelCampaignSpec => {
+    if (!optimizeTarget || !evalFloorProfile) throw new Error("Compare models requires a complete target and eval floor.");
+    const shallow = buildAllArgs({
+      decision,
+      modelFolder: destination,
+      fetchCatalog,
+      model: null,
+      modelPaths: customModelPaths,
+      customIds,
+      currentPreset,
+      runs,
+      downloadRetention: "keep-all",
+      recommendationCategory: "best-balanced-config",
+      evalFloorProfile,
+      minimalPolling: false,
+      vramUsageWarningPct,
+      rerunAll: true,
+      contextSizes: [optimizeTarget.contextTokens],
+      workloadSweep: "baseline",
+      fullSpeedCurve: false,
+      benchmarkScope: "compare-models",
+      optimizeTarget,
+    });
+    return {
+      shallowArgs: shallow.args,
+      shallowLabel: `Compare models: ${shallow.label}`,
+      shallowTrace: traceForRun(true, decision),
+      modelFolder: destination,
+      capabilityClassFilter,
+      target: optimizeTarget,
+      evalFloorProfile,
+      evalFloorTps: evalFloorTps(evalFloorProfile),
+      runs,
+      vramUsageWarningPct,
+    };
+  };
+
+  const launchCompareModels = (decision: LlamaDecision | null = llamaDecision) => {
+    if (!onCampaign) throw new Error("Compare models campaign runner is unavailable.");
+    onCampaign(buildCampaign(decision));
+  };
   // Decide which phase comes next after the user clears the current step.
   // Order: disk gate (if fetching) → cache prompt (if cache exists) →
   // launch.
   const advanceFromGate = () => {
-    if (cachedCount > 0) {
+    if (scopePolicy.compareModels) {
+      launchCompareModels();
+      return;
+    }
+    if (scopePolicy.optimizeModel) {
+      const { args, label } = buildArgs(true);
+      onRun(args, label, traceForRun(true));
+    } else if (cachedCount > 0) {
       setPhase({ kind: "cachePrompt" });
     } else {
       const { args, label } = buildArgs(false);
@@ -579,6 +1067,8 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
 
   const catalogScopeForGate = (pickedIds?: string): typeof catalog => {
     // A fixed model narrows the footprint to that one model.
+    const exact = decodeExactModelSelection(model);
+    if (exact?.catalogId) return filterCatalog(catalog, { catalogId: exact.catalogId });
     if (model) return filterCatalog(catalog, { model });
 
     const ids = pickedIds ?? customIds;
@@ -597,7 +1087,7 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     const filtered = catalogScopeForGate(pickedIds);
     const { totalBytes, maxFileBytes, cachedCount, toDownload } = catalogDownloadPlanBytes(filtered, destination);
     const available = freeBytesOn(destination);
-    const required = maxFileBytes;
+    const required = effectiveDownloadRetention === "keep-all" ? totalBytes : maxFileBytes;
     setPhase({
       kind: "gate",
       required,
@@ -618,6 +1108,11 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     }
     if (fetchCatalog) {
       runGate();
+    } else if (scopePolicy.compareModels) {
+      launchCompareModels(decision);
+    } else if (scopePolicy.optimizeModel) {
+      const { args, label } = buildArgs(true, decision);
+      onRun(args, label, traceForRun(true, decision));
     } else if (cachedCount > 0) {
       setPhase({ kind: "cachePrompt" });
     } else {
@@ -694,7 +1189,93 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     });
   };
 
+  const targetNumberValue = (field: TargetNumberField): number | null => {
+    if (field === "contextTokens") return targetContextTokens;
+    if (field === "parallelism") return targetParallelism;
+    if (field === "targetTokens") return targetTokens;
+    return targetMinimumObservedTokens;
+  };
+
+  const openTargetNumberInput = (field: TargetNumberField) => {
+    setTargetNumberDraft(String(targetNumberValue(field) ?? ""));
+    setPhase({ kind: "targetNumberInput", field });
+  };
+
+  const saveTargetNumber = (field: TargetNumberField, value: number) => {
+    const recommendedMinimum = field === "targetTokens" && !targetCustom
+      ? recommendedMinimumObservedTokens(value)
+      : null;
+    if (field === "contextTokens") setTargetContextTokens(value);
+    else if (field === "parallelism") setTargetParallelism(value);
+    else if (field === "targetTokens") {
+      setTargetTokens(value);
+      if (recommendedMinimum !== null) setTargetMinimumObservedTokens(recommendedMinimum);
+    } else setTargetMinimumObservedTokens(value);
+    onSessionChange?.({
+      ...(field === "contextTokens" ? { targetContextTokens: value } : {}),
+      ...(field === "parallelism" ? { targetParallelism: value } : {}),
+      ...(field === "targetTokens" ? { targetTokens: value } : {}),
+      ...(field === "minimumObservedTokens" ? { targetMinimumObservedTokens: value } : {}),
+      ...(recommendedMinimum !== null ? { targetMinimumObservedTokens: recommendedMinimum } : {}),
+    });
+    setSelectionError(null);
+    setPhase({ kind: "form" });
+  };
   const startRun = () => {
+    if (targetedScope && (!recommendationCategory || !evalFloorProfile)) {
+      setSelectionError("Choose a recommendation category and eval floor before starting.");
+      return;
+    }
+    if (scopePolicy.compareModels && recommendationCategory !== "best-balanced-model") {
+      setSelectionError("Compare models requires the Best-balanced model recommendation.");
+      return;
+    }
+    if (scopePolicy.optimizeModel && recommendationCategory === "best-balanced-model") {
+      setSelectionError("Best-balanced model is available only in Compare models.");
+      return;
+    }
+    if (targetedScope && minimalPolling) {
+      setSelectionError("Targeted campaigns require full telemetry. Disable minimal polling before starting.");
+      return;
+    }
+    if (targetedScope) {
+      if (!optimizeTarget) {
+        setSelectionError("Complete every target field before starting.");
+        return;
+      }
+      if (optimizeTarget.minimumObservedTokens > optimizeTarget.targetTokens) {
+        setSelectionError("Minimum observed tokens cannot exceed target tokens.");
+        return;
+      }
+      if (optimizeTarget.targetTokens >= optimizeTarget.contextTokens) {
+        setSelectionError("Target tokens must be lower than the configured target context.");
+        return;
+      }
+    }
+    if (scopePolicy.optimizeModel) {
+      if (!model || !selectedModelChoice) {
+        setSelectionError("Optimize model requires exactly one selected model.");
+        return;
+      }
+      if (fetchCatalog && !selectedModelChoice.catalogId) {
+        setSelectionError("Choose one exact catalog entry for Optimize model.");
+        return;
+      }
+      if (!fetchCatalog && !selectedModelChoice.modelPath) {
+        setSelectionError("Choose one exact local GGUF file for Optimize model.");
+        return;
+      }
+    }
+    if (scopePolicy.compareModels) {
+      if (model !== null || distinctGuidedModelCount < 2) {
+        setSelectionError("Compare models requires at least two distinct models in the selected scope.");
+        return;
+      }
+      if (!onCampaign) {
+        setSelectionError("Compare models campaign runner is unavailable.");
+        return;
+      }
+    }
     if (!llamaConfigured && !llamaDecision) {
       setLlamaSourceCursor(0);
       setPhase({ kind: "llamaSource" });
@@ -702,7 +1283,6 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     }
     startAfterLlamaSetup();
   };
-
   const submitDownloadVersion = () => {
     const build = normalizeLlamaBuildInput(llamaVersionInput);
     if (build === null) {
@@ -777,14 +1357,33 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
       case "fetch": {
         const nextFetch = !fetchCatalog;
         const nextChoices = nextFetch ? scopedCatalogModels : localModels;
-        const nextModel = model && nextChoices.includes(model) ? model : null;
+        const nextModel = targetedScope
+          ? null
+          : model && nextChoices.includes(model) ? model : null;
         setFetchCatalog(nextFetch);
+        setCustomCtxSizes(null);
+        if (nextFetch) {
+          setCustomModelPaths(null);
+        } else {
+          setCustomIds("");
+          setSelectedScopeNames([currentPreset]);
+        }
+        if (nextFetch && targetedScope) setDownloadRetention("keep-all");
         if (nextModel !== model) setModel(nextModel);
-        onSessionChange?.({ fetchCatalog: nextFetch, model: nextModel });
+        onSessionChange?.({
+          fetchCatalog: nextFetch,
+          model: nextModel,
+          customCtxSizes: null,
+          ...(nextFetch ? { customModelPaths: null } : { customIds: "" }),
+          ...(nextFetch && targetedScope ? { downloadRetention: "keep-all" as const } : {}),
+        });
         break;
       }
       case "preset": {
-        if (!fetchCatalog) break;
+        if (!fetchCatalog) {
+          if (scopePolicy.compareModels) setPhase({ kind: "custom" });
+          break;
+        }
         openScopeSelector();
         break;
       }
@@ -797,8 +1396,93 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
       case "scope": {
         const nextScope = next(BENCHMARK_SCOPE_VALUES, benchmarkScope);
         const nextPolicy = policyForBenchmarkScope(nextScope);
+        const nextTargeted = nextPolicy.optimizeModel || nextPolicy.compareModels;
+        const nextCategory = nextPolicy.compareModels
+          ? "best-balanced-model" as const
+          : recommendationCategory === "best-balanced-model" ? null : recommendationCategory;
         setBenchmarkScope(nextScope);
-        onSessionChange?.({ benchmarkScope: nextScope, workloadSweep: nextPolicy.workloadSweep });
+        setRecommendationCategory(nextCategory);
+        if (nextPolicy.compareModels && model !== null) setModel(null);
+        if (nextTargeted && minimalPolling) setMinimalPolling(false);
+        if (nextTargeted && fetchCatalog) setDownloadRetention("keep-all");
+        onSessionChange?.({
+          benchmarkScope: nextScope,
+          workloadSweep: nextPolicy.workloadSweep,
+          recommendationCategory: nextCategory,
+          ...(nextPolicy.compareModels ? { model: null } : {}),
+          ...(nextTargeted && minimalPolling ? { minimalPolling: false } : {}),
+          ...(nextTargeted && fetchCatalog ? { downloadRetention: "keep-all" as const } : {}),
+        });
+        break;
+      }
+      case "targetSetup": {
+        const nextCustom = !targetCustom;
+        setTargetCustom(nextCustom);
+        if (nextCustom) {
+          onSessionChange?.({ targetCustom: true });
+        } else {
+          const minimum = targetTokens === null ? null : recommendedMinimumObservedTokens(targetTokens);
+          setTargetParallelism(1);
+          setTargetWorkloadKind("kv-fill");
+          setTargetPrimaryKvProfile("f16");
+          setTargetMinimumObservedTokens(minimum);
+          onSessionChange?.({
+            targetCustom: false,
+            targetParallelism: 1,
+            targetWorkloadKind: "kv-fill",
+            targetPrimaryKvProfile: "f16",
+            targetMinimumObservedTokens: minimum,
+          });
+        }
+        setSelectionError(null);
+        break;
+      }
+      case "targetContext": setPhase({ kind: "targetContextChoice" }); break;
+      case "targetParallel": openTargetNumberInput("parallelism"); break;
+      case "targetTokens": openTargetNumberInput("targetTokens"); break;
+      case "targetMinimum": openTargetNumberInput("minimumObservedTokens"); break;
+      case "targetKind": {
+        const nextKind = targetWorkloadKind
+          ? next(TARGET_WORKLOAD_KIND_VALUES, targetWorkloadKind)
+          : TARGET_WORKLOAD_KIND_VALUES[0];
+        setTargetWorkloadKind(nextKind);
+        setSelectionError(null);
+        onSessionChange?.({ targetWorkloadKind: nextKind });
+        break;
+      }
+      case "targetKv": {
+        const nextKv = targetPrimaryKvProfile
+          ? next(PRIMARY_KV_PROFILE_VALUES, targetPrimaryKvProfile)
+          : PRIMARY_KV_PROFILE_VALUES[0];
+        setTargetPrimaryKvProfile(nextKv);
+        setSelectionError(null);
+        onSessionChange?.({ targetPrimaryKvProfile: nextKv });
+        break;
+      }
+      case "capabilityClass": {
+        const values: readonly CapabilityClassFilter[] = [null, ...GUIDED_SELECTABLE_CAPABILITY_CLASSES];
+        const nextFilter = next(values, capabilityClassFilter);
+        setCapabilityClassFilter(nextFilter);
+        onSessionChange?.({ capabilityClassFilter: nextFilter });
+        break;
+      }
+      case "category": {
+        const categoryValues = RECOMMENDATION_CATEGORY_VALUES.filter((value) => value !== "best-balanced-model");
+        const nextCategory = recommendationCategory && recommendationCategory !== "best-balanced-model"
+          ? next(categoryValues, recommendationCategory)
+          : categoryValues[0];
+        setRecommendationCategory(nextCategory);
+        setSelectionError(null);
+        onSessionChange?.({ recommendationCategory: nextCategory });
+        break;
+      }
+      case "floor": {
+        const nextProfile = evalFloorProfile
+          ? next(EVAL_FLOOR_PROFILE_VALUES, evalFloorProfile)
+          : EVAL_FLOOR_PROFILE_VALUES[0];
+        setEvalFloorProfile(nextProfile);
+        setSelectionError(null);
+        onSessionChange?.({ evalFloorProfile: nextProfile });
         break;
       }
       case "runs": {
@@ -811,12 +1495,6 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
         const nextRetention = next(DOWNLOAD_RETENTION_VALUES, downloadRetention);
         setDownloadRetention(nextRetention);
         onSessionChange?.({ downloadRetention: nextRetention });
-        break;
-      }
-      case "prefer": {
-        const nextPrefer = !preferSpeed;
-        setPreferSpeed(nextPrefer);
-        onSessionChange?.({ preferSpeed: nextPrefer });
         break;
       }
       case "polling": {
@@ -846,12 +1524,18 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
 
   function saveModelFolder(path: string, created: boolean) {
     const count = countGgufModels(path);
-    const names = scanLocalModelNames(path);
     updateLocalConfigField("scan_paths", [path]);
     setModelFolder(path);
-    if (!fetchCatalog && model && !names.includes(model)) {
+    if (!fetchCatalog) {
+      setCustomModelPaths(null);
+      setCustomCtxSizes(null);
       setModel(null);
-      onSessionChange?.({ modelFolder: path, model: null });
+      onSessionChange?.({
+        modelFolder: path,
+        model: null,
+        customModelPaths: null,
+        customCtxSizes: null,
+      });
     } else {
       onSessionChange?.({ modelFolder: path });
     }
@@ -895,7 +1579,29 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     // The custom phase delegates all input handling to CustomScopeView
     // (which has its own useInput inside) so we MUST not also consume
     // keystrokes here — otherwise the picker can't toggle.
-    if (phase.kind === "custom") return;
+    if (phase.kind === "custom" || phase.kind === "targetContextChoice") return;
+    if (phase.kind === "targetNumberInput") {
+      if (key.escape) { setPhase({ kind: "form" }); return; }
+      if (key.return) {
+        const value = Number(targetNumberDraft);
+        if (!Number.isSafeInteger(value) || value <= 0) {
+          setPhase({ ...phase, error: "Enter a positive whole number." });
+          return;
+        }
+        saveTargetNumber(phase.field, value);
+        return;
+      }
+      if (key.backspace || key.delete || input === "\u007f") {
+        setTargetNumberDraft(value => value.slice(0, -1));
+        setPhase({ kind: "targetNumberInput", field: phase.field });
+        return;
+      }
+      if (input && /^\d+$/.test(input)) {
+        setTargetNumberDraft(value => (value + input).slice(0, 10));
+        setPhase({ kind: "targetNumberInput", field: phase.field });
+      }
+      return;
+    }
     if (phase.kind === "modelFolderInput") {
       if (key.escape) { setPhase({ kind: "form" }); return; }
       if (key.return) {
@@ -1109,6 +1815,35 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
     else if (key.escape || input === "q") onCancel();
   });
 
+  if (phase.kind === "targetContextChoice") {
+    return (
+      <TargetContextChoiceView
+        options={availableTargetContextOptions}
+        current={targetContextTokens}
+        onSelect={(value) => saveTargetNumber("contextTokens", value)}
+        onManual={() => openTargetNumberInput("contextTokens")}
+        onCancel={() => setPhase({ kind: "form" })}
+      />
+    );
+  }
+  if (phase.kind === "targetNumberInput") {
+    const label = phase.field === "contextTokens" ? "context capacity tokens"
+      : phase.field === "parallelism" ? "parallelism"
+        : phase.field === "targetTokens" ? "validation depth tokens"
+          : targetWorkloadKind === "prefill" ? "minimum prompt evidence tokens"
+            : "minimum cached evidence tokens";
+    return (
+      <Box flexDirection="column">
+        <Text bold color="cyan">{label}</Text>
+        <Box marginTop={1} flexDirection="column">
+          <Text>value: <Text color="cyan">{targetNumberDraft || "(empty)"}</Text></Text>
+          {phase.error && <Text color="red">{phase.error}</Text>}
+        </Box>
+        <Box marginTop={1}><Text dimColor>enter saves | backspace edits | esc cancels</Text></Box>
+      </Box>
+    );
+  }
+
   if (phase.kind === "llamaSource") {
     const sourceRows = [
       "download official llama.cpp",
@@ -1243,7 +1978,7 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
           <Text>already available locally: <Text color="green">{phase.cachedCount}</Text></Text>
           <Text>files to download: <Text color={phase.toDownload > 0 ? "yellow" : "green"}>{phase.toDownload}</Text></Text>
           <Text>total download transfer: <Text color="cyan">{formatBytes(phase.totalDownload)}</Text></Text>
-          <Text>peak disk working-set (largest single file): <Text color="cyan">{formatBytes(phase.required)}</Text></Text>
+          <Text>additional disk required by retention policy: <Text color="cyan">{formatBytes(phase.required)}</Text></Text>
           <Text>free on destination: <Text color={sufficient ? "green" : "red"}>{formatBytes(phase.available)}</Text></Text>
         </Box>
         <Box marginTop={1}>
@@ -1251,8 +1986,9 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
             <Text color="yellow">
               The campaign will transfer {formatBytes(phase.totalDownload)} in total
               {phase.cachedCount > 0 ? ` (${phase.cachedCount} already cached).` : "."}
-              Rotation will hold up to {formatBytes(phase.required)} on disk at peak
-              (one model at a time). Proceed?
+              {effectiveDownloadRetention === "keep-all"
+                ? ` Keeping all downloads requires ${formatBytes(phase.required)} of additional disk. Proceed?`
+                : ` Cleanup needs up to ${formatBytes(phase.required)} for the largest downloaded file. Proceed?`}
             </Text>
           ) : (
             <Text color="red">
@@ -1314,14 +2050,60 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
   }
 
   if (phase.kind === "custom") {
+    if (!fetchCatalog && scopePolicy.compareModels) {
+      return (
+        <CustomScopeView
+          singleContext
+          initialContext={targetContextTokens}
+          initialContextSizes={customCtxSizes}
+          modelChoices={localCustomScopeChoices}
+          initialSelectedValues={customModelPaths ?? []}
+          allowSavePreset={false}
+          backLabel="back to Compare models"
+          onSubmitValues={(modelPaths, ctxSizes) => {
+            const selectedContexts = ctxSizes && ctxSizes.length > 0 ? ctxSizes : null;
+            const derivedTargetContext = targetContextFromSelection(selectedContexts, true);
+            setCustomModelPaths(modelPaths);
+            setCustomIds("");
+            setCustomCtxSizes(selectedContexts);
+            if (derivedTargetContext !== null) setTargetContextTokens(derivedTargetContext);
+            setSelectedScopeNames([]);
+            setCurrentPresetName("all");
+            onSessionChange?.({
+              currentPreset: "all",
+              customIds: "",
+              customModelPaths: modelPaths,
+              customCtxSizes: selectedContexts,
+              ...(derivedTargetContext !== null ? { targetContextTokens: derivedTargetContext } : {}),
+            });
+            setPhase({ kind: "form" });
+          }}
+          onCancel={() => setPhase({ kind: "form" })}
+        />
+      );
+    }
     return (
       <CustomScopeView
+        singleContext={targetedScope}
+        initialContext={targetContextTokens}
+        initialCatalogIds={customIds.split(",").map(id => id.trim()).filter(Boolean)}
+        initialContextSizes={customCtxSizes}
         onSubmit={(idList, ctxSizes) => {
+          const selectedContexts = ctxSizes && ctxSizes.length > 0 ? ctxSizes : null;
+          const derivedTargetContext = targetContextFromSelection(selectedContexts, targetedScope);
           setCustomIds(idList);
-          setCustomCtxSizes(ctxSizes && ctxSizes.length > 0 ? ctxSizes : null);
+          setCustomModelPaths(null);
+          setCustomCtxSizes(selectedContexts);
+          if (derivedTargetContext !== null) setTargetContextTokens(derivedTargetContext);
           setSelectedScopeNames([]);
           setCurrentPresetName("all");
-          onSessionChange?.({ currentPreset: "all", customIds: idList, customCtxSizes: ctxSizes && ctxSizes.length > 0 ? ctxSizes : null });
+          onSessionChange?.({
+            currentPreset: "all",
+            customIds: idList,
+            customModelPaths: null,
+            customCtxSizes: selectedContexts,
+            ...(derivedTargetContext !== null ? { targetContextTokens: derivedTargetContext } : {}),
+          });
           setPhase({ kind: "form" });
         }}
         onCancel={() => setPhase({ kind: "form" })}
@@ -1351,19 +2133,21 @@ export function GuidedRunView({ onRun, onCancel, session, onSessionChange }: Pro
 
   return (
     <Box flexDirection="column">
-      <Text bold color="cyan">all — configure</Text>
+      <Text bold color="cyan">{scopePolicy.compareModels ? "compare models - configure" : scopePolicy.optimizeModel ? "optimize model - configure" : "guided run - configure"}</Text>
       <Box marginTop={1}><Text dimColor>destination: {destination}</Text></Box>
       <Box marginTop={1} flexDirection="column">
         {rows.map((row, i) => {
           const selected = i === cursor;
           const isDisabled = (row as { disabled?: boolean }).disabled === true;
+          const indent = (row as { indent?: number }).indent ?? 0;
           return (
             <Text key={row.kind} color={selected ? "cyan" : undefined} inverse={selected} dimColor={isDisabled}>
-              {selected ? "> " : "  "}{row.label}
+              {selected ? "> " : "  "}{" ".repeat(indent)}{row.label}
             </Text>
           );
         })}
       </Box>
+      {selectionError && <Box marginTop={1}><Text color="yellow">{selectionError}</Text></Box>}
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>
           tip: close other apps before launching. results are not reliable when heavy workloads
