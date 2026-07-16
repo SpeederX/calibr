@@ -54,3 +54,34 @@ test('Report V2 source and package scripts keep generation reviewable', () => {
   assert.match(packageJson.scripts['check:report-v2'], /typecheck:report-v2/);
   assert.match(packageJson.scripts['bundle-engine'], /check:report-v2/);
 });
+
+test('Report V2 leaderboard stays observational and capability-scoped', () => {
+  assert.match(shell, /id="leaderboard"/);
+  assert.match(shell, /href="#leaderboard" data-report-nav/);
+  for (const filter of ['capability', 'model', 'workload', 'status']) {
+    assert.ok(app.includes(`"leaderboard-${filter}"`), filter);
+  }
+  assert.match(app, /No score is calculated/);
+  assert.match(app, /within each comparable workload slice/);
+  assert.match(app, /filters and sorting do not recalculate eligibility, dominance, or the recommendation/);
+  assert.doesNotMatch(app, /leaderboardScore|compositeScore/);
+});
+
+test('Report V2 leaderboard positions are scoped to recorded workload slices', () => {
+  assert.match(app, /function leaderboardWorkloadSlice/);
+  for (const field of [
+    'workload_kind',
+    'workload_id',
+    'kv_fill_target_tokens',
+    'prefill_target_tokens',
+    'requested_context_size',
+    'requested_parallel',
+    'requested_cache_type_k',
+    'requested_cache_type_v',
+  ]) {
+    assert.ok(app.includes(field), field);
+  }
+  assert.match(app, /class="leaderboard-slice"/);
+  assert.match(app, /one matching workload, target depth, context, parallelism, and KV profile/);
+  assert.match(shell, /comparable workload slices/);
+});

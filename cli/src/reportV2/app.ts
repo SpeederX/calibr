@@ -1011,6 +1011,328 @@ function measuredStatusText(row) {
   return row?.ok === true ? "Measured" : (row?.ok === false ? "Failed" : "Unknown");
 }
 
+function linkedCapabilityClasses(policy) {
+  const index = new Map();
+  if (!isLayer2Policy(policy)) return index;
+  const add = (row, capabilityClass) => {
+    const key = rowReference(row)?.key;
+    if (key) index.set(key, capabilityClass);
+  };
+  for (const group of policy.groups) {
+    const capabilityClass = String(group?.capabilityClass || "unknown").trim().toLowerCase() || "unknown";
+    for (const model of group?.modelFrontiers || []) {
+      for (const candidate of model?.localDecision?.candidates || []) {
+        add(candidate?.candidate?.baseline, capabilityClass);
+        for (const workload of candidate?.workloads || []) add(workload?.result, capabilityClass);
+        for (const workload of Object.values(candidate?.candidate?.workloads || {})) add(workload, capabilityClass);
+      }
+    }
+  }
+  return index;
+}
+
+const LINKED_CAPABILITY_CLASSES = linkedCapabilityClasses(POLICY_DECISION || {});
+const CAPABILITY_CLASS_ORDER = Object.freeze(["micro", "small", "medium", "large", "xlarge", "frontier", "unknown"]);
+
+function leaderboardCapabilityClass(row) {
+  const measured = String(row?.capability_class || "").trim().toLowerCase();
+  const linked = LINKED_CAPABILITY_CLASSES.get(rowReference(row)?.key);
+  return measured || linked || "unknown";
+}
+
+function leaderboardModelLabel(row) {
+  return modelIdentityLabel({
+    model:row?.model || "Unknown model",
+    variant:row?.variant || null,
+    modelPath:row?.model_path || null,
+  });
+}
+
+const LEADERBOARD_COLUMNS = Object.freeze([
+  { key:"model", label:"Model and configuration", numeric:false, defaultDirection:"asc", explanation:"Exact model identity and measured run configuration." },
+  { key:"workload", label:"Workload", numeric:false, defaultDirection:"asc", explanation:"Recorded baseline, prefill, KV-fill, or control workload." },
+  { key:"status", label:"Status", numeric:false, defaultDirection:"asc", explanation:"Whether this result row completed with valid measurements." },
+  { key:"eval", label:"Eval", numeric:true, defaultDirection:"desc", explanation:"Measured token-generation throughput in tokens per second. Higher values sort first by default." },
+  { key:"preparation", label:"Preparation", numeric:true, defaultDirection:"asc", explanation:"Measured context-preparation time in milliseconds. Lower values sort first by default." },
+  { key:"vram", label:"VRAM peak", numeric:true, defaultDirection:"asc", explanation:"Absolute peak VRAM in MiB. Lower values sort first by default." },
+  { key:"ram", label:"RAM peak", numeric:true, defaultDirection:"asc", explanation:"Absolute peak host RAM in MiB. Lower values sort first by default." },
+  { key:"shared", label:"Shared", numeric:true, defaultDirection:"asc", explanation:"Absolute observed WDDM shared allocation in MiB. Lower values sort first by default." },
+]);
+
+const leaderboardState = {
+  capability:"all",
+  model:"all",
+  workload:"all",
+  status:"all",
+  sortKey:"eval",
+  sortDirection:"desc",
+};
+
+function leaderboardSortValue(row, key) {
+  if (key === "model") return leaderboardModelLabel(row) + " " + configDescriptor(row);
+  if (key === "workload") return workloadLabel(row);
+  if (key === "status") return measuredStatusText(row);
+  if (key === "eval") return finite(row?.eval_tps);
+  if (key === "preparation") return measuredPreparation(row);
+  if (key === "vram") return measuredVram(row);
+  if (key === "ram") return finite(row?.ram_used_peak_mib);
+  if (key === "shared") return finite(row?.shared_peak_mib);
+  return null;
+}
+
+function sortLeaderboardRows(rows) {
+  return rows.slice().sort((left, right) => {
+    const leftValue = leaderboardSortValue(left, leaderboardState.sortKey);
+    const rightValue = leaderboardSortValue(right, leaderboardState.sortKey);
+    const leftMissing = leftValue === null || leftValue === undefined || leftValue === "";
+    const rightMissing = rightValue === null || rightValue === undefined || rightValue === "";
+    if (leftMissing !== rightMissing) return leftMissing ? 1 : -1;
+    let compared = 0;
+    if (!leftMissing) {
+      compared = typeof leftValue === "number" && typeof rightValue === "number"
+        ? leftValue - rightValue
+        : String(leftValue).localeCompare(String(rightValue), undefined, { numeric:true, sensitivity:"base" });
+    }
+    if (compared) return leaderboardState.sortDirection === "asc" ? compared : -compared;
+    return String(rowReference(left)?.key || "").localeCompare(String(rowReference(right)?.key || ""));
+  });
+}
+
+function leaderboardFilteredRows() {
+  return VIEW.filter(row => {
+    if (leaderboardState.capability !== "all" && leaderboardCapabilityClass(row) !== leaderboardState.capability) return false;
+    if (leaderboardState.model !== "all" && leaderboardModelLabel(row) !== leaderboardState.model) return false;
+    if (leaderboardState.workload !== "all" && workloadLabel(row) !== leaderboardState.workload) return false;
+    return leaderboardState.status === "all" || measuredStatusText(row) === leaderboardState.status;
+  });
+}
+
+function leaderboardFilterOptions(rows, select) {
+  return [...new Set(rows.map(select).filter(Boolean))]
+    .sort((left, right) => String(left).localeCompare(String(right), undefined, { numeric:true, sensitivity:"base" }));
+}
+
+function leaderboardSelectHtml(id, label, allLabel, options, selected, formatLabel = value => value) {
+  const optionHtml = options.map(value => '<option value="' + esc(value) + '"'
+    + (value === selected ? " selected" : "") + '>' + esc(formatLabel(value)) + '</option>').join("");
+  return '<div class="leaderboard-filter"><label for="' + esc(id) + '">' + esc(label) + '</label>'
+    + '<select id="' + esc(id) + '" data-leaderboard-filter="' + esc(id.replace("leaderboard-", "")) + '">'
+    + '<option value="all">' + esc(allLabel) + '</option>' + optionHtml + '</select></div>';
+}
+
+function leaderboardStatusHtml(row) {
+  if (row?.ok === true) return '<span class="status ok">Measured</span>';
+  if (row?.ok === false) return '<span class="status bad">Failed</span>';
+  return '<span class="status warn">Unknown</span>';
+}
+
+function leaderboardHeaderHtml(column) {
+  const active = leaderboardState.sortKey === column.key;
+  const ariaSort = active ? (leaderboardState.sortDirection === "asc" ? "ascending" : "descending") : "none";
+  const marker = active ? leaderboardState.sortDirection : "sort";
+  return '<th scope="col" class="' + (column.numeric ? "num" : "") + '" aria-sort="' + ariaSort + '">'
+    + '<button type="button" class="sort-button" data-leaderboard-sort="' + esc(column.key)
+    + '" title="' + esc(column.explanation) + '">' + esc(column.label)
+    + '<span class="sort-marker" aria-hidden="true">' + esc(marker) + '</span></button></th>';
+}
+
+function leaderboardRowHtml(row, position) {
+  return '<tr><td class="num leaderboard-position">' + fmt(position, 0) + '</td>'
+    + '<td><div class="config-title">' + esc(leaderboardModelLabel(row)) + '</div><div class="config-subtitle">' + configDescriptor(row) + '</div></td>'
+    + '<td>' + esc(workloadLabel(row)) + '</td>'
+    + '<td>' + leaderboardStatusHtml(row) + '</td>'
+    + '<td class="num">' + fmtTps(row?.eval_tps) + '</td>'
+    + '<td class="num">' + fmtMs(measuredPreparation(row)) + '</td>'
+    + '<td class="num">' + fmtMib(measuredVram(row)) + '</td>'
+    + '<td class="num">' + fmtMib(row?.ram_used_peak_mib) + '</td>'
+    + '<td class="num">' + fmtMib(row?.shared_peak_mib) + '</td></tr>';
+}
+
+function capabilityClassSort(left, right) {
+  const leftIndex = CAPABILITY_CLASS_ORDER.indexOf(left);
+  const rightIndex = CAPABILITY_CLASS_ORDER.indexOf(right);
+  const normalizedLeft = leftIndex < 0 ? CAPABILITY_CLASS_ORDER.length - 1 : leftIndex;
+  const normalizedRight = rightIndex < 0 ? CAPABILITY_CLASS_ORDER.length - 1 : rightIndex;
+  return normalizedLeft - normalizedRight || left.localeCompare(right);
+}
+
+function positiveRecordedNumber(value) {
+  const number = finite(value);
+  return number !== null && number > 0 ? number : null;
+}
+
+function leaderboardSliceTarget(row, workloadKind) {
+  if (workloadKind === "kv-fill") {
+    return positiveRecordedNumber(row?.kv_fill_target_tokens) ?? positiveRecordedNumber(row?.target_tokens);
+  }
+  if (workloadKind === "prefill") {
+    return positiveRecordedNumber(row?.prefill_target_tokens) ?? positiveRecordedNumber(row?.target_tokens);
+  }
+  return null;
+}
+
+function compactTargetTokens(value) {
+  const tokens = positiveRecordedNumber(value);
+  if (tokens === null) return "target not recorded";
+  return tokens >= 1000 ? fmt(tokens / 1000, tokens % 1000 ? 1 : 0) + "K" : fmt(tokens, 0);
+}
+
+function leaderboardWorkloadSlice(row) {
+  const workloadKind = String(row?.workload_kind || "").trim().toLowerCase() || "unknown";
+  const workloadId = String(row?.workload_id || "").trim();
+  const targetTokens = leaderboardSliceTarget(row, workloadKind);
+  const contextTokens = positiveRecordedNumber(row?.requested_context_size)
+    ?? positiveRecordedNumber(row?.effective_context_size);
+  const parallelism = positiveRecordedNumber(row?.requested_parallel)
+    ?? positiveRecordedNumber(row?.effective_n_parallel);
+  const cacheTypeK = String(row?.requested_cache_type_k || "").trim().toLowerCase();
+  const cacheTypeV = String(row?.requested_cache_type_v || "").trim().toLowerCase();
+  const targetRequired = workloadKind === "kv-fill" || workloadKind === "prefill";
+  const comparable = workloadKind !== "unknown"
+    && Boolean(workloadId)
+    && (!targetRequired || targetTokens !== null)
+    && contextTokens !== null
+    && parallelism !== null
+    && Boolean(cacheTypeK && cacheTypeV);
+  const fingerprint = [
+    workloadKind,
+    workloadId || "unknown-id",
+    targetRequired ? targetTokens ?? "unknown-depth" : "not-applicable",
+    contextTokens ?? "unknown-context",
+    parallelism ?? "unknown-parallel",
+    cacheTypeK || "unknown-kv-k",
+    cacheTypeV || "unknown-kv-v",
+  ];
+  if (!comparable) {
+    fingerprint.push(rowReference(row)?.key || `unlinked-row-${VIEW.indexOf(row)}`);
+  }
+  const workloadTitle = workloadKind === "kv-fill"
+    ? "KV fill"
+    : workloadKind === "prefill"
+      ? "Prefill"
+      : workloadKind === "baseline"
+        ? (row?.control_kind ? workloadLabel(row) : "Baseline")
+        : humanClass(workloadKind);
+  const title = targetRequired ? `${workloadTitle} ${compactTargetTokens(targetTokens)}` : workloadTitle;
+  const kvProfile = cacheTypeK && cacheTypeV
+    ? (cacheTypeK === cacheTypeV ? cacheTypeK : `${cacheTypeK}/${cacheTypeV}`)
+    : "not recorded";
+  const details = [
+    contextTokens === null ? "Context not recorded" : `${fmt(contextTokens, 0)} context`,
+    parallelism === null ? "Parallelism not recorded" : `parallel ${fmt(parallelism, 0)}`,
+    `KV ${kvProfile}`,
+    comparable ? "comparable dimensions recorded" : "comparability incomplete",
+  ].join(" | ");
+  return {
+    key:fingerprint.join("\u001f"),
+    title,
+    details,
+    workloadKind,
+    targetTokens,
+    comparable,
+  };
+}
+
+function leaderboardSliceSort(left, right) {
+  const kindOrder = { baseline:0, prefill:1, "kv-fill":2, unknown:3 };
+  const leftKind = kindOrder[left.workloadKind] ?? 3;
+  const rightKind = kindOrder[right.workloadKind] ?? 3;
+  return leftKind - rightKind
+    || (left.targetTokens ?? Number.MAX_SAFE_INTEGER) - (right.targetTokens ?? Number.MAX_SAFE_INTEGER)
+    || left.title.localeCompare(right.title, undefined, { numeric:true, sensitivity:"base" })
+    || left.details.localeCompare(right.details, undefined, { numeric:true, sensitivity:"base" });
+}
+
+function leaderboardGroupsHtml(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const capabilityClass = leaderboardCapabilityClass(row);
+    const group = groups.get(capabilityClass) || [];
+    group.push(row);
+    groups.set(capabilityClass, group);
+  }
+  if (!groups.size) return '<div class="empty">No measured row matches these leaderboard filters.</div>';
+  return [...groups.keys()].sort(capabilityClassSort).map(capabilityClass => {
+    const groupRows = groups.get(capabilityClass);
+    const groupLabel = humanClass(capabilityClass);
+    const slices = new Map();
+    for (const row of groupRows) {
+      const descriptor = leaderboardWorkloadSlice(row);
+      const slice = slices.get(descriptor.key) || { descriptor, rows:[] };
+      slice.rows.push(row);
+      slices.set(descriptor.key, slice);
+    }
+    const sliceHtml = [...slices.values()].sort((left, right) => leaderboardSliceSort(left.descriptor, right.descriptor))
+      .map(slice => {
+        const sliceRows = sortLeaderboardRows(slice.rows);
+        const body = sliceRows.map((row, index) => leaderboardRowHtml(row, index + 1)).join("");
+        return '<div class="leaderboard-slice"><div class="leaderboard-slice-heading"><h4>' + esc(slice.descriptor.title)
+          + '</h4><span>' + esc(slice.descriptor.details) + '</span></div>'
+          + '<div class="table-wrap"><table class="leaderboard-table"><caption class="visually-hidden">'
+          + esc(groupLabel) + ' capability, ' + esc(slice.descriptor.title) + ', ordered by '
+          + esc(leaderboardState.sortKey) + ' ' + esc(leaderboardState.sortDirection) + '</caption>'
+          + '<thead><tr><th scope="col" class="num leaderboard-position">Order</th>'
+          + LEADERBOARD_COLUMNS.map(leaderboardHeaderHtml).join("") + '</tr></thead><tbody>' + body + '</tbody></table></div></div>';
+      }).join("");
+    return '<div class="leaderboard-group"><div class="leaderboard-group-heading"><h3>' + esc(groupLabel)
+      + ' capability</h3><span>' + groupRows.length + ' measured ' + (groupRows.length === 1 ? "row" : "rows") + '</span></div>'
+      + sliceHtml + '</div>';
+  }).join("");
+}
+
+function renderLeaderboardContent(root) {
+  const capabilityOptions = leaderboardFilterOptions(VIEW, leaderboardCapabilityClass).sort(capabilityClassSort);
+  const modelOptions = leaderboardFilterOptions(VIEW, leaderboardModelLabel);
+  const workloadOptions = leaderboardFilterOptions(VIEW, workloadLabel);
+  const statusOptions = leaderboardFilterOptions(VIEW, measuredStatusText);
+  const rows = leaderboardFilteredRows();
+  const sortColumn = LEADERBOARD_COLUMNS.find(column => column.key === leaderboardState.sortKey);
+  root.innerHTML = '<div class="leaderboard-tools">'
+    + leaderboardSelectHtml("leaderboard-capability", "Capability class", "All capability classes", capabilityOptions, leaderboardState.capability, humanClass)
+    + leaderboardSelectHtml("leaderboard-model", "Model", "All models", modelOptions, leaderboardState.model)
+    + leaderboardSelectHtml("leaderboard-workload", "Workload", "All workloads", workloadOptions, leaderboardState.workload)
+    + leaderboardSelectHtml("leaderboard-status", "Status", "All statuses", statusOptions, leaderboardState.status)
+    + '</div><div class="leaderboard-context"><p id="leaderboard-count" role="status" aria-live="polite">'
+    + rows.length + ' of ' + VIEW.length + ' measured rows shown; ordered by ' + esc(sortColumn?.label || leaderboardState.sortKey)
+    + ' ' + esc(leaderboardState.sortDirection === "asc" ? "ascending" : "descending") + ' within each comparable workload slice.</p></div>'
+    + '<div class="notice info leaderboard-disclaimer" role="note"><b>Observational view only.</b> No score is calculated. Position reflects the current table order inside one capability class and one matching workload, target depth, context, parallelism, and KV profile; filters and sorting do not recalculate eligibility, dominance, or the recommendation.</div>'
+    + leaderboardGroupsHtml(rows);
+}
+
+function bindLeaderboardControls(root) {
+  if (!root || typeof root.addEventListener !== "function" || root.__calibrLeaderboardBound) return;
+  root.__calibrLeaderboardBound = true;
+  root.addEventListener("change", event => {
+    const select = event.target?.closest?.("select[data-leaderboard-filter]");
+    if (!select) return;
+    leaderboardState[select.dataset.leaderboardFilter] = select.value;
+    renderLeaderboardContent(root);
+  });
+  root.addEventListener("click", event => {
+    const button = event.target?.closest?.("button[data-leaderboard-sort]");
+    if (!button) return;
+    const key = button.dataset.leaderboardSort;
+    if (leaderboardState.sortKey === key) {
+      leaderboardState.sortDirection = leaderboardState.sortDirection === "asc" ? "desc" : "asc";
+    } else {
+      const column = LEADERBOARD_COLUMNS.find(item => item.key === key);
+      leaderboardState.sortKey = key;
+      leaderboardState.sortDirection = column?.defaultDirection || "asc";
+    }
+    renderLeaderboardContent(root);
+  });
+}
+
+function renderLeaderboard() {
+  const root = reportDocument.getElementById("leaderboard-content");
+  if (!VIEW.length) {
+    root.innerHTML = '<div class="empty">No rows match the recommendation provenance.</div>';
+    return;
+  }
+  renderLeaderboardContent(root);
+  bindLeaderboardControls(root);
+}
+
 const MEASURED_COLUMNS = Object.freeze([
   { key:"model", label:"Model and configuration", numeric:false, explanation:"Exact model identity and the user-facing run configuration." },
   { key:"workload", label:"Workload", numeric:false, explanation:"The measured baseline, prefill, KV-fill, or control workload." },
@@ -1392,6 +1714,7 @@ function render() {
     : "A compact view of the selected benchmark session. Technical identifiers stay in row details.";
   renderReportChrome();
   renderSummary();
+  renderLeaderboard();
   renderDecision();
   renderCoverage();
   renderComparison();
