@@ -1784,3 +1784,12 @@ export const CATEGORY_DEFINITIONS: Readonly<Record<DescribableWinnerCategory, Ca
       + "are shown but never changes the grouping itself.",
   },
 };
+
+/**
+ * Look up a category's objective/constraints/baseline/claim-gate/tradeoffs
+ * metadata. Exposed so report V2 and the CLI can render this text without
+ * re-deriving it; no UI consumes it yet.
+ */
+export function describeCategory(category: DescribableWinnerCategory): CategoryDefinition {
+  return CATEGORY_DEFINITIONS[category];
+}
