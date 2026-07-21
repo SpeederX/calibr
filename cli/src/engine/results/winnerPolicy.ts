@@ -799,6 +799,34 @@ function constraintPassed(observed: number, constraint: GuidedAbsoluteResourceCo
   return observed === expected;
 }
 
+// Per-category eligibility switches used by evaluateGuidedWinnerCandidate.
+// Table-driven because each is a single boolean read at one call site; the
+// category's actual ranking/aggregation behavior (below) stays branched where
+// the three categories are not just different flags but different algorithms.
+interface CategoryEligibilityRules {
+  requiresCapabilityMetadata: boolean;
+  requiresKnownKvProfile: boolean;
+  requiresBalancedEvidence: boolean;
+}
+
+const CATEGORY_ELIGIBILITY_RULES: Readonly<Record<GuidedWinnerCategory, CategoryEligibilityRules>> = {
+  "fastest-usable-eval": {
+    requiresCapabilityMetadata: false,
+    requiresKnownKvProfile: false,
+    requiresBalancedEvidence: false,
+  },
+  "right-sized": {
+    requiresCapabilityMetadata: true,
+    requiresKnownKvProfile: true,
+    requiresBalancedEvidence: false,
+  },
+  "best-balanced-config": {
+    requiresCapabilityMetadata: false,
+    requiresKnownKvProfile: true,
+    requiresBalancedEvidence: true,
+  },
+};
+
 export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
   candidate: GuidedWinnerCandidate<T>,
   constraints: GuidedWinnerConstraints,
@@ -823,7 +851,7 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
   if (!nonEmpty(candidate.model)) reasons.add("model_missing");
   const capabilityTotalParams = optionalFiniteNumber(candidate.capabilityTotalParams);
   const capabilitySource = nonEmpty(candidate.capabilitySource);
-  if (category === "right-sized") {
+  if (CATEGORY_ELIGIBILITY_RULES[category].requiresCapabilityMetadata) {
     if (capabilityTotalParams === null || capabilityTotalParams <= 0) reasons.add("capability_total_missing");
     if (!capabilitySource) reasons.add("capability_provenance_missing");
     else if (capabilitySource !== "gguf-tensor-shapes") reasons.add("capability_provenance_invalid");
@@ -882,7 +910,7 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
   const rankingEvalTps = rankingWorkload?.status === "observed" ? rankingWorkload.evalTps : null;
   if (rankingEvalTps === null) reasons.add("ranking_workload_unavailable");
   const kv = guidedKvProfile(rankingWorkload?.result ?? baseline);
-  if ((category === "right-sized" || category === "best-balanced-config") && kv.profile === "unknown") {
+  if (CATEGORY_ELIGIBILITY_RULES[category].requiresKnownKvProfile && kv.profile === "unknown") {
     reasons.add("kv_profile_unknown");
   }
   addResultEvidence(evidence, baseline, "baseline");
@@ -911,10 +939,10 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
     }
   }
 
-  const balancedObservation = category === "best-balanced-config"
+  const balancedObservation = CATEGORY_ELIGIBILITY_RULES[category].requiresBalancedEvidence
     ? balancedAxesForWorkload(rankingWorkload)
     : { axes: null, missing: [] as GuidedBalancedAxisId[] };
-  if (category === "best-balanced-config" && reasons.size === 0) {
+  if (CATEGORY_ELIGIBILITY_RULES[category].requiresBalancedEvidence && reasons.size === 0) {
     for (const axis of balancedObservation.missing) reasons.add(`balanced_metric_missing:${axis}`);
     if (balancedObservation.missing.length === 0
       && !balancedTargetMatchesBaseline(candidate, rankingWorkload?.result ?? null)) {
@@ -1480,6 +1508,22 @@ function rightSizedOrder<T extends WinnerPolicyResult>(
   return 0;
 }
 
+// Table-driven: both arms are a single comparator swap. equivalentTopCandidates
+// (below) stays branched on purpose -- its two arms are different tie-break
+// algorithms (single-axis equality vs. capability+model+kv+eval), not just a
+// different comparator value, so a lookup table would only relocate the branch.
+interface CategoryOrderFn {
+  <T extends WinnerPolicyResult>(
+    left: GuidedWinnerCandidateDecision<T>,
+    right: GuidedWinnerCandidateDecision<T>,
+  ): number;
+}
+
+const CATEGORY_ORDER: Readonly<Record<"fastest-usable-eval" | "right-sized", CategoryOrderFn>> = {
+  "fastest-usable-eval": fastestUsableOrder,
+  "right-sized": rightSizedOrder,
+};
+
 function equivalentTopCandidates<T extends WinnerPolicyResult>(
   category: Exclude<GuidedWinnerCategory, "best-balanced-config">,
   left: GuidedWinnerCandidateDecision<T>,
@@ -1588,7 +1632,7 @@ export function evaluateGuidedWinnerPolicy<T extends WinnerPolicyResult>(
     };
   }
 
-  const order = input.category === "fastest-usable-eval" ? fastestUsableOrder : rightSizedOrder;
+  const order = CATEGORY_ORDER[input.category];
   const eligible = candidates.filter((candidate) => candidate.eligible).sort(order);
   if (eligible.length === 0) {
     return { ...base(), status: "no-winner", reason: "no_eligible_candidate", winner: null };
