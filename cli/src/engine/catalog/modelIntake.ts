@@ -60,6 +60,7 @@ export interface ModelMetadata {
   path: string;
   name: string;
   size_bytes: number;
+  model_size_bytes: number;
   size_mib: number;
   shard_count: number;
   shard_paths: string[];
@@ -67,12 +68,20 @@ export interface ModelMetadata {
   series: string;
   variant: string;
   params_b: number;
+  params_b_source: "gguf-tensor-shapes" | null;
   is_moe: boolean;
   mmproj: string | null;
   dir: string;
   gguf_architecture: string | null;
   gguf_context_length: number | null;
   gguf_block_count: number | null;
+  gguf_total_parameter_count: number | null;
+  gguf_total_parameter_count_source: "gguf-tensor-shapes" | null;
+  gguf_active_parameter_count: number | null;
+  gguf_active_parameter_count_source: "gguf-gemma4-moe-v1" | null;
+  gguf_expert_parameter_count: number | null;
+  gguf_expert_count: number | null;
+  gguf_expert_used_count: number | null;
   gguf_tensor_count: number;
   gguf_tensor_data_offset: number | null;
   gguf_tensor_bytes: number | null;
@@ -182,19 +191,28 @@ export function buildModelMetadata(
     path,
     name,
     size_bytes: sizeBytes,
+    model_size_bytes: sizeBytes,
     size_mib: Math.trunc(sizeBytes / (1024 * 1024)),
     shard_count: 1,
     shard_paths: [path],
     model: id.model,
     series: id.series,
     variant: id.variant,
-    params_b: id.params_b,
+    params_b: header.total_parameter_count === null ? 0 : header.total_parameter_count / 1e9,
+    params_b_source: header.total_parameter_count_source,
     is_moe: id.is_moe_heuristic || (header.expert_tensor_bytes ?? 0) > 0,
     mmproj: fs.pickMmproj(dir),
     dir,
     gguf_architecture: header.architecture,
     gguf_context_length: header.context_length,
     gguf_block_count: header.block_count,
+    gguf_total_parameter_count: header.total_parameter_count,
+    gguf_total_parameter_count_source: header.total_parameter_count_source,
+    gguf_active_parameter_count: header.active_parameter_count,
+    gguf_active_parameter_count_source: header.active_parameter_count_source,
+    gguf_expert_parameter_count: header.expert_parameter_count,
+    gguf_expert_count: header.expert_count,
+    gguf_expert_used_count: header.expert_used_count,
     gguf_tensor_count: header.tensor_count,
     gguf_tensor_data_offset: header.tensor_data_offset,
     gguf_tensor_bytes: header.tensor_bytes,

@@ -14,8 +14,10 @@ then interleaves:
 4. apply the selected retention policy;
 5. continue with the next entry.
 
-This avoids requiring enough free disk for the whole catalog. The exact model
-list, sizes, upstream repositories, and context limits live in
+With cleanup retention, this avoids requiring enough free disk for the whole
+catalog. Keep-all retention requires the full pending transfer, and guided run
+checks that amount before download. The exact model list, sizes, upstream
+repositories, and context limits live in
 `models_catalog.json`; presets live in `default_bench_presets.json`.
 
 Raw catalog commands remain available for maintainers, but they are not the

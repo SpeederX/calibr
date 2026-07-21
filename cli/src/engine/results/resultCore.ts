@@ -1,8 +1,18 @@
 import { deriveMemoryPolicies } from "../bench/memoryPolicy.js";
 import { inferRowRole, type RowRole } from "../rowRole.js";
+import {
+  capabilityClassForTotalParamsB,
+  normalizeExactModelPath,
+  validateGuidedWinnerConstraints,
+  type GuidedLayer2PolicyInput,
+  type GuidedWinnerCandidate,
+  type WinnerPolicyResult,
+} from "./winnerPolicy.js";
 
 export interface BenchItem {
   id?: string;
+  run_config_id?: string | null;
+  workload_id?: string | null;
   label?: string;
   model?: string;
   variant?: string;
@@ -17,10 +27,17 @@ export interface BenchItem {
   fair_control_reason?: string | null;
   prefill_target_tokens?: number;
   kv_fill_target_tokens?: number;
+  conditional_kind?: "kv_rescue" | null;
+  conditional_source_id?: string | null;
   reasoning_mode?: string | null;
   template_note?: string | null;
+  model_size_bytes?: number | null;
   gguf_context_length?: number | null;
   gguf_architecture?: string | null;
+  gguf_total_parameter_count?: number | null;
+  gguf_total_parameter_count_source?: "gguf-tensor-shapes" | null;
+  gguf_active_parameter_count?: number | null;
+  gguf_active_parameter_count_source?: "gguf-gemma4-moe-v1" | null;
   planning_mode?: string | null;
   calibration_id?: string | null;
   predicted_fit_layers?: number | null;
@@ -57,8 +74,6 @@ export interface BenchConfig {
   };
   wddm_detection?: {
     shared_delta_confirm_mib?: number | null;
-    shared_minor_upper_mib?: number | null;
-    shared_pressure_upper_mib?: number | null;
   };
   preferences?: {
     vram_usage_warning_pct?: number | null;
@@ -102,7 +117,8 @@ export interface BenchRun {
   effective_n_parallel?: number | null;
   flash_attention_state?: "enabled" | "disabled" | "auto-disabled" | "unknown" | null;
   fit_status?: string | null;
-  fit_status_source?: "llama.cpp" | "inferred" | null;
+  fit_status_source?: "llama.cpp" | "not-observed" | null;
+  fit_observation_delta?: FitObservationDelta | null;
   unsupported_architecture?: string | null;
   ttft_sec?: number | null;
   prompt_ms?: number | null;
@@ -191,7 +207,7 @@ export interface BenchTelemetryPoint {
   system_page_reads_per_sec?: number | null;
   system_pages_input_per_sec?: number | null;
   pagefile_usage_pct?: number | null;
-  shared_mib: number;
+  shared_mib: number | null;
   gpu_util_pct: number | null;
   cpu_util_pct: number | null;
   gpu_power_w?: number | null;
@@ -203,7 +219,7 @@ export interface ResultCoreSession {
   llama_server_version?: string;
 }
 
-export const METRIC_SCHEMA_VERSION = 12;
+export const METRIC_SCHEMA_VERSION = 13;
 
 export type ModelStorage = "not-measured" | "memory-model" | "file-backed-model";
 export type PagingState = "not-measured" | "not-observed" | "load-read" | "runtime-read";
@@ -211,6 +227,11 @@ export type KvConfiguredResidence = "gpu-kv" | "cpu-kv";
 export type KvEffectiveResidence = "gpu-kv" | "gpu-cpu-kv" | "cpu-kv" | "cpu-disk-kv";
 export type KvPressure = "low" | "ram-pressure" | "paging-correlated" | "expected-oom" | "allocation-failed" | "not-measured";
 export type KvAllocationFailureDomain = "gpu" | "host" | "unknown" | null;
+export type FitProjectionStatus = "success" | "not_fit" | "unknown";
+export type FitObservationDelta =
+  | "projected_fit_observed_success"
+  | "projected_not_fit_but_observed_success"
+  | "not_comparable";
 
 export const METRIC_GLOSSARY = {
   load_ms: "Process start to /v1/models readiness; model load plus backend initialization.",
@@ -249,7 +270,7 @@ export const METRIC_GLOSSARY = {
   kv_configured_residence: "Configured KV cache residence requested by launch args: gpu-kv or cpu-kv.",
   kv_effective_residence: "Effective KV cache residence after observed shared/RAM/pagefile pressure.",
   kv_pressure: "KV-specific pressure classification: low, ram-pressure, paging-correlated, expected-oom, allocation-failed, or not-measured.",
-  kv_eval_drop_pct: "Eval throughput drop versus local same-config baseline used for KV pressure classification.",
+  kv_eval_drop_pct: "Descriptive eval throughput drop versus the local same-config baseline.",
   kv_allocation_failure_domain: "Allocation failure domain for KV/context failures: gpu, host, unknown, or null.",
   kv_pressure_reason: "Short explanation for the derived KV residence/pressure labels.",
   process_virtual_headroom_gap_mib: "Virtual address space minus working set; large gaps with mmap indicate file-backed residency.",
@@ -260,6 +281,8 @@ export const METRIC_GLOSSARY = {
   telemetry: "Time-series samples for prefill/reasoning/answer, server generation rate, delivery gaps, memory pressure, and utilization.",
   workload_prompt_tokens: "Actual chat-templated prompt tokens prepared for the diagnostic workload.",
   kv_fill_cached_tokens: "Prompt tokens reused from the prepared KV prefix by the measured request.",
+  fit_status: "llama.cpp fit-params projection: success, not_fit, or unknown; never an observed run failure.",
+  fit_observation_delta: "Comparison between the llama.cpp fit projection and the observed run outcome.",
 } as const;
 
 export interface ParsedLlamaServerStderr {
@@ -274,7 +297,7 @@ export interface ParsedLlamaServerStderr {
   effective_n_parallel?: number;
   flash_attention_state?: "enabled" | "disabled" | "auto-disabled" | "unknown";
   unsupported_architecture?: string;
-  fit_status: "success" | "failed_but_running" | "unknown";
+  fit_status: FitProjectionStatus;
 }
 
 export function median(values: Array<number | null | undefined> | null | undefined): number | null {
@@ -299,27 +322,6 @@ function int(value: unknown, fallback = 0): number {
   return n === null ? fallback : Math.trunc(n);
 }
 
-function vramBudgetMib(cfg: BenchConfig): number {
-  return int(cfg.hardware?.vram_budget_mib)
-    || int(cfg.hardware?.vram_driver_usable_mib)
-    || int(cfg.hardware?.vram_total_mib);
-}
-
-function loadedHeadroomThresholdMib(budgetMib: number): number {
-  if (budgetMib <= 0) return 0;
-  if (budgetMib <= 4096) return 512;
-  if (budgetMib <= 8192) return 1024;
-  if (budgetMib <= 16384) return 2048;
-  if (budgetMib <= 24576) return 4096;
-  return 8192;
-}
-
-function highVramPressureFromHeadroom(cfg: BenchConfig, observedTotalPeakMib: number): boolean {
-  const budgetMib = vramBudgetMib(cfg);
-  if (budgetMib <= 0 || observedTotalPeakMib <= 0) return false;
-  return budgetMib - observedTotalPeakMib < loadedHeadroomThresholdMib(budgetMib);
-}
-
 function max(values: Array<number | null | undefined>): number {
   const nums = values.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
   return nums.length === 0 ? 0 : Math.max(...nums);
@@ -329,34 +331,36 @@ function roundOrNull(value: number | null, digits: number): number | null {
   return value === null ? null : round(value, digits);
 }
 
-function inferCapabilityParamsB(result: Record<string, unknown>): number | null {
-  const haystack = [
-    result.model,
-    result.series,
-    result.variant,
-    result.label,
-    result.model_path,
-  ].map((value) => String(value ?? "")).join(" ");
-  const matches = [...haystack.matchAll(/(\d+(?:\.\d+)?)\s*B\b/gi)]
-    .map((match) => Number.parseFloat(match[1]))
-    .filter((value) => Number.isFinite(value) && value > 0);
-  return matches.length > 0 ? Math.max(...matches) : null;
+function parameterCountBillions(
+  result: Record<string, unknown>,
+  countField: string,
+  sourceField: string,
+  validSource: string,
+): { value: number | null; source: string | null } {
+  const count = num(result[countField]);
+  const source = typeof result[sourceField] === "string" ? result[sourceField] as string : null;
+  if (count === null || count <= 0 || source !== validSource) return { value: null, source: null };
+  return { value: count / 1e9, source };
 }
 
-function capabilityClass(paramsB: number | null): "micro" | "small" | "medium" | "large" | "xlarge" | "frontier" | "unknown" {
-  if (paramsB === null) return "unknown";
-  if (paramsB < 3) return "micro";
-  if (paramsB < 7) return "small";
-  if (paramsB < 14) return "medium";
-  if (paramsB < 35) return "large";
-  if (paramsB < 70) return "xlarge";
-  return "frontier";
+export function inferFitStatus(
+  status: string | null | undefined,
+  _ok?: boolean,
+  _sharedPeakMib?: number,
+  _sharedConfirmMib?: number,
+): FitProjectionStatus {
+  if (status === "success" || status === "not_fit") return status;
+  return "unknown";
 }
 
-export function inferFitStatus(status: string | null | undefined, ok: boolean, sharedPeakMib: number, sharedConfirmMib = 500): string | null | undefined {
-  if (status === "success" || status === "failed_but_running") return status;
-  if (!ok) return status;
-  return sharedPeakMib > sharedConfirmMib ? "failed_but_running" : "success";
+export function fitObservationDelta(
+  fitStatus: string | null | undefined,
+  ok: boolean,
+): FitObservationDelta {
+  if (!ok) return "not_comparable";
+  if (fitStatus === "success") return "projected_fit_observed_success";
+  if (fitStatus === "not_fit") return "projected_not_fit_but_observed_success";
+  return "not_comparable";
 }
 
 export function parseLlamaServerStderr(stderr: string): ParsedLlamaServerStderr {
@@ -391,8 +395,8 @@ export function parseLlamaServerStderr(stderr: string): ParsedLlamaServerStderr 
   else if (/flash attention.*enabled/i.test(stderr)) out.flash_attention_state = "enabled";
   const architecture = stderr.match(/unknown model architecture: '([^']+)'/);
   if (architecture) out.unsupported_architecture = architecture[1];
-  if (/successfully fit params/.test(stderr)) out.fit_status = "success";
-  else if (/failed to fit params/.test(stderr)) out.fit_status = "failed_but_running";
+  if (/successfully fit params/i.test(stderr)) out.fit_status = "success";
+  else if (/failed to fit params/i.test(stderr)) out.fit_status = "not_fit";
   return out;
 }
 
@@ -421,19 +425,19 @@ export function finalizeBenchRun(payload: {
   const parsed = parseLlamaServerStderr(payload.stderr);
   const vramTotal = int(payload.cfg.hardware?.vram_total_mib);
   const peakVram = int(payload.run.vram_peak_mib);
-  const observedTotalPeak = int(payload.run.vram_total_peak_mib, peakVram);
-  const sharedPeak = int(payload.run.shared_peak_mib);
+  const sharedPeak = num(payload.run.shared_peak_mib);
   const confirm = int(payload.cfg.wddm_detection?.shared_delta_confirm_mib, 500);
   const saturation = vramTotal > 0 ? peakVram / vramTotal : 0;
+  const fitStatus = inferFitStatus(parsed.fit_status);
   return {
     metric_schema_version: METRIC_SCHEMA_VERSION,
     ...payload.run,
     ...parsed,
-    fit_status: inferFitStatus(parsed.fit_status, payload.run.ok === true, sharedPeak, confirm),
-    fit_status_source: parsed.fit_status ? "llama.cpp" : "inferred",
+    fit_status: fitStatus,
+    fit_status_source: fitStatus === "unknown" ? "not-observed" : "llama.cpp",
+    fit_observation_delta: fitObservationDelta(fitStatus, payload.run.ok === true),
     wddm_vram_saturation: round(saturation, 3),
-    vram_flag_low_headroom: highVramPressureFromHeadroom(payload.cfg, observedTotalPeak),
-    wddm_flag_shared_pos: sharedPeak > confirm,
+    wddm_flag_shared_pos: sharedPeak === null ? null : sharedPeak >= confirm,
   };
 }
 
@@ -445,7 +449,6 @@ export function getFailureReason(result: Record<string, unknown>, _sharedConfirm
   if (error.startsWith("llama.cpp compatibility check failed:")) return "unsupported_argument";
   if (/GGML_ASSERT|ggml assertion|assertion.*failed/i.test(error)) return "engine_assert";
   if (result.unsupported_architecture) return "unsupported_architecture";
-  if (result.fit_status === "failed_but_running") return "load_oom";
   if (result.ready === false) return "load_process_exit";
   return "unknown";
 }
@@ -517,9 +520,7 @@ function requestDiskReadEvidence(result: Record<string, unknown>): { observed: b
 
 const REQUEST_PAGE_READS_THRESHOLD_PER_SEC = 128;
 const REQUEST_PAGES_INPUT_THRESHOLD_PER_SEC = 512;
-const KV_EVAL_DROP_THRESHOLD_PCT = 15;
 const RAM_HEADROOM_PRESSURE_MIB = 2048;
-const PRIVATE_WORKING_SET_GAP_PRESSURE_MIB = 4096;
 
 function requestPageReadEvidence(result: Record<string, unknown>): {
   observed: boolean;
@@ -577,10 +578,6 @@ function ramPressureEvidence(result: Record<string, unknown>, requestObserved: b
   const ramAvailable = num(result.ram_available_before_load_mib);
   const ramUsed = num(result.ram_used_peak_mib);
   if (ramAvailable !== null && ramUsed !== null && ramAvailable - ramUsed <= RAM_HEADROOM_PRESSURE_MIB) return true;
-  const privateBytes = num(result.process_private_bytes_peak_mib);
-  const workingSet = num(result.process_working_set_peak_mib);
-  const pagefilePct = num(result.pagefile_usage_peak_pct);
-  if (privateBytes !== null && workingSet !== null && privateBytes - workingSet >= PRIVATE_WORKING_SET_GAP_PRESSURE_MIB && (pagefilePct ?? 0) > 0) return true;
   const systemPageReads = num(result.system_page_reads_peak_per_sec);
   const systemPagesInput = num(result.system_pages_input_peak_per_sec);
   return (systemPageReads ?? 0) >= REQUEST_PAGE_READS_THRESHOLD_PER_SEC
@@ -689,40 +686,48 @@ export function deriveKvDiagnostics(
   const pages = requestPageReadEvidence(result);
   const requestObserved = disk.observed || pages.observed;
   const dropPct = evalDropPct(result, options.anchorEvalTps);
-  const dropObserved = dropPct !== null && dropPct >= KV_EVAL_DROP_THRESHOLD_PCT;
   const allocation = allocationFailureDomain(result);
   const ramPressure = configured === "cpu-kv" && ramPressureEvidence(result, requestObserved);
-  const lowVramHeadroom = result.vram_flag_low_headroom === true;
+  const pressureTelemetryMeasured = disk.peakMbS !== null
+    || disk.deltaBytes !== null
+    || pages.pageReadsPeakPerSec !== null
+    || pages.pagesInputPeakPerSec !== null
+    || num(result.ram_available_before_load_mib) !== null
+    || num(result.ram_used_peak_mib) !== null
+    || num(result.system_page_reads_peak_per_sec) !== null
+    || num(result.system_pages_input_peak_per_sec) !== null;
   const gpuKvSharedPressure = configured === "gpu-kv"
     && sharedObserved
-    && (lowVramHeadroom || requestObserved || sharedPeak >= 1024);
+    && (requestObserved || sharedPeak >= 1024);
 
   let pressure: KvPressure = "low";
   if (allocation.failed) pressure = "allocation-failed";
-  else if (configured === "cpu-kv" && requestObserved && dropObserved) pressure = "paging-correlated";
-  else if (gpuKvSharedPressure && dropObserved) pressure = "expected-oom";
+  else if (configured === "cpu-kv" && requestObserved) pressure = "paging-correlated";
   else if (gpuKvSharedPressure || ramPressure) pressure = "ram-pressure";
-  else if (configured === "cpu-kv" && options.anchorEvalTps == null && !requestObserved && !ramPressure) pressure = "not-measured";
+  else if (configured === "cpu-kv" && !pressureTelemetryMeasured) pressure = "not-measured";
 
   let effective: KvEffectiveResidence | null = null;
-  if (configured === "gpu-kv") effective = gpuKvSharedPressure ? "gpu-cpu-kv" : "gpu-kv";
-  else if (pressure === "low") effective = "cpu-kv";
-  else if (pressure === "ram-pressure" || pressure === "paging-correlated" || pressure === "allocation-failed") effective = "cpu-disk-kv";
+  if (!allocation.failed && configured === "gpu-kv") effective = gpuKvSharedPressure ? "gpu-cpu-kv" : "gpu-kv";
+  else if (!allocation.failed && configured === "cpu-kv" && pressure === "paging-correlated") effective = "cpu-disk-kv";
+  else if (!allocation.failed && configured === "cpu-kv" && (pressure === "low" || pressure === "ram-pressure")) effective = "cpu-kv";
 
   const reasonParts: string[] = [`configured ${configured}`];
   if (effective) reasonParts.push(`effective ${effective}`);
   if (sharedObserved) {
-    reasonParts.push(gpuKvSharedPressure
-      ? `shared ${sharedPeak} MiB >= ${sharedThreshold} MiB with corroborating KV pressure evidence`
-      : `shared ${sharedPeak} MiB >= ${sharedThreshold} MiB without corroborating KV pressure evidence`);
+    if (gpuKvSharedPressure && requestObserved) {
+      reasonParts.push(`shared ${sharedPeak} MiB >= ${sharedThreshold} MiB with direct request-phase paging evidence`);
+    } else if (gpuKvSharedPressure) {
+      reasonParts.push(`shared ${sharedPeak} MiB reached the absolute 1024 MiB pressure-evidence floor`);
+    } else {
+      reasonParts.push(`shared ${sharedPeak} MiB >= ${sharedThreshold} MiB without corroborating KV pressure evidence`);
+    }
   }
-  if (lowVramHeadroom) reasonParts.push("low VRAM headroom flag observed");
   if (dropPct !== null) reasonParts.push(`eval drop ${dropPct}% vs local anchor`);
   if (disk.observed) reasonParts.push(`request disk read peak ${disk.peakMbS ?? "n/a"} MB/s`);
   if (pages.observed) reasonParts.push(`request page reads/input ${pages.pageReadsPeakPerSec ?? "n/a"}/${pages.pagesInputPeakPerSec ?? "n/a"} per sec`);
-  if (ramPressure && !requestObserved) reasonParts.push("RAM/pagefile pressure evidence observed");
+  if (ramPressure && !requestObserved) reasonParts.push("RAM headroom pressure evidence observed without direct paging confirmation");
   if (allocation.failed) reasonParts.push(`allocation failure domain ${allocation.domain ?? "unknown"}`);
-  if (pressure === "not-measured") reasonParts.push("missing local anchor or pressure telemetry for CPU-KV classification");
+  if (pressure === "not-measured") reasonParts.push("missing pressure telemetry for CPU-KV classification");
 
   return {
     kv_configured_residence: configured,
@@ -776,8 +781,6 @@ export function buildReportRows(
     vramDriverUsableMib?: number | null;
     vramBudgetSource?: string | null;
     sharedThresholdMib?: number | null;
-    sharedMinorUpperMib?: number | null;
-    sharedPressureUpperMib?: number | null;
   } = {},
 ): Array<Record<string, unknown>> {
   const coldByModel = new Map<string, { disk: number; loadMs: number | null }>();
@@ -805,12 +808,22 @@ export function buildReportRows(
     vramDriverUsableMib: options.vramDriverUsableMib ?? null,
     vramBudgetSource: options.vramBudgetSource ?? null,
     sharedThresholdMib: options.sharedThresholdMib ?? undefined,
-    sharedMinorUpperMib: options.sharedMinorUpperMib ?? undefined,
-    sharedPressureUpperMib: options.sharedPressureUpperMib ?? undefined,
   });
   return results.map((result) => {
     const cold = coldByModel.get(String(result.model ?? ""));
-    const paramsB = inferCapabilityParamsB(result);
+    const totalParams = parameterCountBillions(
+      result,
+      "gguf_total_parameter_count",
+      "gguf_total_parameter_count_source",
+      "gguf-tensor-shapes",
+    );
+    const activeParams = parameterCountBillions(
+      result,
+      "gguf_active_parameter_count",
+      "gguf_active_parameter_count_source",
+      "gguf-gemma4-moe-v1",
+    );
+    const paramsB = totalParams.value;
     const storageDiagnostics = deriveStorageDiagnostics(result);
     const kvDiagnostics = deriveKvDiagnostics({ ...result, ...storageDiagnostics }, {
       sharedThresholdMib: options.sharedThresholdMib ?? null,
@@ -819,8 +832,14 @@ export function buildReportRows(
     return {
       ...result,
       metric_schema_version: num(result.metric_schema_version) ?? METRIC_SCHEMA_VERSION,
+      model_size_bytes: num(result.model_size_bytes),
+      total_params_b: roundOrNull(totalParams.value, 3),
+      total_params_source: totalParams.source,
+      active_params_b: roundOrNull(activeParams.value, 3),
+      active_params_source: activeParams.source,
       capability_params_b: roundOrNull(paramsB, 3),
-      capability_class: capabilityClass(paramsB),
+      capability_params_source: totalParams.source,
+      capability_class: capabilityClassForTotalParamsB(paramsB),
       row_role: inferRowRole(result),
       failure_reason: result.failure_reason ?? null,
       unsupported_architecture: result.unsupported_architecture ?? null,
@@ -881,6 +900,297 @@ export function buildReportRows(
   });
 }
 
+const LAYER2_POLICY_ROW_FIELDS = [
+  "ok",
+  "workload_kind",
+  "row_role",
+  "control_kind",
+  "conditional_kind",
+  "conditional_source_id",
+  "eval_tps",
+  "server_prefill_ms",
+  "kv_fill_ms",
+  "vram_process_peak_mib",
+  "vram_total_peak_mib",
+  "vram_baseline_mib",
+  "ram_used_peak_mib",
+  "shared_peak_mib",
+  "headroom_mib",
+  "kv_pressure",
+  "ctx_size",
+  "requested_context_size",
+  "requested_parallel",
+  "requested_gpu_layers",
+  "requested_n_cpu_moe",
+  "requested_cache_type_k",
+  "requested_cache_type_v",
+  "extra_args",
+  "prefill_target_tokens",
+  "kv_fill_target_tokens",
+  "workload_prompt_tokens",
+  "kv_fill_cached_tokens",
+  "benchmark_scope",
+  "target_context_tokens",
+  "target_context_provenance",
+  "target_parallelism",
+  "target_parallelism_provenance",
+  "target_workload_kind",
+  "target_tokens",
+  "target_tokens_provenance",
+  "target_minimum_observed_tokens",
+  "target_minimum_observed_tokens_provenance",
+  "target_primary_kv_profile",
+  "target_primary_kv_profile_provenance",
+  "placement_kv_profile",
+  "gguf_total_parameter_count",
+  "gguf_total_parameter_count_source",
+  "failure",
+  "failure_reason",
+  "error",
+] as const;
+
+export type GuidedLayer2InputValidation =
+  | { ok: true }
+  | { ok: false; error: string };
+
+function invalidLayer2Input(error: string): GuidedLayer2InputValidation {
+  return { ok: false, error };
+}
+
+function nonEmptyLayer2Value(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim();
+  return normalized.length > 0 ? normalized : null;
+}
+
+function canonicalLayer2Value(value: unknown): unknown {
+  if (value === undefined || value === null) return null;
+  if (Array.isArray(value)) return value.map(canonicalLayer2Value);
+  if (typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, entry]) => [key, canonicalLayer2Value(entry)]));
+  }
+  if (typeof value === "number" && Object.is(value, -0)) return 0;
+  return value;
+}
+
+function equalLayer2Value(left: unknown, right: unknown): boolean {
+  return JSON.stringify(canonicalLayer2Value(left)) === JSON.stringify(canonicalLayer2Value(right));
+}
+
+function normalizedLayer2Variant(value: unknown): string | null {
+  return nonEmptyLayer2Value(value)?.toLowerCase() ?? null;
+}
+
+function validateLayer2TargetContract(
+  input: GuidedLayer2PolicyInput,
+  row: WinnerPolicyResult,
+  location: string,
+): GuidedLayer2InputValidation {
+  const expected: Array<readonly [string, unknown]> = [
+    ["benchmark_scope", "optimize-model"],
+    ["target_context_tokens", input.constraints.contextTokens],
+    ["target_context_provenance", input.constraints.contextProvenance],
+    ["target_parallelism", input.constraints.parallelism],
+    ["target_parallelism_provenance", input.constraints.parallelismProvenance],
+  ];
+  for (const [field, value] of expected) {
+    if (!equalLayer2Value(row[field], value)) {
+      return invalidLayer2Input(`${location}.${field} does not match the Layer 2 target contract`);
+    }
+  }
+
+  const workload = input.constraints.requiredWorkloads.find((required) => required.id === row.workload_id)
+    ?? (input.constraints.requiredWorkloads.length === 1 ? input.constraints.requiredWorkloads[0] : null);
+  if (workload) {
+    const workloadExpected: Array<readonly [string, unknown]> = [
+      ["target_workload_kind", workload.kind],
+      ["target_tokens", workload.targetTokens],
+      ["target_tokens_provenance", workload.provenance],
+      ["target_minimum_observed_tokens", workload.minimumObservedTokens],
+      ["target_minimum_observed_tokens_provenance", workload.minimumObservedTokensProvenance],
+    ];
+    for (const [field, value] of workloadExpected) {
+      if (!equalLayer2Value(row[field], value)) {
+        return invalidLayer2Input(`${location}.${field} does not match required workload '${workload.id}'`);
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function validateLayer2LinkedRow(
+  input: GuidedLayer2PolicyInput,
+  embedded: WinnerPolicyResult,
+  rows: ReadonlyArray<Record<string, unknown>>,
+  candidate: GuidedWinnerCandidate,
+  runConfigId: string,
+  workloadId: string,
+  resourceFields: ReadonlyArray<string>,
+  location: string,
+): GuidedLayer2InputValidation {
+  const id = nonEmptyLayer2Value(embedded.id);
+  if (!id) return invalidLayer2Input(`${location}.id is missing`);
+  const matches = rows.filter((row) => row.id === id
+    && nonEmptyLayer2Value(row.run_config_id) === runConfigId
+    && nonEmptyLayer2Value(row.workload_id) === workloadId);
+  if (matches.length !== 1) {
+    return invalidLayer2Input(`${location} must reference exactly one result row by id, run_config_id, and workload_id`);
+  }
+  const current = matches[0]! as WinnerPolicyResult;
+  if (nonEmptyLayer2Value(embedded.run_config_id) !== runConfigId
+    || nonEmptyLayer2Value(embedded.workload_id) !== workloadId
+    || nonEmptyLayer2Value(embedded.model) !== candidate.model
+    || nonEmptyLayer2Value(current.model) !== candidate.model) {
+    return invalidLayer2Input(`${location} has inconsistent candidate linkage`);
+  }
+
+  const embeddedPath = normalizeExactModelPath(embedded.model_path);
+  const currentPath = normalizeExactModelPath(current.model_path);
+  const embeddedVariant = normalizedLayer2Variant(embedded.variant);
+  const currentVariant = normalizedLayer2Variant(current.variant);
+  if (!embeddedPath || embeddedPath !== currentPath) {
+    return invalidLayer2Input(`${location}.model_path does not match the referenced result`);
+  }
+  if (!embeddedVariant || embeddedVariant !== currentVariant) {
+    return invalidLayer2Input(`${location}.variant does not match the referenced result`);
+  }
+
+  for (const field of ["bench_session_id", "bench_session_started_at", "target_fingerprint", "llama_server_version"]) {
+    const embeddedValue = nonEmptyLayer2Value(embedded[field]);
+    const currentValue = nonEmptyLayer2Value(current[field]);
+    if (!embeddedValue || embeddedValue !== currentValue
+      || ((field === "bench_session_id" || field === "llama_server_version") && embeddedValue === "unknown")) {
+      return invalidLayer2Input(`${location}.${field} does not match usable result provenance`);
+    }
+  }
+
+  for (const field of new Set<string>([...LAYER2_POLICY_ROW_FIELDS, ...resourceFields])) {
+    if (!equalLayer2Value(embedded[field], current[field])) {
+      return invalidLayer2Input(`${location}.${field} does not match the referenced result`);
+    }
+  }
+  return validateLayer2TargetContract(input, current, location);
+}
+
+/** Validate a persisted Layer 2 bundle before it can produce report artifacts. */
+export function validateGuidedLayer2PolicyInputAgainstRows(
+  input: GuidedLayer2PolicyInput,
+  rows: ReadonlyArray<Record<string, unknown>>,
+): GuidedLayer2InputValidation {
+  if (!input || typeof input !== "object" || input.category !== "best-balanced-model") {
+    return invalidLayer2Input("category must be 'best-balanced-model'");
+  }
+  if (!input.constraints || typeof input.constraints !== "object") {
+    return invalidLayer2Input("constraints are missing");
+  }
+  const constraintErrors = validateGuidedWinnerConstraints(input.constraints);
+  if (constraintErrors.length > 0) {
+    return invalidLayer2Input(`constraints are invalid: ${constraintErrors.join(", ")}`);
+  }
+  if (!Array.isArray(input.candidates) || input.candidates.length === 0) {
+    return invalidLayer2Input("candidates must contain at least one candidate bundle");
+  }
+
+  const requiredWorkloadIds = input.constraints.requiredWorkloads.map((workload) => workload.id);
+  const resourceFields = (input.constraints.resourceConstraints ?? []).map((constraint) => constraint.field);
+  const runConfigIds = new Set<string>();
+  const resultIds = new Set<string>();
+
+  for (let candidateIndex = 0; candidateIndex < input.candidates.length; candidateIndex++) {
+    const candidate = input.candidates[candidateIndex]!;
+    const location = `candidates[${candidateIndex}]`;
+    const runConfigId = nonEmptyLayer2Value(candidate?.runConfigId);
+    const model = nonEmptyLayer2Value(candidate?.model);
+    if (!runConfigId || !model) return invalidLayer2Input(`${location} is missing runConfigId or model`);
+    if (runConfigIds.has(runConfigId)) return invalidLayer2Input(`${location}.runConfigId is duplicated`);
+    runConfigIds.add(runConfigId);
+    if (!candidate.workloads || typeof candidate.workloads !== "object" || Array.isArray(candidate.workloads)) {
+      return invalidLayer2Input(`${location}.workloads must be an object`);
+    }
+    const inventory = candidate.inventoryStatusByWorkload;
+    if (!inventory || typeof inventory !== "object" || Array.isArray(inventory)) {
+      return invalidLayer2Input(`${location}.inventoryStatusByWorkload is missing`);
+    }
+
+    const measured = new Map<string, WinnerPolicyResult | null>();
+    measured.set("baseline", candidate.baseline ?? null);
+    for (const [workloadId, row] of Object.entries(candidate.workloads)) {
+      measured.set(workloadId, row ?? null);
+    }
+    for (const [workloadId, statusValue] of Object.entries(inventory)) {
+      const status = nonEmptyLayer2Value(statusValue);
+      const validStatus = status === "observed" || status === "failed" || status === "planned"
+        || status === "skipped" || status === "missing";
+      const row = measured.get(workloadId) ?? null;
+      const mustBeMeasured = status === "observed" || status === "failed";
+      if (!validStatus || mustBeMeasured !== Boolean(row)) {
+        return invalidLayer2Input(`${location}.${workloadId} does not match inventory status '${status ?? "missing"}'`);
+      }
+    }
+    for (const workloadId of ["baseline", ...requiredWorkloadIds, ...measured.keys()]) {
+      const status = nonEmptyLayer2Value(inventory[workloadId]);
+      if (!status) return invalidLayer2Input(`${location}.inventoryStatusByWorkload.${workloadId} is missing`);
+      const row = measured.get(workloadId) ?? null;
+      const mustBeMeasured = status === "observed" || status === "failed";
+      if (mustBeMeasured !== Boolean(row)) {
+        return invalidLayer2Input(`${location}.${workloadId} does not match inventory status '${status}'`);
+      }
+    }
+
+    let identityPath: string | null = null;
+    let identityVariant: string | null = null;
+    for (const [workloadId, embedded] of measured) {
+      if (!embedded) continue;
+      const id = nonEmptyLayer2Value(embedded.id);
+      if (!id || resultIds.has(id)) return invalidLayer2Input(`${location}.${workloadId} has a missing or duplicated result id`);
+      resultIds.add(id);
+      const rowValidation = validateLayer2LinkedRow(
+        input,
+        embedded,
+        rows,
+        candidate,
+        runConfigId,
+        workloadId,
+        resourceFields,
+        `${location}.${workloadId}`,
+      );
+      if (!rowValidation.ok) return rowValidation;
+      const path = normalizeExactModelPath(embedded.model_path);
+      const variant = normalizedLayer2Variant(embedded.variant);
+      identityPath ??= path;
+      identityVariant ??= variant;
+      if (path !== identityPath || variant !== identityVariant) {
+        return invalidLayer2Input(`${location} mixes exact model identities`);
+      }
+    }
+    if (!identityPath || !identityVariant) return invalidLayer2Input(`${location} has no measured result rows`);
+
+    const capabilityEvidence = rows.filter((row) =>
+      normalizeExactModelPath(row.model_path) === identityPath
+      && normalizedLayer2Variant(row.variant) === identityVariant
+      && typeof row.gguf_total_parameter_count === "number"
+      && Number.isFinite(row.gguf_total_parameter_count)
+      && nonEmptyLayer2Value(row.gguf_total_parameter_count_source))
+      .map((row) => ({
+        total: row.gguf_total_parameter_count,
+        source: row.gguf_total_parameter_count_source,
+      }));
+    const distinctCapabilityEvidence = new Map(capabilityEvidence.map((entry) =>
+      [JSON.stringify(canonicalLayer2Value(entry)), entry]));
+    if (distinctCapabilityEvidence.size !== 1) {
+      return invalidLayer2Input(`${location} has missing or inconsistent capability evidence`);
+    }
+    const capability = [...distinctCapabilityEvidence.values()][0]!;
+    if (!equalLayer2Value(candidate.capabilityTotalParams, capability.total)
+      || !equalLayer2Value(candidate.capabilitySource, capability.source)) {
+      return invalidLayer2Input(`${location} capability metadata does not match the referenced results`);
+    }
+  }
+  return { ok: true };
+}
 export function aggregateBenchResult(payload: {
   item: BenchItem;
   cfg: BenchConfig;
@@ -904,7 +1214,7 @@ export function aggregateBenchResult(payload: {
   const processVirtualBytesPeakMed = median(runs.map((r) => num(r.process_virtual_bytes_peak_mib)));
   const vramBaselineMed = median(runs.map((r) => num(r.vram_baseline_mib) ?? num(r.vram_before_mib)));
   const vramBaselinePctMed = median(runs.map((r) => num(r.vram_baseline_pct)));
-  const sharedPeakMed = int(median(runs.map((r) => num(r.shared_peak_mib))));
+  const sharedPeakMed = median(runs.map((r) => num(r.shared_peak_mib)));
   const promptTpsMed = round(median(runs.map((r) => num(r.prompt_tps))) ?? 0, 2);
   const evalTpsMed = round(median(runs.map((r) => num(r.eval_tps))) ?? 0, 2);
   const evalStats = runStats({ eval_tps: evalTpsMed, runs });
@@ -926,6 +1236,8 @@ export function aggregateBenchResult(payload: {
   const result = {
     metric_schema_version: METRIC_SCHEMA_VERSION,
     id: item.id,
+    run_config_id: item.run_config_id ?? null,
+    workload_id: item.workload_id ?? null,
     label: item.label,
     model: item.model,
     variant: item.variant,
@@ -940,10 +1252,17 @@ export function aggregateBenchResult(payload: {
     fair_control_reason: item.fair_control_reason ?? null,
     prefill_target_tokens: int(item.prefill_target_tokens),
     kv_fill_target_tokens: int(item.kv_fill_target_tokens),
+    conditional_kind: item.conditional_kind ?? null,
+    conditional_source_id: item.conditional_source_id ?? null,
     reasoning_mode: item.reasoning_mode,
     template_note: item.template_note,
+    model_size_bytes: item.model_size_bytes,
     gguf_context_length: item.gguf_context_length,
     gguf_architecture: item.gguf_architecture,
+    gguf_total_parameter_count: item.gguf_total_parameter_count,
+    gguf_total_parameter_count_source: item.gguf_total_parameter_count_source,
+    gguf_active_parameter_count: item.gguf_active_parameter_count,
+    gguf_active_parameter_count_source: item.gguf_active_parameter_count_source,
     planning_mode: item.planning_mode,
     calibration_id: item.calibration_id,
     predicted_fit_layers: item.predicted_fit_layers,
@@ -998,10 +1317,11 @@ export function aggregateBenchResult(payload: {
     effective_parallel_slots: first.effective_parallel_slots,
     effective_n_parallel: first.effective_n_parallel,
     flash_attention_state: first.flash_attention_state,
-    fit_status: item.sweep === "moe-cpu" && first.fit_status_source !== "llama.cpp"
-      ? "success"
-      : inferFitStatus(first.fit_status, true, sharedPeakMed, confirm),
-    fit_status_source: first.fit_status_source ?? "inferred",
+    fit_status: inferFitStatus(first.fit_status),
+    fit_status_source: first.fit_status === "success" || first.fit_status === "not_fit"
+      ? (first.fit_status_source ?? "llama.cpp")
+      : "not-observed",
+    fit_observation_delta: fitObservationDelta(first.fit_status, true),
     shared_memory_interpretation: item.sweep === "moe-cpu"
       ? "cpu_expert_mapping_or_wddm_pressure"
       : "wddm_pressure",
@@ -1009,7 +1329,7 @@ export function aggregateBenchResult(payload: {
     vram_total_peak_mib: vramTotalPeakMed,
     vram_process_peak_mib: roundOrNull(vramProcessPeakMed, 0),
     vram_external_peak_mib: roundOrNull(vramExternalPeakMed, 0),
-    shared_peak_mib: sharedPeakMed,
+    shared_peak_mib: sharedPeakMed === null ? null : Math.trunc(sharedPeakMed),
     prompt_tps: promptTpsMed,
     eval_tps: evalTpsMed,
     ...evalStats,
@@ -1056,8 +1376,7 @@ export function aggregateBenchResult(payload: {
     system_pages_input_peak_per_sec: round(max(runs.map((r) => num(r.system_pages_input_peak_per_sec))), 1),
     pagefile_usage_peak_pct: round(max(runs.map((r) => num(r.pagefile_usage_peak_pct))), 1),
     wddm_vram_saturation: satRatio,
-    vram_flag_low_headroom: highVramPressureFromHeadroom(cfg, vramTotalPeakMed),
-    wddm_flag_shared_pos: sharedPeakMed > confirm,
+    wddm_flag_shared_pos: sharedPeakMed === null ? null : sharedPeakMed >= confirm,
     ok: true,
     error: null,
     bench_session_id: payload.session?.bench_session_id || "unknown",
@@ -1071,8 +1390,6 @@ export function aggregateBenchResult(payload: {
     vramDriverUsableMib: cfg.hardware?.vram_driver_usable_mib ?? null,
     vramBudgetSource: cfg.hardware?.vram_budget_source ?? null,
     sharedThresholdMib: cfg.wddm_detection?.shared_delta_confirm_mib ?? undefined,
-    sharedMinorUpperMib: cfg.wddm_detection?.shared_minor_upper_mib ?? undefined,
-    sharedPressureUpperMib: cfg.wddm_detection?.shared_pressure_upper_mib ?? undefined,
   }).get(String(result.id ?? ""));
   const storageDiagnostics = deriveStorageDiagnostics(result);
   return {

@@ -6,7 +6,7 @@
 .DESCRIPTION
     Discovers GGUF models in configured paths, assigns curated hardware levels,
     generates and runs a benchmark plan with WDDM-paging detection on Windows,
-    and emits an HTML report plus per-model .bat launchers.
+    and emits canonical HTML reports plus, when eligible, one launcher.
 
 .EXAMPLE
     calibr init                     # first-time setup: detect HW, write config.json
@@ -49,6 +49,8 @@ param(
 
     [string]$Config = "",
     [string]$Model = "",
+    [string]$ModelPath = "",
+    [string]$ModelPathsJson = "",
     [ValidateSet("", "low", "middle", "high", "ultra")][string]$Level = "",
     [string]$Id = "",
     [switch]$DryRun,
@@ -64,6 +66,25 @@ param(
     # prefill/KV-fill profiles are added on the largest valid context config.
     [ValidateSet("baseline", "prefill", "kv-fill", "all")]
     [string]$WorkloadSweep = "baseline",
+
+    # Guided optimize-model / compare-models target. Values and provenance are
+    # explicit absolute inputs; no percentage-derived confirmation floor is
+    # inferred by the engine.
+    [ValidateSet("", "baseline", "load-curves", "exhaustive", "optimize-model", "compare-models")]
+    [string]$BenchmarkScope = "",
+    [int]$TargetContextTokens = 0,
+    [string]$TargetContextProvenance = "",
+    [int]$TargetParallelism = 0,
+    [string]$TargetParallelismProvenance = "",
+    [ValidateSet("", "prefill", "kv-fill")]
+    [string]$TargetWorkloadKind = "",
+    [int]$TargetTokens = 0,
+    [string]$TargetTokensProvenance = "",
+    [int]$TargetMinimumObservedTokens = 0,
+    [string]$TargetMinimumObservedTokensProvenance = "",
+    [ValidateSet("", "f16", "q8_0")]
+    [string]$TargetPrimaryKvProfile = "",
+    [string]$TargetPrimaryKvProfileProvenance = "",
 
     # CLI overrides for config fields. These take priority over config.json.
     # Used by: discover (ScanPath, ExcludePattern), bench/report (LlamaServer), all (all of them), init (pre-fills instead of auto-detecting).
@@ -88,13 +109,21 @@ param(
     # don't need real-time visibility.
     [switch]$MinimalPolling,
 
-    # Used by report: how to group results when selecting winners
-    [ValidateSet("model", "model+variant")]
-    [string]$GroupBy = "model",
+    # Recommendation category and its explicit absolute decode floor. Empty
+    # means measured rows remain visible but no launcher winner is selected.
+    [ValidateSet("", "fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model")]
+    [string]$RecommendationCategory = "",
+    [ValidateSet("", "crawl", "slow", "chat", "fast-chat", "coding-agent", "ultra-fast")]
+    [string]$EvalFloorProfile = "",
 
-    # Used by report (and `all`): pick the highest-eval_tps config per group,
-    # ignoring WDDM-paging safety. Default off - safety wins ties.
-    [switch]$PreferSpeed,
+    # Report-only handoff for the explicit multi-session Layer 2 campaign.
+    # Guided Run writes this JSON after every surviving model has completed its
+    # optimize-model validation sweep.
+    [string]$GuidedLayer2PolicyInputPath = "",
+
+    # Internal Guided Run handoff. An optimize-model stage writes only its
+    # canonical policy decision here, without publishing reports or launchers.
+    [string]$GuidedDecisionOutputPath,
 
     # Run the complete ordered offload/MoE performance curve instead of
     # stopping after the measured peak has two confirmed descending points.
@@ -113,9 +142,10 @@ param(
 
     # Used by bench (and `all`): what to do with models downloaded during the
     # current run. cleanup deletes each calibr-downloaded model after its bench;
-    # keep-all keeps them in the model folder; keep-top-1/3 keeps only the best
-    # current winners according to the same winner rule as the report. User-owned
-    # files (those not in the download manifest) are never touched.
+    # keep-all keeps them in the model folder. Raw keep-top-1/3 values are
+    # accepted for compatibility but currently defer deletion until the
+    # canonical policy can supply an ordered retention set. User-owned files
+    # (those not in the download manifest) are never touched.
     [ValidateSet("cleanup", "keep-all", "keep-top-3", "keep-top-1")]
     [string]$DownloadRetention = "cleanup",
 
@@ -130,9 +160,9 @@ param(
     [switch]$Results,           # data/results/*.json
     [switch]$Catalog,           # data/catalog.json
     [switch]$Plan,              # data/plan.json
-    [switch]$Report,            # data/report.html
+    [switch]$Report,            # data/report.html + data/report-v2.html
     [switch]$Logs,              # data/logs/*.log
-    [switch]$Bats,              # data/bats/*.bat
+    [switch]$Bats,              # generated data/bats launchers
     [switch]$Downloads,         # data/downloads.json (manifest only, not the files)
     [switch]$DownloadedModels,  # the actual .gguf + mmproj listed in the manifest
     [switch]$LocalConfig,       # config.json (the user's local override)
@@ -184,10 +214,15 @@ $script:CALIBR_LOCAL_CFG   = if ($Config) { $Config } else { Join-Path $CALIBR_R
 $script:CALIBR_DATA_DIR    = if ($env:CALIBR_DATA_DIR) { $env:CALIBR_DATA_DIR } else { Join-Path $CALIBR_ROOT "data" }
 $script:CALIBR_CATALOG     = Join-Path $CALIBR_DATA_DIR "catalog.json"
 $script:CALIBR_PLAN        = Join-Path $CALIBR_DATA_DIR "plan.json"
+$script:CALIBR_OPTIMIZE_MODEL_INVENTORY = Join-Path $CALIBR_DATA_DIR "optimize-model-inventory.json"
+$script:CALIBR_LAYER2_CAMPAIGN_INVENTORY = Join-Path $CALIBR_DATA_DIR "layer2-campaign-inventory.json"
+$script:CALIBR_LAYER2_POLICY_INPUT = Join-Path $CALIBR_DATA_DIR "layer2-policy-input.json"
 $script:CALIBR_RESULTS_DIR = Join-Path $CALIBR_DATA_DIR "results"
 $script:CALIBR_LOGS_DIR    = Join-Path $CALIBR_DATA_DIR "logs"
 $script:CALIBR_BATS_DIR    = Join-Path $CALIBR_DATA_DIR "bats"
 $script:CALIBR_REPORT      = Join-Path $CALIBR_DATA_DIR "report.html"
+$script:CALIBR_REPORT_V2   = Join-Path $CALIBR_DATA_DIR "report-v2.html"
+$script:CALIBR_RECOMMENDATION = Join-Path $CALIBR_DATA_DIR "recommendation.json"
 $script:CALIBR_REPORTS_DIR = Join-Path $CALIBR_DATA_DIR "reports"   # archived old reports
 $script:CALIBR_CALIBRATIONS_DIR = Join-Path $CALIBR_DATA_DIR "calibrations"
 $script:CALIBR_DOWNLOADS   = Join-Path $CALIBR_DATA_DIR "downloads.json"
@@ -197,6 +232,19 @@ $script:CALIBR_USER_PRESETS    = Join-Path $CALIBR_DATA_DIR "user_bench_presets.
 
 foreach ($d in @($CALIBR_DATA_DIR, $CALIBR_RESULTS_DIR, $CALIBR_LOGS_DIR, $CALIBR_BATS_DIR, $CALIBR_REPORTS_DIR, $CALIBR_CALIBRATIONS_DIR, $CALIBR_DOWNLOADED_MODELS_DIR)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+}
+
+function Clear-GeneratedLaunchers {
+    Get-ChildItem -LiteralPath $CALIBR_BATS_DIR -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in @('.bat', '.sh') } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+function Clear-CanonicalRecommendation {
+    if (Test-Path -LiteralPath $CALIBR_RECOMMENDATION) {
+        Remove-Item -LiteralPath $CALIBR_RECOMMENDATION -Force -ErrorAction SilentlyContinue
+    }
+    Clear-GeneratedLaunchers
 }
 
 
@@ -236,12 +284,16 @@ foreach ($m in $script:CALIBR_ENGINE_MODULES) {
 # banner (or worse, run an actual subcommand).
 if ($MyInvocation.InvocationName -eq '.') { return }
 
+if ($GuidedDecisionOutputPath -and $Command -ne 'all') {
+    throw '-GuidedDecisionOutputPath is an internal handoff valid only with the all command.'
+}
+
 switch ($Command) {
     "init"               { Invoke-Init }
     "discover"           { Invoke-Discover }
-    "plan"               { Invoke-Plan }
-    "bench"              { Invoke-Bench }
-    "report"             { Invoke-Report }
+    "plan"               { Clear-CanonicalRecommendation; Invoke-Plan }
+    "bench"              { Clear-CanonicalRecommendation; Invoke-Bench }
+    "report"             { Invoke-Report -GuidedLayer2PolicyInputPath $GuidedLayer2PolicyInputPath }
     "status"             { Invoke-Status }
     "config"             { Invoke-Config }
     "help"               { Invoke-Help }
@@ -250,7 +302,7 @@ switch ($Command) {
     "reset"              { Invoke-Reset }
     "get-models"         { Invoke-FetchModels }
     "doctor"             { Invoke-Doctor }
-    "all"                { Invoke-All }
+    "all"                { Invoke-AllCommand }
     default              { Invoke-Help }
 }
 

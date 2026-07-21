@@ -4,16 +4,69 @@
 # PowerShell stages; those stages remain separate because they own distinct
 # artifacts and tests, not because they are separate user journeys.
 
+function Invoke-AllCommand {
+    if (-not $GuidedDecisionOutputPath) {
+        Clear-CanonicalRecommendation
+    }
+    Invoke-All
+}
+
 function Invoke-All {
     Ensure-WorkflowEngine
+    $targetBudget = Get-PlanningTargetBudget -Config (Get-Config)
     $planningPolicy = New-PlanningPolicy `
         -ContextSizes (ConvertTo-ContextSizeList -Value $ContextSizes) `
-        -WorkloadSweep $WorkloadSweep
+        -WorkloadSweep $WorkloadSweep `
+        -BenchmarkScope $BenchmarkScope `
+        -TargetContextTokens $TargetContextTokens `
+        -TargetContextProvenance $TargetContextProvenance `
+        -TargetParallelism $TargetParallelism `
+        -TargetParallelismProvenance $TargetParallelismProvenance `
+        -TargetWorkloadKind $TargetWorkloadKind `
+        -TargetTokens $TargetTokens `
+        -TargetTokensProvenance $TargetTokensProvenance `
+        -TargetMinimumObservedTokens $TargetMinimumObservedTokens `
+        -TargetMinimumObservedTokensProvenance $TargetMinimumObservedTokensProvenance `
+        -TargetPrimaryKvProfile $TargetPrimaryKvProfile `
+        -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance `
+        -TargetContextReserveTokens $targetBudget.context_reserve_tokens `
+        -TargetGeneratedTokens $targetBudget.generated_tokens
+
+    if ($GuidedDecisionOutputPath -and $planningPolicy.benchmark_scope -ne 'optimize-model') {
+        throw '-GuidedDecisionOutputPath is only valid with -BenchmarkScope optimize-model.'
+    }
+
+    if ($planningPolicy.benchmark_scope -eq 'optimize-model' -and $FetchCatalog -and
+        $DownloadRetention -eq 'cleanup') {
+        $script:DownloadRetention = 'keep-all'
+        Write-Host '[all] optimize-model keeps the selected catalog model so a unique launcher remains usable.' -ForegroundColor DarkCyan
+    }
+    if ($planningPolicy.benchmark_scope -eq 'compare-models' -and $FetchCatalog -and
+        $DownloadRetention -ne 'keep-all') {
+        $script:DownloadRetention = 'keep-all'
+        Write-Host '[all] compare-models keeps every screened model available for full validation.' -ForegroundColor DarkCyan
+    }
 
     if (-not $FetchCatalog) {
-        if (Invoke-WorkflowBenchCycle -PlanningPolicy $planningPolicy) {
-            Invoke-Report
+        $sessionBeforeLocal = [pscustomobject]@{
+            id = [string]$script:BENCH_SESSION_ID
+            started_at = [string]$script:BENCH_SESSION_STARTED_AT
         }
+        if (-not (Invoke-WorkflowBenchCycle -PlanningPolicy $planningPolicy)) {
+            return
+        }
+        $currentSessionId = [string]$script:BENCH_SESSION_ID
+        $currentSessionStartedAt = [string]$script:BENCH_SESSION_STARTED_AT
+        $sessionChanged = $currentSessionId -and $currentSessionStartedAt -and (
+            $currentSessionId -ne $sessionBeforeLocal.id -or $currentSessionStartedAt -ne $sessionBeforeLocal.started_at)
+        if (-not $sessionChanged -or -not (Test-WorkflowBenchSessionHasResults -BenchSessionId $currentSessionId -BenchSessionStartedAt $currentSessionStartedAt)) {
+            Write-Host "No local benchmark results were produced in this run. Final report skipped." -ForegroundColor Yellow
+            return
+        }
+        Invoke-WorkflowReport -PlanningPolicy $planningPolicy `
+            -BenchSessionId $currentSessionId `
+            -BenchSessionStartedAt $currentSessionStartedAt `
+            -GuidedDecisionOutputPath $GuidedDecisionOutputPath
         return
     }
 
@@ -36,11 +89,76 @@ function Invoke-All {
     # entry on its own. Models in the folder that are outside the scope are not
     # benchmarked - that is what "local folder" mode (the -not $FetchCatalog
     # branch above) is for.
+    $sessionBeforeCatalog = [pscustomobject]@{
+        id = [string]$script:BENCH_SESSION_ID
+        started_at = [string]$script:BENCH_SESSION_STARTED_AT
+    }
     Invoke-CatalogWorkflow -CatalogEntries $catalogEntries -PlanningPolicy $planningPolicy
+    $currentSessionId = [string]$script:BENCH_SESSION_ID
+    $currentSessionStartedAt = [string]$script:BENCH_SESSION_STARTED_AT
+    $sessionChanged = $currentSessionId -and $currentSessionStartedAt -and (
+        $currentSessionId -ne $sessionBeforeCatalog.id -or $currentSessionStartedAt -ne $sessionBeforeCatalog.started_at)
+    if (-not $sessionChanged -or -not (Test-WorkflowBenchSessionHasResults -BenchSessionId $currentSessionId -BenchSessionStartedAt $currentSessionStartedAt)) {
+        Write-Host "No catalog benchmark results were produced in this run. Final report skipped." -ForegroundColor Yellow
+        return
+    }
 
-    Write-Host ""
-    Write-Host "--- final report ---" -ForegroundColor DarkCyan
-    Invoke-Report
+    if ($planningPolicy.benchmark_scope -ne 'compare-models') {
+        Write-Host ""
+        Write-Host "--- final report ---" -ForegroundColor DarkCyan
+    }
+    Invoke-WorkflowReport -PlanningPolicy $planningPolicy `
+        -BenchSessionId $currentSessionId `
+        -BenchSessionStartedAt $currentSessionStartedAt `
+        -GuidedDecisionOutputPath $GuidedDecisionOutputPath
+}
+
+function Invoke-WorkflowReport {
+    param(
+        [hashtable]$PlanningPolicy,
+        [Parameter(Mandatory)][string]$BenchSessionId,
+        [Parameter(Mandatory)][string]$BenchSessionStartedAt,
+        [string]$GuidedDecisionOutputPath = ''
+    )
+    if ($PlanningPolicy -and $PlanningPolicy.benchmark_scope -eq 'compare-models') {
+        Write-Host '[all] compare-models initial check complete; Guided Run will publish the final report after every shortlisted model is validated.' -ForegroundColor DarkCyan
+        return
+    }
+    if ($PlanningPolicy -and $PlanningPolicy.benchmark_scope -eq 'optimize-model') {
+        $guidedInput = Get-OptimizeModelGuidedWinnerPolicyInput -ExpectedBenchSessionId $BenchSessionId
+        Invoke-Report -GuidedWinnerPolicyInput $guidedInput `
+            -ExpectedBenchSessionId $BenchSessionId `
+            -ExpectedBenchSessionStartedAt $BenchSessionStartedAt `
+            -GuidedDecisionOutputPath $GuidedDecisionOutputPath
+        return
+    }
+    Invoke-Report `
+        -ExpectedBenchSessionId $BenchSessionId `
+        -ExpectedBenchSessionStartedAt $BenchSessionStartedAt
+}
+
+function Test-WorkflowBenchSessionHasResults {
+    param(
+        [Parameter(Mandatory)][string]$BenchSessionId,
+        [Parameter(Mandatory)][string]$BenchSessionStartedAt
+    )
+    if (-not $BenchSessionId -or -not $BenchSessionStartedAt -or
+        -not (Test-Path -LiteralPath $CALIBR_RESULTS_DIR -PathType Container)) {
+        return $false
+    }
+
+    foreach ($file in @(Get-ChildItem -LiteralPath $CALIBR_RESULTS_DIR -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        try {
+            $result = Get-Content -LiteralPath $file.FullName -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ([string]$result.bench_session_id -eq $BenchSessionId -and
+                [string]$result.bench_session_started_at -eq $BenchSessionStartedAt) {
+                return $true
+            }
+        } catch {
+            Write-Host ("[all] ignoring unreadable result while checking current catalog session: {0}" -f $file.Name) -ForegroundColor DarkYellow
+        }
+    }
+    return $false
 }
 
 function Ensure-WorkflowEngine {
@@ -85,7 +203,11 @@ function Invoke-WorkflowBenchCycle {
         return $false
     }
     Invoke-Bench
-    $diagnosticIds = @(Add-MoeWorkloadDiagnostics -PlanningPolicy $PlanningPolicy)
+    $diagnosticIds = if ($PlanningPolicy.benchmark_scope -eq 'optimize-model') {
+        @()
+    } else {
+        @(Add-MoeWorkloadDiagnostics -PlanningPolicy $PlanningPolicy)
+    }
     if ($diagnosticIds.Count -gt 0) {
         Invoke-BenchScopedToPlanIds -PlanIds $diagnosticIds
     }
@@ -128,6 +250,7 @@ function Get-WorkflowJsonArrayCount {
 function Add-MoeWorkloadDiagnostics {
     param([hashtable]$PlanningPolicy)
 
+    if ($PlanningPolicy.benchmark_scope -eq 'optimize-model') { return @() }
     $mode = if ($PlanningPolicy.workload_sweep) { [string]$PlanningPolicy.workload_sweep } else { 'baseline' }
     if ($mode -eq 'baseline' -or -not (Test-Path $CALIBR_PLAN)) { return @() }
 
@@ -157,7 +280,7 @@ function Add-MoeWorkloadDiagnostics {
         }
         if ($measured.Count -eq 0) { continue }
 
-        # Diagnostics follow the empirically fastest baseline placement. This
+        # Diagnostics follow the empirically fastest baseline run config. This
         # keeps the second pass bounded while testing the configuration users
         # would actually launch, instead of multiplying every MoE candidate by
         # every prefill/KV target.
@@ -185,6 +308,7 @@ function Add-MoeWorkloadDiagnostics {
             $clone.id = $id
             $clone.label = "$($source.label) [$($profile.kind)=$target]"
             $clone.workload_kind = $profile.kind
+            $clone.workload_id = if ($profile.kind -eq 'prefill') { "prefill:$target" } else { "kv-fill:$target" }
             $clone.row_role = 'diagnostic'
             $clone.prefill_target_tokens = [int]$profile.prefill_tokens
             $clone.kv_fill_target_tokens = [int]$profile.kv_fill_tokens
@@ -216,11 +340,32 @@ function Resolve-WorkflowCatalogScope {
         $contextSizes = @($presetObject.context_sizes | ForEach-Object { [int]$_ })
     }
     $maxContext = if ($presetObject -and $null -ne $presetObject.max_ctx) { [int]$presetObject.max_ctx } else { 0 }
+    $targetBudget = Get-PlanningTargetBudget -Config (Get-Config)
     $policy = New-PlanningPolicy `
         -MaxContext $maxContext `
         -ContextSizes $contextSizes `
-        -WorkloadSweep $WorkloadSweep
+        -WorkloadSweep $WorkloadSweep `
+        -BenchmarkScope $BenchmarkScope `
+        -TargetContextTokens $TargetContextTokens `
+        -TargetContextProvenance $TargetContextProvenance `
+        -TargetParallelism $TargetParallelism `
+        -TargetParallelismProvenance $TargetParallelismProvenance `
+        -TargetWorkloadKind $TargetWorkloadKind `
+        -TargetTokens $TargetTokens `
+        -TargetTokensProvenance $TargetTokensProvenance `
+        -TargetMinimumObservedTokens $TargetMinimumObservedTokens `
+        -TargetMinimumObservedTokensProvenance $TargetMinimumObservedTokensProvenance `
+        -TargetPrimaryKvProfile $TargetPrimaryKvProfile `
+        -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance `
+        -TargetContextReserveTokens $targetBudget.context_reserve_tokens `
+        -TargetGeneratedTokens $targetBudget.generated_tokens
     $entries = @(Select-ModelCatalog -Catalog (Get-ModelCatalog) -Preset $presetObject -CatalogId $CatalogId -ModelRegex $Model)
+    if ($policy.benchmark_scope -eq 'optimize-model') {
+        $paths = @($entries | ForEach-Object { [string]$_.hf_file } | Where-Object { $_ } | Sort-Object -Unique)
+        if ($paths.Count -ne 1) {
+            throw ("optimize-model requires exactly one catalog model path/variant; resolved {0}" -f $paths.Count)
+        }
+    }
 
     if ($Preset) {
         $maxContextLabel = if ($maxContext -gt 0) { $maxContext } else { '(no cap)' }
@@ -338,7 +483,11 @@ function Invoke-CatalogEntry {
     Invoke-Plan -PlanningPolicy $PlanningPolicy
     $script:Model = $Entry.model
     Invoke-Bench
-    $diagnosticIds = @(Add-MoeWorkloadDiagnostics -PlanningPolicy $PlanningPolicy)
+    $diagnosticIds = if ($PlanningPolicy.benchmark_scope -eq 'optimize-model') {
+        @()
+    } else {
+        @(Add-MoeWorkloadDiagnostics -PlanningPolicy $PlanningPolicy)
+    }
     if ($diagnosticIds.Count -gt 0) {
         Invoke-BenchScopedToPlanIds -PlanIds $diagnosticIds
     }

@@ -166,10 +166,10 @@ export async function runLoadProbe(payload: LoadProbePayload, deps: LoadProbeDep
   // Shared memory is diagnostic here, not a fit veto. With intentional CPU
   // offload, WDDM can expose CPU-backed model buffers as shared GPU memory;
   // fewer GPU layers may therefore report more shared usage without paging.
-  // Dedicated VRAM against the VRAM budget, readiness, and llama.cpp's explicit
-  // fit result are the reliable load-only boundary signals.
-  const fit = ready && vramReady !== null && vramReady <= budgetCap
-    && parsed.fit_status !== "failed_but_running";
+  // Dedicated VRAM against the VRAM budget and observed readiness define this
+  // load probe. llama.cpp's fit projection remains recorded evidence and does
+  // not override a successful observed load.
+  const fit = ready && vramReady !== null && vramReady <= budgetCap;
 
   return {
     requested_layers: Math.max(0, Math.trunc(payload.requestedLayers)),

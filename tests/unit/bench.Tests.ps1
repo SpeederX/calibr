@@ -81,7 +81,167 @@ Describe "Test-KvRescueEligibility" {
         Assert-False (Test-KvRescueEligibility -Result @{ ok = $true })
     }
 }
+
+Describe "Update-OptimizeKvRescueEligibility" {
+    It "keeps one placement rescue source and activates it from a target KV allocation failure" {
+        $eligibility = @{}
+        $sources = @{ cfg = 'primary-baseline' }
+        $baseline = [pscustomobject]@{
+            benchmark_scope = 'optimize-model'; conditional_kind = $null
+            run_config_id = 'cfg'; id = 'primary-baseline'; workload_kind = 'baseline'
+        }
+        $target = [pscustomobject]@{
+            benchmark_scope = 'optimize-model'; conditional_kind = $null
+            run_config_id = 'cfg'; id = 'primary-target'; workload_kind = 'kv-fill'
+        }
+
+        Update-OptimizeKvRescueEligibility -Item $baseline -Result @{ ok = $true } `
+            -ConditionalEligibility $eligibility -PrimarySourceIds $sources | Out-Null
+        Assert-False $eligibility['primary-baseline']
+        Update-OptimizeKvRescueEligibility -Item $target -Result @{
+            ok = $false
+            failure = @{ cause = 'cuda_kv_cache_oom'; phase = 'context_init'; evidence = 'OOM'; action = 'reduce_kv_cache_or_context' }
+        } -ConditionalEligibility $eligibility -PrimarySourceIds $sources | Out-Null
+        Assert-True $eligibility['primary-baseline']
+    }
+}
+
+Describe "Optimize-model session inventory" {
+    function _inventoryRows {
+        $common = @{
+            benchmark_scope = 'optimize-model'; model = 'M'; variant = 'Q4_K_M'
+            model_path = 'C:\models\m.gguf'; sweep = 'offload'; placement_kv_profile = 'q8_0'
+            extra_args = '--ctx-size 65536 --parallel 1 --gpu-layers 24 --cache-type-k q8_0 --cache-type-v q8_0'
+            target_context_tokens = 65536; target_context_provenance = 'guided-run-explicit'
+            target_parallelism = 1; target_parallelism_provenance = 'guided-run-explicit'
+            target_workload_kind = 'kv-fill'; target_tokens = 60000
+            target_tokens_provenance = 'guided-run-explicit'
+            target_minimum_observed_tokens = 59000
+            target_minimum_observed_tokens_provenance = 'guided-run-explicit'
+            target_primary_kv_profile = 'q8_0'
+            target_primary_kv_profile_provenance = 'guided-run-explicit'
+            conditional_kind = $null; conditional_source_id = $null
+        }
+        return @(
+            [pscustomobject]($common + @{ id = 'base'; run_config_id = 'cfg'; workload_id = 'baseline'; workload_kind = 'baseline' }),
+            [pscustomobject]($common + @{ id = 'target'; run_config_id = 'cfg'; workload_id = 'kv-fill:60000'; workload_kind = 'kv-fill' })
+        )
+    }
+
+    It "records complete pair coverage and builds a same-session winner input" {
+        $oldData = $script:CALIBR_DATA_DIR
+        $oldResults = $script:CALIBR_RESULTS_DIR
+        $oldInventory = $script:CALIBR_OPTIMIZE_MODEL_INVENTORY
+        $oldCategory = $script:RecommendationCategory
+        $oldFloor = $script:EvalFloorProfile
+        $oldSession = $script:BENCH_SESSION_ID
+        $oldStarted = $script:BENCH_SESSION_STARTED_AT
+        $oldLlamaVersion = $script:LLAMA_SERVER_VERSION
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) "calibr-optimize-inventory-$([Guid]::NewGuid().ToString('N'))"
+        try {
+            $script:CALIBR_DATA_DIR = $tmp
+            $script:CALIBR_RESULTS_DIR = Join-Path $tmp 'results'
+            $script:CALIBR_OPTIMIZE_MODEL_INVENTORY = Join-Path $tmp 'optimize-model-inventory.json'
+            New-Item -ItemType Directory -Path $script:CALIBR_RESULTS_DIR -Force | Out-Null
+            $script:RecommendationCategory = 'right-sized'
+            $script:EvalFloorProfile = 'chat'
+            $script:BENCH_SESSION_ID = 'session-1'
+            $script:BENCH_SESSION_STARTED_AT = '2026-07-14T10:00:00.000Z'
+            $script:LLAMA_SERVER_VERSION = 'b9999'
+            # Invoke-Bench converts plan.json rows to hashtables before
+            # initializing the inventory; keep this test on the same shape.
+            $rows = ConvertTo-Hashtable -obj ((@(_inventoryRows) | ConvertTo-Json -Depth 10) | ConvertFrom-Json)
+            Assert-True ($rows[0] -is [hashtable])
+            Initialize-OptimizeModelInventory -Items $rows | Out-Null
+            foreach ($id in @('base', 'target')) {
+                $workloadId = if ($id -eq 'base') { 'baseline' } else { 'kv-fill:60000' }
+                $result = [pscustomobject][ordered]@{
+                    id = $id; run_config_id = 'cfg'; workload_id = $workloadId
+                    model = 'M'; variant = 'Q4_K_M'; ok = $true; eval_tps = 10
+                    model_path = 'C:\models\m.gguf'
+                    gguf_total_parameter_count = 12000000000
+                    gguf_total_parameter_count_source = 'gguf-tensor-shapes'
+                    bench_session_id = 'session-1'
+                    bench_session_started_at = '2026-07-14T10:00:00.000Z'
+                    llama_server_version = 'b9999'
+                }
+                $item = @($rows | Where-Object { $_.id -eq $id })[0]
+                $result = Add-OptimizeModelContractToResult -Item $item -Result $result
+                $result | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8 (Join-Path $script:CALIBR_RESULTS_DIR "$id.json")
+                Set-OptimizeModelInventoryStatus -Id $id -Status observed
+            }
+            $saved = Get-Content $script:CALIBR_OPTIMIZE_MODEL_INVENTORY -Raw | ConvertFrom-Json
+            Assert-Equal 2 $saved.summary.observed
+            Assert-Equal 'kv-fill:60000' $saved.policy_contract.constraints.rankingWorkloadId
+            Assert-Equal 59000 $saved.policy_contract.constraints.requiredWorkloads[0].minimumObservedTokens
+            $input = Get-OptimizeModelGuidedWinnerPolicyInput -ExpectedBenchSessionId 'session-1'
+            Assert-Equal 1 $input.candidates.Count
+            Assert-Equal 'cfg' $input.candidates[0].runConfigId
+            Assert-Equal 'right-sized' $input.category
+            Assert-Equal $saved.target_fingerprint $input.candidates[0].baseline.target_fingerprint
+            Assert-Equal 'b9999' $saved.llama_server_version
+
+            Set-OptimizeModelInventoryStatus -Id target -Status skipped -Reason 'propagated placement stop'
+            $partial = Get-OptimizeModelGuidedWinnerPolicyInput -ExpectedBenchSessionId 'session-1'
+            Assert-Equal 'observed' $partial.candidates[0].inventoryStatusByWorkload.baseline
+            Assert-Equal 'skipped' $partial.candidates[0].inventoryStatusByWorkload.'kv-fill:60000'
+            Assert-Equal $null $partial.candidates[0].workloads.'kv-fill:60000'
+            Set-OptimizeModelInventoryStatus -Id target -Status observed
+
+            $targetPath = Join-Path $script:CALIBR_RESULTS_DIR 'target.json'
+            $targetJson = Get-Content $targetPath -Raw
+            Remove-Item -LiteralPath $targetPath -Force
+            $missing = Get-OptimizeModelGuidedWinnerPolicyInput -ExpectedBenchSessionId 'session-1'
+            Assert-Equal 'missing' $missing.candidates[0].inventoryStatusByWorkload.'kv-fill:60000'
+            Assert-Equal $null $missing.candidates[0].workloads.'kv-fill:60000'
+            $targetJson | Out-File -Encoding utf8 $targetPath
+
+            $tampered = Get-Content $targetPath -Raw | ConvertFrom-Json
+            $tampered.target_tokens = 59999
+            $tampered | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8 $targetPath
+            Assert-Throws {
+                Get-OptimizeModelGuidedWinnerPolicyInput -ExpectedBenchSessionId 'session-1' | Out-Null
+            } 'target fingerprint'
+        } finally {
+            $script:CALIBR_DATA_DIR = $oldData
+            $script:CALIBR_RESULTS_DIR = $oldResults
+            $script:CALIBR_OPTIMIZE_MODEL_INVENTORY = $oldInventory
+            $script:RecommendationCategory = $oldCategory
+            $script:EvalFloorProfile = $oldFloor
+            $script:BENCH_SESSION_ID = $oldSession
+            $script:BENCH_SESSION_STARTED_AT = $oldStarted
+            $script:LLAMA_SERVER_VERSION = $oldLlamaVersion
+            $script:OPTIMIZE_MODEL_INVENTORY = $null
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+Describe "Eval floor profiles" {
+    It "maps every selectable usability band to its absolute lower boundary" {
+        Assert-Equal 0 (Get-EvalFloorProfileTps -Profile 'crawl')
+        Assert-Equal 3 (Get-EvalFloorProfileTps -Profile 'slow')
+        Assert-Equal 7 (Get-EvalFloorProfileTps -Profile 'chat')
+        Assert-Equal 15 (Get-EvalFloorProfileTps -Profile 'fast-chat')
+        Assert-Equal 40 (Get-EvalFloorProfileTps -Profile 'coding-agent')
+        Assert-Equal 100 (Get-EvalFloorProfileTps -Profile 'ultra-fast')
+        Assert-Throws { Get-EvalFloorProfileTps -Profile 'unusable' | Out-Null } 'Unknown eval floor profile'
+    }
+}
 Describe "Dynamic vanilla-anchored bench planning" {
+    It "preserves a compare-models target candidate below vanilla max context" {
+        $compare = [pscustomobject]@{
+            benchmark_scope = 'compare-models'
+            extra_args = '--ctx-size 65536 --parallel 4'
+        }
+        $regular = [pscustomobject]@{
+            benchmark_scope = $null
+            extra_args = '--ctx-size 65536'
+        }
+
+        Assert-False (Test-CanSkipLowerContextCandidate -Item $compare -ModelMaxContext 131072)
+        Assert-True (Test-CanSkipLowerContextCandidate -Item $regular -ModelMaxContext 131072)
+    }
+
     It "builds q5_1 max-context comparisons with flash-attn on" {
         $source = [pscustomobject]@{
             id = "M_Q__ctx_262144_kv_q8_0"
@@ -98,6 +258,8 @@ Describe "Dynamic vanilla-anchored bench planning" {
         $item = Copy-PlanItemForDynamicContext -Source $source -ContextSize 262144 -KvType "q5_1" -Reason "test"
 
         Assert-Equal "M_Q__ctx_262144_kv_q5_1" $item.id
+        Assert-Equal $item.id $item.run_config_id
+        Assert-Equal "baseline" $item.workload_id
         Assert-Equal "M Q @ ctx=262144_kv=q5_1" $item.label
         Assert-True ($item.extra_args -match "--ctx-size 262144")
         Assert-True ($item.extra_args -match "--cache-type-k q5_1")
@@ -315,9 +477,12 @@ Describe "New-AggregatedBenchResult" {
     function _item {
         return @{
             id = "qwen3.5-9b-q4km__ctx16384_q8"
+            run_config_id = "qwen3.5-9b-q4km__ctx16384_q8"
+            workload_id = "prefill:8192"
             label = "Qwen3.5-9B Q4_K_M @ ctx=16384 / kv=q8_0"
             model = "Qwen3.5-9B"; variant = "Q4_K_M"; series = "Qwen3.5"; sweep = "context"; level = "high"
             workload_kind = "prefill"; prefill_target_tokens = 8192; kv_fill_target_tokens = 0
+            conditional_kind = "kv_rescue"; conditional_source_id = "primary-config"
             model_path = "C:\models\Qwen3.5-9B-Q4_K_M.gguf"
             mmproj_path = $null
             extra_args = "--ctx-size 16384 --gpu-layers 99 --cache-type-k q8_0 --cache-type-v q8_0"
@@ -399,41 +564,60 @@ Describe "New-AggregatedBenchResult" {
         Assert-Equal "context" $r.sweep
         Assert-Equal "high" $r.level
         Assert-Equal "prefill" $r.workload_kind
+        Assert-Equal "qwen3.5-9b-q4km__ctx16384_q8" $r.run_config_id
+        Assert-Equal "prefill:8192" $r.workload_id
         Assert-Equal 8192 $r.prefill_target_tokens
         Assert-Equal 0 $r.kv_fill_target_tokens
+        Assert-Equal "kv_rescue" $r.conditional_kind
+        Assert-Equal "primary-config" $r.conditional_source_id
+        Assert-Equal 13 $r.metric_schema_version
         Assert-Equal 80 $r.prompt_n          # runs[0]
         Assert-Equal 128 $r.eval_n           # runs[0]
         Assert-Equal "33/33" $r.layers_offloaded
         Assert-Equal "success" $r.fit_status
+        Assert-Equal "llama.cpp" $r.fit_status_source
+        Assert-Equal "projected_fit_observed_success" $r.fit_observation_delta
         Assert-Equal 5200 $r.cuda_model_mib  # buffer fields are deterministic
     }
-    It "recomputes memory flags from the median vram_peak and shared_peak" {
-        # Median vram_peak = 7100; 8192 - 7100 = 1092 MiB headroom, above the
-        # 1024 MiB low-headroom band for an 8 GiB card.
+    It "recomputes WDDM diagnostics from median vram and shared peaks" {
         # Median shared_peak = 40 -> below 500 mib confirm threshold
         $runs = @((_run 0 7000 30 410.0 40.0), (_run 1 7200 50 430.0 42.0), (_run 2 7100 40 420.0 41.0))
         $r = New-AggregatedBenchResult -item (_item) -cfg (_cfg) -runs $runs
         Assert-Equal 0.867 $r.wddm_vram_saturation
-        Assert-False $r.vram_flag_low_headroom
         Assert-False $r.wddm_flag_shared_pos
     }
-    It "flags WDDM paging when the median shared_peak exceeds the confirm threshold" {
+    It "flags material WDDM shared allocation without classifying failure" {
         # Median shared_peak = 800 > 500 -> wddm_flag_shared_pos true
         $runs = @((_run 0 7000 600 410.0 40.0), (_run 1 7200 800 430.0 42.0), (_run 2 7100 1000 420.0 41.0))
         $r = New-AggregatedBenchResult -item (_item) -cfg (_cfg) -runs $runs
         Assert-Equal 800 $r.shared_peak_mib
         Assert-True $r.wddm_flag_shared_pos
     }
-    It "infers fit_status from WDDM spill when llama.cpp does not report fit lines" {
+    It "preserves unavailable shared telemetry as null in the PowerShell fallback" {
+        $runs = @((_run 0 7000 0 410.0 40.0), (_run 1 7200 0 430.0 42.0), (_run 2 7100 0 420.0 41.0))
+        foreach ($run in $runs) { $run.shared_peak_mib = $null }
+        $oldFlag = $env:CALIBR_TS_RESULT_CORE
+        try {
+            $env:CALIBR_TS_RESULT_CORE = "0"
+            $r = New-AggregatedBenchResult -item (_item) -cfg (_cfg) -runs $runs
+            Assert-Equal $null $r.shared_peak_mib
+            Assert-False $r.wddm_flag_shared_pos
+        } finally {
+            $env:CALIBR_TS_RESULT_CORE = $oldFlag
+        }
+    }
+    It "keeps fit projection unknown when llama.cpp does not report fit lines" {
         $safe = _run 0 7000 40 410.0 40.0
         $safe.fit_status = "unknown"
         $r = New-AggregatedBenchResult -item (_item) -cfg (_cfg) -runs @($safe)
-        Assert-Equal "success" $r.fit_status
+        Assert-Equal "unknown" $r.fit_status
+        Assert-Equal "not-observed" $r.fit_status_source
 
         $spill = _run 0 7000 800 410.0 40.0
         $spill.fit_status = "unknown"
         $r2 = New-AggregatedBenchResult -item (_item) -cfg (_cfg) -runs @($spill)
-        Assert-Equal "failed_but_running" $r2.fit_status
+        Assert-Equal "unknown" $r2.fit_status
+        Assert-Equal "not-observed" $r2.fit_status_source
     }
     It "carries the full per-run array in `runs` for audit" {
         $runs = @((_run 0 7000 30 410.0 40.0), (_run 1 7200 50 430.0 42.0), (_run 2 7100 40 420.0 41.0))
@@ -548,9 +732,9 @@ Describe "Get-FailureReason" {
         $r = Get-FailureReason -result @{ ok = $false; unsupported_architecture = "qwen-new"; shared_peak_mib = 0; ready = $false }
         Assert-Equal "unsupported_architecture" $r
     }
-    It "returns 'load_oom' when fit_status flagged failed_but_running" {
-        $r = Get-FailureReason -result @{ ok = $false; fit_status = "failed_but_running"; shared_peak_mib = 12000; ready = $false; unsupported_architecture = $null }
-        Assert-Equal "load_oom" $r
+    It "does not turn a not_fit projection into a runtime OOM" {
+        $r = Get-FailureReason -result @{ ok = $false; fit_status = "not_fit"; shared_peak_mib = 12000; ready = $false; unsupported_architecture = $null }
+        Assert-Equal "load_process_exit" $r
     }
     It "returns 'cuda_kv_cache_oom' for CUDA KV cache allocation failures" {
         $errorText = "server did not become ready (exited)`nfailed to initialize the context: failed to allocate buffer for kv cache"
@@ -615,6 +799,15 @@ Describe "Select-PlanForBench" {
         $r = @(Select-PlanForBench -plan $plan -ModelFilter "Qwen")
         Assert-Equal 1 $r.Count
         Assert-Equal "Qwen3.5-9B" $r[0].model
+    }
+    It "applies ModelPathFilter as an exact variant selection" {
+        $plan = @(
+            @{ model = "Qwen3.5-2B"; model_path = "C:\models\Qwen3.5-2B-Q4.gguf"; level = "middle" }
+            @{ model = "Qwen3.5-2B"; model_path = "C:\models\Qwen3.5-2B-BF16.gguf"; level = "middle" }
+        )
+        $r = @(Select-PlanForBench -plan $plan -ModelPathFilter "C:\models\Qwen3.5-2B-BF16.gguf")
+        Assert-Equal 1 $r.Count
+        Assert-Equal "C:\models\Qwen3.5-2B-BF16.gguf" $r[0].model_path
     }
     It "applies LevelFilter on the model's hardware level" {
         $plan = @(
@@ -772,6 +965,17 @@ Describe "Invoke-RotationCheck" {
         $script:DownloadRetention = "cleanup"
         Assert-Equal "keep-all" (Get-DownloadRetentionPolicy)
     }
+    It "keeps every download when keep-top has no complete canonical target decision" {
+        $script:_downloadRetentionCandidates = @{
+            "C:\models\a.gguf" = @{ modelPath = "C:\models\a.gguf" }
+            "C:\models\b.gguf" = @{ modelPath = "C:\models\b.gguf" }
+        }
+        $keep = Get-TopRetainedDownloadPaths -TopN 1
+        Assert-Equal 2 $keep.Count
+        Assert-True $keep.ContainsKey("C:\models\a.gguf")
+        Assert-True $keep.ContainsKey("C:\models\b.gguf")
+        $script:_downloadRetentionCandidates = @{}
+    }
 
     It "keeps the file when it is not in the manifest (user-owned)" {
         $script:KeepDownloads = $false
@@ -888,11 +1092,15 @@ Describe "Invoke-OneBench model-file pre-flight" {
     function _missingItem {
         return @{
             id = "preflight_missing_test"
+            run_config_id = "preflight_missing_test"
+            workload_id = "baseline"
             label = "Preflight Missing @ test"
             model = "PreflightModel"; variant = "Q4_K_M"; series = "Preflight"; sweep = "offload"; level = "ultra"
             model_path = (Join-Path ([System.IO.Path]::GetTempPath()) "calibr-does-not-exist-xyz.gguf")
             mmproj_path = $null
             extra_args = "--ctx-size 2048 --gpu-layers 99"
+            conditional_kind = "kv_rescue"
+            conditional_source_id = "preflight_primary"
         }
     }
     function _cfg2 {
@@ -911,6 +1119,11 @@ Describe "Invoke-OneBench model-file pre-flight" {
         $r = Invoke-OneBench -item $item -cfg (_cfg2)
         Assert-False $r.ok "should not be ok"
         Assert-Equal 'model_missing' $r.failure_reason
+        Assert-Equal 13 $r.metric_schema_version
+        Assert-Equal 'preflight_missing_test' $r.run_config_id
+        Assert-Equal 'baseline' $r.workload_id
+        Assert-Equal 'kv_rescue' $r.conditional_kind
+        Assert-Equal 'preflight_primary' $r.conditional_source_id
         Assert-False $r.ready "should report not-ready"
     }
 

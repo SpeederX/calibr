@@ -44,7 +44,7 @@ for (const md of MODELS) {
     // Last config of high-level models tips into WDDM paging for variety.
     const pages = (md.level === "high" && ctx === 65536);
     const shared = pages ? 1200 : 0;
-    const fit = pages ? "failed_but_running" : (vram > 7000 ? "unknown" : "success");
+    const fit = pages ? "not_fit" : (vram > 7000 ? "unknown" : "success");
     // Skip extended metrics on two rows to exercise the speed-fallback.
     // Keep them off the anchor model (i 4-6) so its radar shows every axis.
     const hasExt = !(i === 8 || i === 14);
@@ -64,8 +64,9 @@ for (const md of MODELS) {
       load_sec: 1.8 + Math.random() * 1.5,
       layers_offloaded: "32/32",
       fit_status: fit,
+      fit_status_source: pages ? "llama.cpp" : "not-observed",
+      fit_observation_delta: pages ? "projected_not_fit_but_observed_success" : null,
       wddm_vram_saturation: vram / 8192,
-      vram_flag_low_headroom: vram > 7800 && !pages,
       wddm_flag_shared_pos: pages,
       extra_args: args,
       ok: true,
@@ -154,20 +155,24 @@ for (const [tok, ev] of kvCurve) {
     shared_peak_mib:0, gpu_power_peak_w:142, gpu_temp_peak_c:69, ram_used_peak_mib:1240 });
 }
 
-// Engine winner = safety-first speed. Compute it here too so the
-// "default bat" links in the rendered models list resolve. Controls and
-// diagnostic workload rows are excluded, matching the real winner policy.
-const winnersByModel = {};
-for (const d of DATA) {
-  if (!d.ok || d.shared_peak_mib > 500) continue;
-  if (d.control_kind || (d.workload_kind && d.workload_kind !== "baseline")) continue;
-  if (!winnersByModel[d.model] || d.eval_tps > winnersByModel[d.model].eval_tps) {
-    winnersByModel[d.model] = d;
-  }
+const DEMO_SESSION = { id:"demo-session", startedAt:"2026-07-14T08:00:00.000Z" };
+for (const row of DATA) {
+  row.bench_session_id = DEMO_SESSION.id;
+  row.bench_session_started_at = DEMO_SESSION.startedAt;
 }
-const WINNERS = Object.entries(winnersByModel).map(([model, w]) => ({
-  model, winner_id: w.id, bat: model.replace(/[^\w.-]/g, "_") + ".bat",
-}));
+const POLICY = {
+  status:"no-winner",
+  reason:"incomplete_balanced_evidence",
+  category:"best-balanced-config",
+  session:{ bench_session_id:DEMO_SESSION.id, bench_session_started_at:DEMO_SESSION.startedAt },
+  constraints:{
+    evalFloorTps:7, evalFloorProfile:"chat", evalFloorProvenance:"demo",
+    contextTokens:65536, contextProvenance:"demo", parallelism:1, parallelismProvenance:"demo",
+    requiredWorkloads:[], rankingWorkloadId:"baseline",
+  },
+  constraintErrors:[], winner:null, candidates:[],
+};
+const WINNERS = [];
 
 const CFG = {
   llama_server_exe: "C:\\Tools\\llama.cpp\\llama-server.exe",
@@ -189,7 +194,8 @@ const html = tpl
   .replace(/%%NOW%%/, new Date().toISOString().slice(0, 16).replace("T", " ") + " (demo)")
   .replace(/%%DATA%%/, JSON.stringify(DATA))
   .replace(/%%WINNERS%%/, JSON.stringify(WINNERS))
-  .replace(/%%CFG%%/, JSON.stringify(CFG));
+  .replace(/%%CFG%%/, JSON.stringify(CFG))
+  .replace(/%%POLICY%%/, JSON.stringify(POLICY));
 
 await writeFile(OUT_PATH, html, "utf8");
 console.log(`wrote ${OUT_PATH} (${DATA.length} configs across ${MODELS.length} models)`);

@@ -60,6 +60,7 @@ Describe "Multi-shard GGUF discovery" {
             Assert-Equal "UD-Q3_K_XL" $meta.variant
             Assert-True $meta.is_moe
             Assert-Equal 3072 $meta.size_bytes
+            Assert-Equal 3072 $meta.model_size_bytes
             Assert-Equal 2 $meta.shard_count
             Assert-Equal 2 $meta.shard_paths.Count
             Assert-Equal $one $meta.path
@@ -258,6 +259,9 @@ Describe "Get-GgufHeaderMetadata" {
             $meta = Get-GgufHeaderMetadata -Path $tmp
             Assert-Equal 2 $meta.block_count
             Assert-Equal 3 $meta.tensor_count
+            Assert-Equal 48 $meta.total_parameter_count
+            Assert-Equal "gguf-tensor-shapes" $meta.total_parameter_count_source
+            Assert-Equal $null $meta.active_parameter_count
             Assert-Equal 160 $meta.tensor_bytes
             Assert-Equal 32 $meta.global_tensor_bytes
             Assert-Equal 64 $meta.expert_tensor_bytes

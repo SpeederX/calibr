@@ -23,11 +23,20 @@ const dryRun = process.argv.includes("--dry-run");
 const doc = JSON.parse(readFileSync(catalogPath, "utf8"));
 const models = Array.isArray(doc.models) ? doc.models : [];
 
+const GGUF_METADATA_FIELDS = new Set([
+  "gguf_metadata_catalog_sha256",
+  "gguf_total_parameter_count",
+  "gguf_total_parameter_count_source",
+  "gguf_expert_count",
+  "gguf_expert_tensor_bytes",
+]);
+
 // Rebuild an entry preserving key order, placing sha256 right after size_bytes.
-function withSizeAndSha(entry, size, sha) {
+function withSizeAndSha(entry, size, sha, invalidateGgufMetadata = false) {
   const out = {};
   for (const [k, v] of Object.entries(entry)) {
     if (k === "sha256") continue;
+    if (invalidateGgufMetadata && GGUF_METADATA_FIELDS.has(k)) continue;
     if (k === "size_bytes") { out.size_bytes = size; out.sha256 = sha; continue; }
     out[k] = v;
   }
@@ -49,7 +58,13 @@ for (let i = 0; i < models.length; i++) {
       console.log(`[size] ${m.id}: ${m.size_bytes} -> ${info.size}`);
       sizeChanged++;
     }
-    models[i] = withSizeAndSha(m, info.size, sha);
+    const hasGgufMetadata = [...GGUF_METADATA_FIELDS].some((field) => field in m);
+    const invalidateGgufMetadata = m.sha256 !== sha
+      || (hasGgufMetadata && m.gguf_metadata_catalog_sha256 !== sha);
+    if (invalidateGgufMetadata && hasGgufMetadata) {
+      console.log(`[gguf-metadata] ${m.id}: invalidated because the catalog sha256 changed or no longer matches`);
+    }
+    models[i] = withSizeAndSha(m, info.size, sha, invalidateGgufMetadata);
     updated++;
   } catch (error) {
     failures.push(`${m.id}: ${error instanceof Error ? error.message : String(error)}`);

@@ -82,7 +82,7 @@ try {
     throw new Error(`calibr --version returned ${versionOut}, expected ${installedPkg.version}`);
   }
   const helpOut = runCapture("bin --help", binPath, ["--help"], { cwd: tempDir });
-  if (!helpOut.includes("Find the fastest safe llama.cpp model/configuration")) {
+  if (!helpOut.includes("Benchmark llama.cpp models and recommend measured configurations")) {
     throw new Error("calibr --help did not include the expected positioning copy");
   }
 

@@ -14,10 +14,10 @@ test("computeGgufHeaderMetadata splits global/expert/per-block bytes via offset 
     },
     tensorDataOffset: 0n,
     tensorInfos: [
-      { name: "token_embd.weight", offset: 0n },          // global: 0..10
-      { name: "blk.0.attn_q.weight", offset: 10n },        // block 0: 10..30
-      { name: "blk.0.ffn_gate_exps.weight", offset: 30n }, // block 0 expert: 30..60
-      { name: "blk.1.attn_q.weight", offset: 60n },        // block 1: 60..100 (file end)
+      { name: "token_embd.weight", offset: 0n, shape: [2n, 3n] },          // global: 0..10
+      { name: "blk.0.attn_q.weight", offset: 10n, shape: [2n, 2n] },        // block 0: 10..30
+      { name: "blk.0.ffn_gate_exps.weight", offset: 30n, shape: [3n, 2n] }, // block 0 expert: 30..60
+      { name: "blk.1.attn_q.weight", offset: 60n, shape: [4n] },            // block 1: 60..100 (file end)
     ],
   };
   const md = computeGgufHeaderMetadata(parsed, 100);
@@ -26,6 +26,9 @@ test("computeGgufHeaderMetadata splits global/expert/per-block bytes via offset 
   assert.equal(md.context_length, 4096);
   assert.equal(md.block_count, 2);
   assert.equal(md.tensor_count, 4);
+  assert.equal(md.total_parameter_count, 20);
+  assert.equal(md.total_parameter_count_source, "gguf-tensor-shapes");
+  assert.equal(md.active_parameter_count, null);
   assert.equal(md.tensor_data_offset, 0);
   assert.equal(md.tensor_bytes, 100);
   assert.equal(md.global_tensor_bytes, 10);
@@ -47,10 +50,62 @@ test("context_length / block_count match by suffix regardless of architecture pr
   const md = computeGgufHeaderMetadata({
     metadata: { "general.architecture": "qwen3moe", "qwen3moe.context_length": 262144n, "qwen3moe.block_count": 48 },
     tensorDataOffset: 0n,
-    tensorInfos: [{ name: "output.weight", offset: 0n }],
+    tensorInfos: [{ name: "output.weight", offset: 0n, shape: [8n, 8n] }],
   }, 64);
   assert.equal(md.context_length, 262144);
   assert.equal(md.block_count, 48);
+});
+
+test("Gemma 4 adapter derives active parameters only from complete expert groups", () => {
+  const md = computeGgufHeaderMetadata({
+    metadata: {
+      "general.architecture": "gemma4",
+      "gemma4.block_count": 2,
+      "gemma4.expert_count": 4,
+      "gemma4.expert_used_count": 1,
+    },
+    tensorDataOffset: 0n,
+    tensorInfos: [
+      { name: "token_embd.weight", offset: 0n, shape: [3n, 10n] },
+      { name: "blk.0.ffn_gate_inp.weight", offset: 10n, shape: [3n, 4n] },
+      { name: "blk.0.ffn_down_exps.scale", offset: 20n, shape: [4n] },
+      { name: "blk.0.ffn_down_exps.weight", offset: 30n, shape: [2n, 3n, 4n] },
+      { name: "blk.0.ffn_gate_up_exps.weight", offset: 40n, shape: [3n, 4n, 4n] },
+      { name: "blk.1.ffn_gate_inp.weight", offset: 50n, shape: [3n, 4n] },
+      { name: "blk.1.ffn_down_exps.scale", offset: 60n, shape: [4n] },
+      { name: "blk.1.ffn_down_exps.weight", offset: 70n, shape: [2n, 3n, 4n] },
+      { name: "blk.1.ffn_gate_up_exps.weight", offset: 80n, shape: [3n, 4n, 4n] },
+    ],
+  }, 100);
+
+  assert.equal(md.total_parameter_count, 206);
+  assert.equal(md.expert_parameter_count, 152);
+  assert.equal(md.active_parameter_count, 92);
+  assert.equal(md.active_parameter_count_source, "gguf-gemma4-moe-v1");
+  assert.equal(md.expert_count, 4);
+  assert.equal(md.expert_used_count, 1);
+});
+
+test("Gemma 4 active parameters stay unknown when an expert group is incomplete", () => {
+  const md = computeGgufHeaderMetadata({
+    metadata: {
+      "general.architecture": "gemma4",
+      "gemma4.block_count": 1,
+      "gemma4.expert_count": 4,
+      "gemma4.expert_used_count": 1,
+    },
+    tensorDataOffset: 0n,
+    tensorInfos: [
+      { name: "token_embd.weight", offset: 0n, shape: [3n, 10n] },
+      { name: "blk.0.ffn_down_exps.weight", offset: 10n, shape: [2n, 3n, 4n] },
+      { name: "blk.0.ffn_gate_up_exps.weight", offset: 20n, shape: [3n, 4n, 4n] },
+    ],
+  }, 30);
+
+  assert.equal(md.total_parameter_count, 102);
+  assert.equal(md.total_parameter_count_source, "gguf-tensor-shapes");
+  assert.equal(md.active_parameter_count, null);
+  assert.equal(md.active_parameter_count_source, null);
 });
 
 const sig = (over = {}) => ({

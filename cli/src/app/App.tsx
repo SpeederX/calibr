@@ -8,6 +8,8 @@ import { ResultView } from "../resultMenu/ResultView.js";
 import { ResultsMenuView } from "../resultMenu/ResultsMenuView.js";
 import { ResultsLogs } from "../resultMenu/ResultsLogs.js";
 import { GuidedRunView, type GuidedRunSession } from "../guidedRun/GuidedRunView.js";
+import { MultiModelCampaignView } from "../guidedRun/MultiModelCampaignView.js";
+import type { MultiModelCampaignSpec } from "../guidedRun/multiModelCampaign.js";
 import { LlamaConfigurationMenuView } from "../llamaMenu/LlamaConfigurationMenuView.js";
 import { Doctor } from "../help/Doctor.js";
 import { PreferencesView } from "../preferences/PreferencesView.js";
@@ -20,6 +22,7 @@ type Screen =
   | { kind: "llamaPath" }
   | { kind: "preferences" }
   | { kind: "run"; args: string[]; label: string; trace?: TraceContext }
+  | { kind: "multiModelCampaign"; campaign: MultiModelCampaignSpec }
   | { kind: "resultsMenu" }
   | { kind: "results" }
   | { kind: "benchmarkLogs" };
@@ -172,6 +175,13 @@ export function App() {
     }
   });
 
+  if (screen.kind === "multiModelCampaign") {
+    return (
+      <Box flexDirection="column" paddingX={1} paddingY={1}>
+        <MultiModelCampaignView campaign={screen.campaign} onExit={() => setScreen({ kind: "menu" })} />
+      </Box>
+    );
+  }
   if (screen.kind === "run") {
     return (
       <Box flexDirection="column" paddingX={1} paddingY={1}>
@@ -228,6 +238,7 @@ export function App() {
           session={guidedSession}
           onSessionChange={(patch) => setGuidedSession((current) => ({ ...current, ...patch }))}
           onRun={(args, label, trace) => setScreen({ kind: "run", args, label, trace })}
+          onCampaign={(campaign) => setScreen({ kind: "multiModelCampaign", campaign })}
           onCancel={() => setScreen({ kind: "menu" })}
         />
       </Box>

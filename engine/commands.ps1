@@ -252,8 +252,34 @@ function Get-ResetTargets {
     if ($t.Plan -and (Test-Path $Paths.PlanFile)) {
         $out += @{ kind = 'plan'; path = $Paths.PlanFile; description = "plan.json (expanded bench configs)" }
     }
+    if (($t.Results -or $t.Plan) -and $Paths.OptimizeModelInventoryFile -and (Test-Path $Paths.OptimizeModelInventoryFile)) {
+        $out += @{ kind = 'optimize_inventory'; path = $Paths.OptimizeModelInventoryFile; description = "optimize-model-inventory.json (session-scoped target coverage)" }
+    }
+    if (($t.Results -or $t.Plan) -and $Paths.Layer2CampaignInventoryFile -and (Test-Path $Paths.Layer2CampaignInventoryFile)) {
+        $out += @{ kind = 'layer2_campaign_inventory'; path = $Paths.Layer2CampaignInventoryFile; description = "layer2-campaign-inventory.json (multi-model campaign coverage)" }
+    }
+    if (($t.Results -or $t.Plan) -and $Paths.Layer2PolicyInputFile -and (Test-Path $Paths.Layer2PolicyInputFile)) {
+        $out += @{ kind = 'layer2_policy_input'; path = $Paths.Layer2PolicyInputFile; description = "layer2-policy-input.json (multi-session policy input)" }
+    }
+    if (($t.Results -or $t.Plan) -and $Paths.CampaignDecisionsDir -and (Test-Path $Paths.CampaignDecisionsDir)) {
+        $count = @(Get-ChildItem -LiteralPath $Paths.CampaignDecisionsDir -File -Recurse -ErrorAction SilentlyContinue).Count
+        $out += @{ kind = 'campaign_decisions'; path = $Paths.CampaignDecisionsDir; description = "$count internal campaign decision artifact(s)" }
+    }
     if ($t.Report -and (Test-Path $Paths.ReportFile)) {
         $out += @{ kind = 'report'; path = $Paths.ReportFile; description = "report.html (regenerable from results)" }
+    }
+    if ($t.Report -and $Paths.ReportV2File -and (Test-Path $Paths.ReportV2File)) {
+        $out += @{ kind = 'report_v2'; path = $Paths.ReportV2File; description = "report-v2.html (regenerable from results)" }
+    }
+    if (($t.Results -or $t.Report) -and $Paths.RecommendationFile -and (Test-Path $Paths.RecommendationFile)) {
+        $out += @{ kind = 'recommendation'; path = $Paths.RecommendationFile; description = "recommendation.json (latest canonical decision)" }
+    }
+    if (($t.Results -or $t.Report) -and -not $t.Bats) {
+        foreach ($launcher in @($Paths.RecommendedBat, $Paths.RecommendedSh)) {
+            if ($launcher -and (Test-Path $launcher)) {
+                $out += @{ kind = 'recommended_launcher'; path = $launcher; description = "canonical recommended launcher" }
+            }
+        }
     }
     if ($t.Report -and $Paths.ReportsArchiveDir -and (Test-Path $Paths.ReportsArchiveDir)) {
         $archived = (Get-ChildItem $Paths.ReportsArchiveDir -Filter '*.html' -ErrorAction SilentlyContinue).Count
@@ -286,6 +312,35 @@ function Get-ResetTargets {
     return ,@($out)
 }
 
+function Remove-ResetTarget {
+    param([Parameter(Mandatory)][hashtable]$Target)
+
+    if (-not (Test-Path -LiteralPath $Target.path)) { return }
+    $isDir = (Get-Item -LiteralPath $Target.path).PSIsContainer
+    if ($Target.kind -eq 'campaign_decisions' -and $isDir) {
+        Remove-Item -LiteralPath $Target.path -Recurse -Force -ErrorAction Stop
+        return
+    }
+    if ($Target.kind -in @('results','logs','bats','reports_archive') -and $isDir) {
+        # Wipe generated contents but keep stable runtime directories.
+        $glob = switch ($Target.kind) {
+            'results'          { '*.json' }
+            'logs'             { '*.log' }
+            'reports_archive'  { '*.html' }
+        }
+        if ($Target.kind -eq 'bats') {
+            Get-ChildItem -LiteralPath $Target.path -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in @('.bat', '.sh') } |
+                Remove-Item -Force -ErrorAction Stop
+        } else {
+            Get-ChildItem $Target.path -Filter $glob -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction Stop
+        }
+        return
+    }
+    Remove-Item -LiteralPath $Target.path -Force -ErrorAction Stop
+}
+
 function Invoke-Reset {
     # Wipes the runtime state pieces selected by the param-block toggles.
     # Confirmation in interactive mode; -NonInteractive (the CLI sets it
@@ -309,7 +364,15 @@ function Invoke-Reset {
         ResultsDir         = $CALIBR_RESULTS_DIR
         CatalogFile        = $CALIBR_CATALOG
         PlanFile           = $CALIBR_PLAN
+        OptimizeModelInventoryFile = $CALIBR_OPTIMIZE_MODEL_INVENTORY
+        Layer2CampaignInventoryFile = $CALIBR_LAYER2_CAMPAIGN_INVENTORY
+        Layer2PolicyInputFile = $CALIBR_LAYER2_POLICY_INPUT
+        CampaignDecisionsDir = Join-Path $CALIBR_DATA_DIR 'campaign-decisions'
         ReportFile         = $CALIBR_REPORT
+        ReportV2File       = $CALIBR_REPORT_V2
+        RecommendationFile = $CALIBR_RECOMMENDATION
+        RecommendedBat      = Join-Path $CALIBR_BATS_DIR "recommended.bat"
+        RecommendedSh       = Join-Path $CALIBR_BATS_DIR "recommended.sh"
         ReportsArchiveDir  = $CALIBR_REPORTS_DIR
         LogsDir            = $CALIBR_LOGS_DIR
         BatsDir            = $CALIBR_BATS_DIR
@@ -340,23 +403,7 @@ function Invoke-Reset {
     $okCount = 0; $failCount = 0
     foreach ($t in $targets) {
         try {
-            if (Test-Path -LiteralPath $t.path) {
-                $isDir = (Get-Item -LiteralPath $t.path).PSIsContainer
-                if ($t.kind -in @('results','logs','bats','reports_archive') -and $isDir) {
-                    # Wipe contents but keep the directory; the engine
-                    # recreates it on demand and removing the dir itself
-                    # buys nothing.
-                    $glob = switch ($t.kind) {
-                        'results'          { '*.json' }
-                        'logs'             { '*.log' }
-                        'bats'             { if ($script:IsWin) { '*.bat' } else { '*.sh' } }
-                        'reports_archive'  { '*.html' }
-                    }
-                    Get-ChildItem $t.path -Filter $glob -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction Stop
-                } else {
-                    Remove-Item -LiteralPath $t.path -Force -ErrorAction Stop
-                }
-            }
+            Remove-ResetTarget -Target $t
             Write-Host ("  removed: {0}" -f $t.path) -ForegroundColor DarkCyan
             $okCount++
         } catch {
@@ -495,7 +542,7 @@ function Invoke-Help {
         "discover"          = "Scan scan_paths for .gguf, write data/catalog.json."
         "plan"              = "Expand the catalog into a sweep of test configs (data/plan.json)."
         "bench"             = "Run pending tests against llama-server, save data/results/*.json."
-        "report"            = "Build data/report.html and data/bats/{model}.bat per winner."
+        "report"            = "Build Report V2 plus the legacy dashboard from one canonical decision."
         "all"               = "Run the unified raw workflow used by guided run."
         "status"            = "Show config + counts (catalog/plan/results) + global-install state."
         "config"            = "Get / set / list / unset config values from CLI."
@@ -529,18 +576,20 @@ function Invoke-Help {
             Examples = @( "calibr discover", "calibr discover -ScanPath D:\models" )
         }
         "plan" = @{
-            Usage    = "calibr plan [-Model <regex>] [-Level {low,middle,high,ultra}] [-DryRun]"
+            Usage    = "calibr plan [-Model <regex>] [-ModelPath <path>] [-Level {low,middle,high,ultra}] [-DryRun]"
             Flags    = @(
                 "-Model <regex>    Only plan models whose name matches"
+                "-ModelPath <path> Plan one exact discovered GGUF file"
                 "-Level <level>    Only plan models in that hardware level (low|middle|high|ultra)"
                 "-DryRun           Print what would be planned, don't write plan.json"
             )
             Examples = @( "calibr plan", "calibr plan -Model Qwen3.5 -DryRun" )
         }
         "bench" = @{
-            Usage    = "calibr bench [-Model <regex>] [-Level {low,middle,high,ultra}] [-Id <wildcard>] [-Force] [-DryRun] [-FullSpeedCurve] [-DownloadRetention cleanup|keep-all|keep-top-3|keep-top-1]"
+            Usage    = "calibr bench [-Model <regex>] [-ModelPath <path>] [-Level {low,middle,high,ultra}] [-Id <wildcard>] [-Force] [-DryRun] [-FullSpeedCurve] [-DownloadRetention cleanup|keep-all|keep-top-3|keep-top-1]"
             Flags    = @(
                 "-Model <regex>    Only run configs whose model name matches"
+                "-ModelPath <path> Run configs for one exact discovered GGUF file"
                 "-Level <level>    Only run configs for that hardware level (low|middle|high|ultra)"
                 "-Id <wildcard>    Only run configs whose test ID matches (e.g. 'T023*')"
                 "-Force            Re-run tests whose JSON results already exist"
@@ -549,7 +598,7 @@ function Invoke-Help {
                 "-DownloadRetention cleanup|keep-all|keep-top-3|keep-top-1"
                 "                  cleanup deletes calibr-downloaded models after their bench;"
                 "                  keep-all keeps downloads in the model folder; keep-top-1/3"
-                "                  keeps only the best current winners by the report winner rule."
+                "                  is deferred until the canonical policy supplies an ordered retention set."
                 "-KeepDownloads    Deprecated alias for -DownloadRetention keep-all."
             )
             Examples = @(
@@ -560,18 +609,19 @@ function Invoke-Help {
             )
         }
         "report" = @{
-            Usage    = "calibr report [-GroupBy {model|model+variant}] [-PreferSpeed] [-VramUsageWarningPct N]"
+            Usage    = "calibr report [-RecommendationCategory <category> -EvalFloorProfile <crawl|slow|chat|fast-chat|coding-agent|ultra-fast>] [-GuidedLayer2PolicyInputPath <json>] [-VramUsageWarningPct N]"
             Flags    = @(
-                "-GroupBy model           (default) one winner per model"
-                "-GroupBy model+variant   one winner per (model,variant) pair"
-                "-PreferSpeed             Pick highest eval_tps regardless of WDDM paging"
-                "                         (default: prefer non-paging configs even if slower)"
+                "-RecommendationCategory  fastest-usable-eval, right-sized, best-balanced-config, or best-balanced-model"
+                "-EvalFloorProfile        usability floor: crawl>0, slow=3, chat=7, fast-chat=15,"
+                "                         coding-agent=40, or ultra-fast=100 eval tokens/s"
+                "-GuidedLayer2PolicyInputPath <json>"
+                "                         Explicit multi-session best-balanced-model policy input."
                 "-VramUsageWarningPct N   Warn when baseline VRAM before a config run is >= N%."
             )
-            Examples = @( "calibr report", "calibr report -GroupBy model+variant", "calibr report -PreferSpeed" )
+            Examples = @( "calibr report -RecommendationCategory fastest-usable-eval -EvalFloorProfile chat" )
         }
         "all" = @{
-            Usage    = "calibr all [-AutoFetchLlama [-LlamaCppBuild bNNNN]] [-FetchCatalog [-CatalogId <id>] [-Model <regex>]] [-WorkloadSweep baseline|prefill|kv-fill|all] [-Force] [-FullSpeedCurve] [-PreferSpeed] [-VramUsageWarningPct N] [-DownloadRetention cleanup|keep-all|keep-top-3|keep-top-1]"
+            Usage    = "calibr all -RecommendationCategory <category> -EvalFloorProfile <crawl|slow|chat|fast-chat|coding-agent|ultra-fast> [-BenchmarkScope baseline|load-curves|exhaustive|optimize-model|compare-models] [-AutoFetchLlama [-LlamaCppBuild bNNNN]] [-FetchCatalog [-CatalogId <id>] [-Model <regex>]] [-ModelPath <path> | -ModelPathsJson <json>] [-WorkloadSweep baseline|prefill|kv-fill|all] [-Force] [-FullSpeedCurve] [-VramUsageWarningPct N] [-DownloadRetention cleanup|keep-all|keep-top-3|keep-top-1]"
             Flags    = @(
                 "Runs setup, model acquisition, benchmark policy, and report"
                 "generation as one workflow. Internal artifacts remain resumable."
@@ -579,17 +629,37 @@ function Invoke-Help {
                 "-LlamaCppBuild bNNNN   With -AutoFetchLlama, pin a specific llama.cpp release"
                 "-FetchCatalog         Interleaved mode: walk catalog entries one-by-one,"
                 "                         download -> discover -> plan -> bench -> rotate per"
-                "                         entry so peak disk stays bounded to one model."
+                "                         entry; with cleanup, peak disk stays close to one model."
+                "                         keep-all retains the full downloaded set."
                 "                         Pre-existing models in scan_paths are benched first"
                 "                         (phase 0)."
                 "-CatalogId <id>           (with -FetchCatalog) only fetch the matching entry"
                 "-Model <regex>           Filter download AND bench by model name"
+                "-ModelPath <path>        Select one exact local GGUF file (Optimize model)"
+                "-ModelPathsJson <json>   Select exact local GGUF files for a Compare models initial scan."
+                "                         Must be a JSON array of absolute paths; cannot be combined with -ModelPath."
                 "-WorkloadSweep           Add prefill and/or KV-fill diagnostics on"
                 "                         the largest valid context config. Baseline"
-                "                         remains the only winner-eligible workload."
+                "                         remains the launch config. Anchor diagnostics"
+                "                         alone do not establish full target coverage."
+                "-BenchmarkScope optimize-model"
+                "                         One selected model, full run configuration curve, same explicit target."
+                "-BenchmarkScope compare-models"
+                "                         Target-aligned initial GPU-CPU allocation scan. Guided Run fully"
+                "                         validates every surviving exact model and evaluates capability groups."
+                "-TargetContextTokens N   Explicit target context for optimize-model and compare-models."
+                "-TargetParallelism N      Explicit parallel slots for optimize-model and compare-models."
+                "-TargetWorkloadKind K     Target workload: prefill or kv-fill."
+                "-TargetTokens N           Exact workload construction target."
+                "-TargetMinimumObservedTokens N"
+                "                         Absolute winner-eligibility observation floor."
+                "-TargetPrimaryKvProfile P Primary KV: f16 or q8_0; q4_0 is rescue-only."
+                "-RecommendationCategory  fastest-usable-eval, right-sized, best-balanced-config, or best-balanced-model"
+                "-EvalFloorProfile        usability floor: crawl>0, slow=3, chat=7, fast-chat=15,"
+                "                         coding-agent=40, or ultra-fast=100 eval tokens/s"
                 "-Force                   Re-run all benchmarks (skip cache)"
-                "-FullSpeedCurve          Keep the complete offload/MoE performance curve."
-                "-PreferSpeed             Pick fastest config per model, ignore WDDM safety"
+                "-FullSpeedCurve          Keep the baseline offload/MoE run configuration curve;"
+                "                         it does not add target workloads per run configuration."
                 "-VramUsageWarningPct N   Session-only report warning threshold for baseline VRAM."
                 "-DownloadRetention       cleanup (default), keep-all, keep-top-3, or keep-top-1."
                 "                         Only calibr-downloaded files from the current run are"
@@ -597,11 +667,10 @@ function Invoke-Help {
                 "-KeepDownloads           Deprecated alias for -DownloadRetention keep-all."
             )
             Examples = @(
-                "calibr all"
-                "calibr all -FetchCatalog"
-                "calibr all -FetchCatalog -CatalogId qwen3.5-9b-q4km"
-                "calibr all -FetchCatalog -DownloadRetention keep-top-3"
-                "calibr all -PreferSpeed"
+                "calibr all -RecommendationCategory fastest-usable-eval -EvalFloorProfile chat"
+                "calibr all -RecommendationCategory fastest-usable-eval -EvalFloorProfile chat -FetchCatalog"
+                "calibr all -RecommendationCategory fastest-usable-eval -EvalFloorProfile chat -FetchCatalog -CatalogId qwen3.5-9b-q4km"
+                "calibr all -RecommendationCategory fastest-usable-eval -EvalFloorProfile chat -FetchCatalog -DownloadRetention keep-top-3"
             )
         }
         "config" = @{
@@ -694,9 +763,9 @@ function Invoke-Help {
                 "-Results           Wipe data/results/*.json (clear the bench cache)"
                 "-Catalog           Wipe data/catalog.json (forces re-discover)"
                 "-Plan              Wipe data/plan.json (forces re-plan)"
-                "-Report            Wipe data/report.html"
+                "-Report            Wipe data/report.html and data/report-v2.html"
                 "-Logs              Wipe data/logs/*.log (llama-server stderr per config)"
-                "-Bats              Wipe data/bats/*.bat (per-winner launchers)"
+                "-Bats              Wipe generated launchers under data/bats"
                 "-Downloads         Wipe data/downloads.json (rotation manifest only)"
                 "-DownloadedModels  Delete the .gguf+mmproj files calibr fetched"
                 "                   (the ones tracked in data/downloads.json)."

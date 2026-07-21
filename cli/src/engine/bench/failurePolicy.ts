@@ -150,7 +150,7 @@ export function classifyRuntimeFailure(input: FailureClassificationInput): Runti
   } else if (/failed to initialize the context: failed to allocate buffer for kv cache|failed to allocate buffer for kv cache|cudaMalloc failed: out of memory[\s\S]{0,300}kv cache|kv cache[\s\S]{0,300}cudaMalloc failed/i.test(combined)) {
     cause = "cuda_kv_cache_oom";
     phase = "context_init";
-  } else if (input.fitStatus === "failed_but_running" || includesAny(combined, [
+  } else if (includesAny(combined, [
     /out of memory/i,
     /cuda.*alloc.*fail/i,
     /failed to allocate/i,

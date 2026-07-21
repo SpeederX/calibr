@@ -24,7 +24,7 @@ test("benchCoordinatorCli writes current-schema failure diagnostics", () => {
     const output = JSON.parse(readFileSync(resultPath, "utf8"));
     assert.equal(output.ok, false);
     assert.equal(output.result.ok, false);
-    assert.equal(output.result.metric_schema_version, 12);
+    assert.equal(output.result.metric_schema_version, 13);
     assert.equal(output.result.model_storage, "not-measured");
     assert.equal(output.result.paging_state, "not-measured");
     assert.equal(output.result.process_virtual_headroom_gap_mib, null);

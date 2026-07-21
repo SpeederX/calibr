@@ -1,5 +1,10 @@
 # UX flow: benchmark report
 
+Status: historical redesign snapshot. Its per-model winner and launcher
+descriptions predate the current configuration-level and capability-class
+decision contracts; current behavior is defined in `architecture/domain.md`,
+`METRICS.md`, `HOW-IT-WORKS.md`, and `README.md`.
+
 How a user reads `data/report.html` after a run, and the rationale behind the
 2026-06 redesign. This is presentation only: it changes how measurements are
 shown, never how they are measured, ranked, or what a metric means.
@@ -30,7 +35,7 @@ All results                    collapsed — opt-in raw table
 
 | Area | Before | After |
 |---|---|---|
-| Per-model drilldown | One 12-column table mixing real configs, the vanilla control, vanilla-adjacent probes, and prefill/KV-fill workload rows. The Gemma-E4B retest made this "complete no sense". | A single-row panel: a lean **Configs** card · a **vanilla-vs-config radar** · a **prefill/KV-fill load curve**. Probe and workload rows move into a collapsed **diagnostics** block. |
+| Per-model drilldown | One 12-column table mixing real configs, the vanilla control, vanilla-adjacent probes, and prefill/KV-fill workload rows. Repeated mixed-role rows made the result difficult to interpret. | A single-row panel: a lean **Configs** card · a **vanilla-vs-config radar** · a **prefill/KV-fill load curve**. Probe and workload rows move into a collapsed **diagnostics** block. |
 | Config list | Raw engine label (`ctx=131072_kv=q8_0`), Level + per-config VRAM columns. | Friendly rows: `Baseline default llama.cpp configuration` (control) vs `Calibrated`, with **Context size** and **Key/Value** as columns plus **Prompt t/s** and **Eval t/s**. Vanilla's KV is pinned to `f16` (llama.cpp's default). Level/VRAM dropped (level is in the header; raw numbers live in diagnostics). |
 | Multi-metric comparison | Implicit, spread across table columns. | Radar over **eval · prompt · context · VRAM · power · temp · RAM**, every axis scaled against the vanilla control as the reference ring. |
 | Throughput & memory | Global tabbed bar section (all configs, every model). | Removed as a global section. The per-config bars are **folded into each model's diagnostics** as a tabbed widget. |

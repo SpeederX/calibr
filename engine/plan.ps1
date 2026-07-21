@@ -143,21 +143,126 @@ function Get-CatalogLevelMap {
     return $map
 }
 
+function Get-PlanningTargetBudget {
+    param([AllowNull()]$Config)
+
+    $reserve = 512
+    $generated = 128
+    if ($null -ne $Config -and $null -ne $Config.planning -and
+        $null -ne $Config.planning.workload_sweeps -and
+        $null -ne $Config.planning.workload_sweeps.context_reserve_tokens) {
+        $reserve = [int]$Config.planning.workload_sweeps.context_reserve_tokens
+    }
+    if ($null -ne $Config -and $null -ne $Config.bench -and $null -ne $Config.bench.n_predict) {
+        $generated = [int]$Config.bench.n_predict
+    }
+    return [ordered]@{
+        context_reserve_tokens = $reserve
+        generated_tokens = $generated
+    }
+}
+
 function New-PlanningPolicy {
     param(
         [int]$MaxContext = 0,
         [int[]]$ContextSizes = @(),
         [ValidateSet("baseline", "prefill", "kv-fill", "all")]
-        [string]$WorkloadSweep = "baseline"
+        [string]$WorkloadSweep = "baseline",
+        [ValidateSet("", "baseline", "load-curves", "exhaustive", "optimize-model", "compare-models")]
+        [string]$BenchmarkScope = "",
+        [int]$TargetContextTokens = 0,
+        [string]$TargetContextProvenance = "",
+        [int]$TargetParallelism = 0,
+        [string]$TargetParallelismProvenance = "",
+        [ValidateSet("", "prefill", "kv-fill")]
+        [string]$TargetWorkloadKind = "",
+        [int]$TargetTokens = 0,
+        [string]$TargetTokensProvenance = "",
+        [int]$TargetMinimumObservedTokens = 0,
+        [string]$TargetMinimumObservedTokensProvenance = "",
+        [ValidateSet("", "f16", "q8_0")]
+        [string]$TargetPrimaryKvProfile = "",
+        [string]$TargetPrimaryKvProfileProvenance = "",
+        [int]$TargetContextReserveTokens = 512,
+        [int]$TargetGeneratedTokens = 128
     )
 
-    return @{
+    $policy = @{
         max_context  = $MaxContext
         context_sizes = @($ContextSizes)
         workload_sweep = $WorkloadSweep
+        benchmark_scope = $BenchmarkScope
+        fresh_execution = ($BenchmarkScope -eq 'optimize-model')
+        full_placement_curve = ($BenchmarkScope -eq 'optimize-model')
     }
-}
+    if ($BenchmarkScope -eq 'compare-models') {
+        $provenances = @(
+            $TargetContextProvenance,
+            $TargetParallelismProvenance,
+            $TargetPrimaryKvProfileProvenance
+        )
+        if ($TargetContextTokens -le 0 -or $TargetParallelism -le 0 -or -not $TargetPrimaryKvProfile) {
+            throw 'compare-models requires positive context and parallelism plus a primary KV profile'
+        }
+        if (@($provenances | Where-Object { -not $_ -or -not $_.Trim() }).Count -gt 0) {
+            throw 'compare-models requires provenance for context, parallelism, and primary KV profile'
+        }
+        $policy.context_sizes = @($TargetContextTokens)
+        $policy.compare_target = [ordered]@{
+            context_tokens = $TargetContextTokens
+            context_provenance = $TargetContextProvenance
+            parallelism = $TargetParallelism
+            parallelism_provenance = $TargetParallelismProvenance
+            primary_kv_profile = $TargetPrimaryKvProfile
+            primary_kv_profile_provenance = $TargetPrimaryKvProfileProvenance
+        }
+        return $policy
+    }
+    if ($BenchmarkScope -ne 'optimize-model') { return $policy }
 
+    $provenances = @(
+        $TargetContextProvenance,
+        $TargetParallelismProvenance,
+        $TargetTokensProvenance,
+        $TargetMinimumObservedTokensProvenance,
+        $TargetPrimaryKvProfileProvenance
+    )
+    if ($TargetContextTokens -le 0 -or $TargetParallelism -le 0 -or $TargetTokens -le 0 -or
+        $TargetMinimumObservedTokens -le 0 -or -not $TargetWorkloadKind -or -not $TargetPrimaryKvProfile) {
+        throw 'optimize-model requires positive context, parallelism, target tokens, minimum observed tokens, workload kind, and primary KV profile'
+    }
+    if (@($provenances | Where-Object { -not $_ -or -not $_.Trim() }).Count -gt 0) {
+        throw 'optimize-model requires provenance for every explicit target input'
+    }
+    if ($TargetMinimumObservedTokens -gt $TargetTokens) {
+        throw 'optimize-model minimum observed tokens cannot exceed target tokens'
+    }
+    if ($TargetContextReserveTokens -lt 0 -or $TargetGeneratedTokens -lt 0) {
+        throw 'optimize-model context reserve and generated tokens cannot be negative'
+    }
+    $maximumTargetTokens = $TargetContextTokens - $TargetContextReserveTokens - $TargetGeneratedTokens
+    if ($maximumTargetTokens -le 0) {
+        throw 'optimize-model target context leaves no validation budget after reserve and generated tokens'
+    }
+    if ($TargetTokens -gt $maximumTargetTokens) {
+        throw ("optimize-model target tokens cannot exceed {0} for this context ({1} reserved + {2} generated)" -f `
+            $maximumTargetTokens, $TargetContextReserveTokens, $TargetGeneratedTokens)
+    }
+    $policy.optimize_target = [ordered]@{
+        context_tokens = $TargetContextTokens
+        context_provenance = $TargetContextProvenance
+        parallelism = $TargetParallelism
+        parallelism_provenance = $TargetParallelismProvenance
+        workload_kind = $TargetWorkloadKind
+        target_tokens = $TargetTokens
+        target_tokens_provenance = $TargetTokensProvenance
+        minimum_observed_tokens = $TargetMinimumObservedTokens
+        minimum_observed_tokens_provenance = $TargetMinimumObservedTokensProvenance
+        primary_kv_profile = $TargetPrimaryKvProfile
+        primary_kv_profile_provenance = $TargetPrimaryKvProfileProvenance
+    }
+    return $policy
+}
 function ConvertTo-ContextSizeList {
     param([string]$Value)
     if (-not $Value) { return @() }
@@ -190,6 +295,18 @@ function Get-PlanWorkloadIdentity {
     if ($Kind -eq "prefill") { return "prefill=$PrefillTokens" }
     if ($Kind -eq "kv-fill") { return "kvfill=$KvFillTokens" }
     return ""
+}
+
+function Get-PlanWorkloadId {
+    param(
+        [ValidateSet("baseline", "prefill", "kv-fill")]
+        [string]$Kind = "baseline",
+        [int]$PrefillTokens = 0,
+        [int]$KvFillTokens = 0
+    )
+    if ($Kind -eq "prefill") { return "prefill:$PrefillTokens" }
+    if ($Kind -eq "kv-fill") { return "kv-fill:$KvFillTokens" }
+    return "baseline"
 }
 
 function Get-WorkloadProfilesForContext {
@@ -294,6 +411,7 @@ function New-PlanItem {
         [string]$ConditionalKind = "",
         [string]$ConditionalSourceId = "",
         $MmapPolicy = $null,
+        $TargetContract = $null,
         [string]$FairControlTargetId = "",
         [string[]]$FairControlMatchedDims = @(),
         [string]$FairControlReason = ""
@@ -314,13 +432,19 @@ function New-PlanItem {
     # `$idx` param is kept for backwards compat with callers but unused.
     $sanitizedModel = ($meta.model + "_" + $meta.variant) -replace '[^\w]', '_'
     $workloadIdentity = Get-PlanWorkloadIdentity -Kind $WorkloadKind -PrefillTokens $PrefillTokens -KvFillTokens $KvFillTokens
+    $workloadId = Get-PlanWorkloadId -Kind $WorkloadKind -PrefillTokens $PrefillTokens -KvFillTokens $KvFillTokens
     $identityLabel = if ($workloadIdentity) { "${label}_${workloadIdentity}" } else { $label }
+    $sanitizedRunConfigLabel = $label -replace '[^\w]', '_'
     $sanitizedLabel = $identityLabel -replace '[^\w]', '_'
     if ($sanitizedModel.Length -gt 40) { $sanitizedModel = $sanitizedModel.Substring(0, 40) }
+    if ($sanitizedRunConfigLabel.Length -gt 80) { $sanitizedRunConfigLabel = $sanitizedRunConfigLabel.Substring(0, 80) }
     if ($sanitizedLabel.Length -gt 80) { $sanitizedLabel = $sanitizedLabel.Substring(0, 80) }
     $id = "{0}__{1}" -f $sanitizedModel, $sanitizedLabel
+    $runConfigId = "{0}__{1}" -f $sanitizedModel, $sanitizedRunConfigLabel
     $item = @{
         id          = $id
+        run_config_id = $runConfigId
+        workload_id = $workloadId
         model_path  = $meta.path
         mmproj_path = $meta.mmproj
         model       = $meta.model
@@ -330,8 +454,13 @@ function New-PlanItem {
         level       = $level
         reasoning_mode = $meta.reasoning_mode
         template_note = $meta.template_note
+        model_size_bytes = $meta.model_size_bytes
         gguf_context_length = $meta.gguf_context_length
         gguf_architecture = $meta.gguf_architecture
+        gguf_total_parameter_count = $meta.gguf_total_parameter_count
+        gguf_total_parameter_count_source = $meta.gguf_total_parameter_count_source
+        gguf_active_parameter_count = $meta.gguf_active_parameter_count
+        gguf_active_parameter_count_source = $meta.gguf_active_parameter_count_source
         workload_kind = $WorkloadKind
         control_kind = $(if ($ControlKind) { $ControlKind } else { $null })
         row_role = Get-PlanRowRole -ControlKind $ControlKind -WorkloadKind $WorkloadKind -FairControlTargetId $FairControlTargetId
@@ -345,6 +474,19 @@ function New-PlanItem {
         mmap_policy_reason = if ($MmapPolicy) { $MmapPolicy.mmap_policy_reason } else { $null }
         nommap_required_mib = if ($MmapPolicy) { $MmapPolicy.nommap_required_mib } else { $null }
         ram_available_before_load_mib = if ($MmapPolicy) { $MmapPolicy.ram_available_before_load_mib } else { $null }
+        benchmark_scope = if ($TargetContract) { 'optimize-model' } else { $null }
+        target_context_tokens = if ($TargetContract) { [int]$TargetContract.context_tokens } else { $null }
+        target_context_provenance = if ($TargetContract) { [string]$TargetContract.context_provenance } else { $null }
+        target_parallelism = if ($TargetContract) { [int]$TargetContract.parallelism } else { $null }
+        target_parallelism_provenance = if ($TargetContract) { [string]$TargetContract.parallelism_provenance } else { $null }
+        target_workload_kind = if ($TargetContract) { [string]$TargetContract.workload_kind } else { $null }
+        target_tokens = if ($TargetContract) { [int]$TargetContract.target_tokens } else { $null }
+        target_tokens_provenance = if ($TargetContract) { [string]$TargetContract.target_tokens_provenance } else { $null }
+        target_minimum_observed_tokens = if ($TargetContract) { [int]$TargetContract.minimum_observed_tokens } else { $null }
+        target_minimum_observed_tokens_provenance = if ($TargetContract) { [string]$TargetContract.minimum_observed_tokens_provenance } else { $null }
+        target_primary_kv_profile = if ($TargetContract) { [string]$TargetContract.primary_kv_profile } else { $null }
+        target_primary_kv_profile_provenance = if ($TargetContract) { [string]$TargetContract.primary_kv_profile_provenance } else { $null }
+        placement_kv_profile = $null
     }
     if ($ControlKind -eq "vanilla-matched") {
         $item.fair_control_target_id = $(if ($FairControlTargetId) { $FairControlTargetId } else { $null })
@@ -370,6 +512,99 @@ function New-PlanItem {
         $item.calibration_cache_age_hours = $Calibration.cache_age_hours
     }
     return $item
+}
+
+function New-OptimizePlacementItems {
+    param(
+        [Parameter(Mandatory)]$Meta,
+        [Parameter(Mandatory)][string]$Sweep,
+        $Level,
+        [Parameter(Mandatory)][string]$ExtraArgs,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)]$TargetContract,
+        [Parameter(Mandatory)][string]$PlacementKvProfile,
+        $Calibration = $null,
+        [string]$CalibrationId = "",
+        $FitOffset = $null,
+        $MmapPolicy = $null,
+        [string]$ConditionalSourceId = ""
+    )
+
+    $conditionalKind = if ($ConditionalSourceId) { 'kv_rescue' } else { '' }
+    $baseline = New-PlanItem `
+        -meta $Meta -sweep $Sweep -level $Level -extraArgs $ExtraArgs -label $Label -idx 0 `
+        -Calibration $Calibration -CalibrationId $CalibrationId -FitOffset $FitOffset `
+        -ConditionalKind $conditionalKind -ConditionalSourceId $ConditionalSourceId `
+        -MmapPolicy $MmapPolicy -TargetContract $TargetContract
+    $baseline.placement_kv_profile = $PlacementKvProfile
+
+    $workloadParams = @{
+        meta = $Meta; sweep = $Sweep; level = $Level; extraArgs = $ExtraArgs; label = $Label; idx = 0
+        WorkloadKind = [string]$TargetContract.workload_kind
+        Calibration = $Calibration; CalibrationId = $CalibrationId; FitOffset = $FitOffset
+        ConditionalKind = $conditionalKind; ConditionalSourceId = $ConditionalSourceId
+        MmapPolicy = $MmapPolicy; TargetContract = $TargetContract
+    }
+    if ($TargetContract.workload_kind -eq 'prefill') {
+        $workloadParams.PrefillTokens = [int]$TargetContract.target_tokens
+    } else {
+        $workloadParams.KvFillTokens = [int]$TargetContract.target_tokens
+    }
+    $target = New-PlanItem @workloadParams
+    $target.placement_kv_profile = $PlacementKvProfile
+    return @($baseline, $target)
+}
+
+function Test-OptimizeKvProfileSupported {
+    param(
+        [Parameter(Mandatory)][string]$Profile,
+        $Capabilities,
+        [bool]$SupportsCacheK,
+        [bool]$SupportsCacheV
+    )
+    if (-not $SupportsCacheK -or -not $SupportsCacheV) { return ($Profile -eq 'f16') }
+    if (-not $Capabilities) { return $true }
+    $allowedK = @($Capabilities.cacheTypesK | ForEach-Object { [string]$_ })
+    $allowedV = @($Capabilities.cacheTypesV | ForEach-Object { [string]$_ })
+    return (($allowedK.Count -eq 0 -or $allowedK -contains $Profile) -and
+            ($allowedV.Count -eq 0 -or $allowedV -contains $Profile))
+}
+
+function Set-CompareModelCandidateContract {
+    param(
+        [Parameter(Mandatory)]$Item,
+        [Parameter(Mandatory)]$TargetContract,
+        [bool]$SupportsCacheK,
+        [bool]$SupportsCacheV
+    )
+    if ([string]$Item.row_role -ne 'candidate') { return $Item }
+    $context = [int]$TargetContract.context_tokens
+    $parallel = [int]$TargetContract.parallelism
+    $kv = [string]$TargetContract.primary_kv_profile
+    $cacheArgs = if ($SupportsCacheK -and $SupportsCacheV) {
+        " --cache-type-k $kv --cache-type-v $kv"
+    } else { '' }
+    $Item.extra_args = (([string]$Item.extra_args) + " --ctx-size $context --parallel $parallel$cacheArgs").Trim()
+    $Item.benchmark_scope = 'compare-models'
+    $Item.target_context_tokens = $context
+    $Item.target_context_provenance = [string]$TargetContract.context_provenance
+    $Item.target_parallelism = $parallel
+    $Item.target_parallelism_provenance = [string]$TargetContract.parallelism_provenance
+    $Item.target_primary_kv_profile = $kv
+    $Item.target_primary_kv_profile_provenance = [string]$TargetContract.primary_kv_profile_provenance
+    $Item.placement_kv_profile = $kv
+    return $Item
+}
+
+function Copy-ConfigForOptimizeProbe {
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$TargetContract)
+    $copy = ConvertTo-Hashtable -obj (($Config | ConvertTo-Json -Depth 20) | ConvertFrom-Json)
+    foreach ($settingsName in @('offload_planning', 'moe_planning')) {
+        if (-not $copy.planning.ContainsKey($settingsName)) { $copy.planning[$settingsName] = @{} }
+        $copy.planning[$settingsName].context_size = [int]$TargetContract.context_tokens
+        $copy.planning[$settingsName].kv_type = [string]$TargetContract.primary_kv_profile
+    }
+    return $copy
 }
 
 function Get-CatalogMaxContextMap {
@@ -404,9 +639,105 @@ function Test-CtxAllowedForModel {
     return $true
 }
 
+function ConvertFrom-ModelPathsJson {
+    param([string]$Value = "")
+
+    if (-not $Value) { return @() }
+    $trimmed = $Value.Trim()
+    if (-not ($trimmed.StartsWith('[') -and $trimmed.EndsWith(']'))) {
+        throw "ModelPathsJson must be a JSON array of absolute GGUF paths."
+    }
+
+    try {
+        $decoded = ConvertFrom-Json -InputObject $trimmed -ErrorAction Stop
+    } catch {
+        throw ("ModelPathsJson is not valid JSON: {0}" -f $_.Exception.Message)
+    }
+
+    $values = @($decoded)
+    if ($values.Count -eq 0) {
+        throw "ModelPathsJson must contain at least one absolute GGUF path."
+    }
+
+    $comparison = if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+        [StringComparer]::OrdinalIgnoreCase
+    } else {
+        [StringComparer]::Ordinal
+    }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ($comparison)
+    $paths = @()
+    foreach ($entry in $values) {
+        if ($entry -isnot [string] -or -not $entry.Trim()) {
+            throw "ModelPathsJson entries must be non-empty strings."
+        }
+        if (-not [IO.Path]::IsPathRooted($entry)) {
+            throw ("ModelPathsJson entries must be absolute paths: {0}" -f $entry)
+        }
+        try {
+            $path = [IO.Path]::GetFullPath($entry)
+        } catch {
+            throw ("ModelPathsJson contains an invalid path '{0}': {1}" -f $entry, $_.Exception.Message)
+        }
+        if ($seen.Add($path)) { $paths += $path }
+    }
+    return $paths
+}
+
+function Resolve-PlanExactModelPaths {
+    param(
+        [string]$ExactModelPath = "",
+        [string]$ExactModelPathsJson = ""
+    )
+    if ($ExactModelPath -and $ExactModelPathsJson) {
+        throw "ModelPath and ModelPathsJson cannot be used together."
+    }
+    if ($ExactModelPathsJson) {
+        return @(ConvertFrom-ModelPathsJson -Value $ExactModelPathsJson)
+    }
+    if ($ExactModelPath) { return @($ExactModelPath) }
+    return @()
+}
+function Test-PlanModelSelection {
+    param(
+        [Parameter(Mandatory)]$Meta,
+        [string]$ModelRegex = "",
+        [string]$ExactModelPath = "",
+        [string[]]$ExactModelPaths = @()
+    )
+    if ($ModelRegex -and [string]$Meta.model -notmatch $ModelRegex) { return $false }
+    $requestedPaths = @()
+    if ($ExactModelPath) { $requestedPaths += $ExactModelPath }
+    $requestedPaths += @($ExactModelPaths | Where-Object { $_ })
+    if ($requestedPaths.Count -gt 0) {
+        $candidatePath = if ($Meta.path) { [string]$Meta.path } else { [string]$Meta.model_path }
+        if (-not $candidatePath) { return $false }
+        try {
+            $left = [IO.Path]::GetFullPath($candidatePath)
+            $comparison = if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+                [StringComparison]::OrdinalIgnoreCase
+            } else {
+                [StringComparison]::Ordinal
+            }
+            $matched = $false
+            foreach ($requestedPath in $requestedPaths) {
+                $right = [IO.Path]::GetFullPath([string]$requestedPath)
+                if ([String]::Equals($left, $right, $comparison)) {
+                    $matched = $true
+                    break
+                }
+            }
+            if (-not $matched) { return $false }
+        } catch {
+            return $false
+        }
+    }
+    return $true
+}
 function Invoke-Plan {
     param([hashtable]$PlanningPolicy = $null)
 
+    $exactModelPaths = @(Resolve-PlanExactModelPaths `
+        -ExactModelPath $ModelPath -ExactModelPathsJson $ModelPathsJson)
     $cfg = Get-Config
     Write-Host "=== planning & load calibration ===" -ForegroundColor Cyan
     $llamaCapabilities = Get-LlamaArgumentCapabilities -Config $cfg
@@ -436,9 +767,46 @@ function Invoke-Plan {
     $absoluteCtxCap = if ($null -ne $cfg.max_context_cap) { [int]$cfg.max_context_cap } else { 0 }
     $globalCtxCap = $absoluteCtxCap
     if ($null -eq $PlanningPolicy) {
+        $targetBudget = Get-PlanningTargetBudget -Config $cfg
         $PlanningPolicy = New-PlanningPolicy `
             -ContextSizes (ConvertTo-ContextSizeList -Value $ContextSizes) `
-            -WorkloadSweep $WorkloadSweep
+            -WorkloadSweep $WorkloadSweep `
+            -BenchmarkScope $BenchmarkScope `
+            -TargetContextTokens $TargetContextTokens `
+            -TargetContextProvenance $TargetContextProvenance `
+            -TargetParallelism $TargetParallelism `
+            -TargetParallelismProvenance $TargetParallelismProvenance `
+            -TargetWorkloadKind $TargetWorkloadKind `
+            -TargetTokens $TargetTokens `
+            -TargetTokensProvenance $TargetTokensProvenance `
+            -TargetMinimumObservedTokens $TargetMinimumObservedTokens `
+            -TargetMinimumObservedTokensProvenance $TargetMinimumObservedTokensProvenance `
+            -TargetPrimaryKvProfile $TargetPrimaryKvProfile `
+            -TargetPrimaryKvProfileProvenance $TargetPrimaryKvProfileProvenance `
+            -TargetContextReserveTokens $targetBudget.context_reserve_tokens `
+            -TargetGeneratedTokens $targetBudget.generated_tokens
+    }
+    $isOptimize = ($PlanningPolicy.benchmark_scope -eq 'optimize-model')
+    $isCompare = ($PlanningPolicy.benchmark_scope -eq 'compare-models')
+    if ($ModelPathsJson -and -not $isCompare) {
+        throw "ModelPathsJson is available only for compare-models planning."
+    }
+    if ($isOptimize) {
+        $optimizeCatalog = @($catalog | Where-Object {
+            Test-PlanModelSelection -Meta $_ -ModelRegex $Model -ExactModelPaths $exactModelPaths
+        })
+        $optimizeTargets = @($optimizeCatalog | ForEach-Object {
+            if ($_.path) { "{0}`0{1}" -f [string]$_.path, [string]$_.variant }
+        } | Where-Object { $_ } | Sort-Object -Unique)
+        if ($optimizeTargets.Count -ne 1) {
+            throw ("optimize-model requires exactly one model_path/variant; resolved {0}" -f $optimizeTargets.Count)
+        }
+    }
+    if ($isCompare -and -not (Test-OptimizeKvProfileSupported `
+        -Profile ([string]$PlanningPolicy.compare_target.primary_kv_profile) `
+        -Capabilities $llamaCapabilities -SupportsCacheK $supportsCacheK -SupportsCacheV $supportsCacheV)) {
+        throw ("compare-models primary KV profile '{0}' is not supported by this llama.cpp build" -f `
+            [string]$PlanningPolicy.compare_target.primary_kv_profile)
     }
     if ($PlanningPolicy.max_context -and [int]$PlanningPolicy.max_context -gt 0) {
         $presetCap = [int]$PlanningPolicy.max_context
@@ -465,13 +833,22 @@ function Invoke-Plan {
             @{ ctx = $_; kv_k = $kv.k; kv_v = $kv.v }
         })
     }
+    if ($isCompare) {
+        $compareTarget = $PlanningPolicy.compare_target
+        $ctxOverride = @([int]$compareTarget.context_tokens)
+        $ctxCandidates = @(@{
+            ctx = [int]$compareTarget.context_tokens
+            kv_k = [string]$compareTarget.primary_kv_profile
+            kv_v = [string]$compareTarget.primary_kv_profile
+        })
+    }
 
     $plan = @()
     $idx = 1
     $planningModelIndex = 0
     $planningModelTotal = @($catalog).Count
     foreach ($m in $catalog) {
-        if ($Model -and $m.model -notmatch $Model) { continue }
+        if (-not (Test-PlanModelSelection -Meta $m -ModelRegex $Model -ExactModelPaths $exactModelPaths)) { continue }
         $planningModelIndex++
         Write-Host ("[planning] model {0}/{1}: {2} ({3})" -f `
             $planningModelIndex, $planningModelTotal, $m.model, $(if ($m.is_moe) { 'MoE' } else { 'dense' })) `
@@ -493,21 +870,26 @@ function Invoke-Plan {
         $level = if ($bnameLvl -and $levelMap.ContainsKey($bnameLvl.ToLower())) { $levelMap[$bnameLvl.ToLower()] } else { $null }
         if ($Level -and $level -ne $Level) { continue }
         if (-not $m.is_moe -and -not $DryRun -and $supportsAdaptiveProbe) {
-            $offloadSettings = $cfg.planning.offload_planning
+            $probeConfig = if ($isOptimize) {
+                Copy-ConfigForOptimizeProbe -Config $cfg -TargetContract $PlanningPolicy.optimize_target
+            } elseif ($isCompare) {
+                Copy-ConfigForOptimizeProbe -Config $cfg -TargetContract $PlanningPolicy.compare_target
+            } else { $cfg }
+            $offloadSettings = $probeConfig.planning.offload_planning
             $probeCtx = if ($offloadSettings.context_size) { [int]$offloadSettings.context_size } else { 16384 }
             $probeKv = if ($offloadSettings.kv_type) { [string]$offloadSettings.kv_type } else { "q8_0" }
             $calibrationId = Get-OffloadCalibrationId `
-                -Meta $m -Config $cfg -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
-            $calibration = Get-CachedOffloadCalibration -CalibrationId $calibrationId -Config $cfg
+                -Meta $m -Config $probeConfig -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
+            $calibration = if ($isOptimize) { $null } else { Get-CachedOffloadCalibration -CalibrationId $calibrationId -Config $probeConfig }
             if (-not $calibration) {
-                $calibration = Invoke-TsOffloadCalibration -Meta $m -Config $cfg -BaseArgs $modelBase
+                $calibration = Invoke-TsOffloadCalibration -Meta $m -Config $probeConfig -BaseArgs $modelBase
                 if ($calibration) { $calibration.cache_hit = $false }
             }
             if ($calibration -and $calibration.calibrated) {
                 $sweep = [string]$calibration.mode
                 if (-not $calibration.cache_hit) {
                     Save-OffloadCalibration `
-                        -CalibrationId $calibrationId -Result $calibration -Meta $m -Config $cfg `
+                        -CalibrationId $calibrationId -Result $calibration -Meta $m -Config $probeConfig `
                         -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
                 }
                 $source = if ($calibration.cache_hit) { "cached" } else { "$($calibration.probe_count) probes" }
@@ -519,22 +901,28 @@ function Invoke-Plan {
                     -ForegroundColor DarkYellow
             }
         } elseif ($m.is_moe -and -not $DryRun -and $supportsMoe -and $supportsAdaptiveProbe) {
-            $moeSettings = $cfg.planning.moe_planning
+            $probeConfig = if ($isOptimize) {
+                Copy-ConfigForOptimizeProbe -Config $cfg -TargetContract $PlanningPolicy.optimize_target
+            } elseif ($isCompare) {
+                Copy-ConfigForOptimizeProbe -Config $cfg -TargetContract $PlanningPolicy.compare_target
+            } else { $cfg }
+            $moeSettings = $probeConfig.planning.moe_planning
             $probeCtx = if ($moeSettings.context_size) { [int]$moeSettings.context_size } else { 16384 }
             $requestedProbeKv = if ($moeSettings.kv_type) { [string]$moeSettings.kv_type } else { "q8_0" }
             $probeKv = Resolve-CompatibleKvType -Requested $requestedProbeKv -Allowed $llamaCapabilities.cacheTypesK
             $calibrationId = Get-MoeCalibrationId `
-                -Meta $m -Config $cfg -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
-            $calibration = Get-CachedOffloadCalibration `
-                -CalibrationId $calibrationId -Config $cfg -Settings $moeSettings
+                -Meta $m -Config $probeConfig -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
+            $calibration = if ($isOptimize) { $null } else {
+                Get-CachedOffloadCalibration -CalibrationId $calibrationId -Config $probeConfig -Settings $moeSettings
+            }
             if (-not $calibration) {
-                $calibration = Invoke-TsMoeCalibration -Meta $m -Config $cfg -BaseArgs $modelBase
+                $calibration = Invoke-TsMoeCalibration -Meta $m -Config $probeConfig -BaseArgs $modelBase
                 if ($calibration) { $calibration.cache_hit = $false }
             }
             if ($calibration -and $calibration.calibrated) {
                 if (-not $calibration.cache_hit) {
                     Save-OffloadCalibration `
-                        -CalibrationId $calibrationId -Result $calibration -Meta $m -Config $cfg `
+                        -CalibrationId $calibrationId -Result $calibration -Meta $m -Config $probeConfig `
                         -BaseArgs $modelBase -ContextSize $probeCtx -KvType $probeKv
                 }
                 $source = if ($calibration.cache_hit) { "cached" } else { "$($calibration.probe_count) probes" }
@@ -545,6 +933,9 @@ function Invoke-Plan {
                     -ForegroundColor DarkYellow
             }
         } elseif ($m.is_moe -and -not $supportsMoe) {
+            if ($isOptimize) {
+                throw ("optimize-model cannot build a MoE placement curve because this llama.cpp build does not expose --n-cpu-moe for {0}" -f $m.model)
+            }
             Write-Host ("  llama.cpp build does not expose --n-cpu-moe; keeping only the vanilla control for {0}" -f $m.model) -ForegroundColor DarkYellow
         }
 
@@ -559,6 +950,93 @@ function Invoke-Plan {
             $perModelCap = [int]$m.gguf_context_length
         }
 
+        if ($isOptimize) {
+            $target = $PlanningPolicy.optimize_target
+            $targetCtx = [int]$target.context_tokens
+            if (-not (Test-CtxAllowedForModel -Ctx $targetCtx -GlobalCap $globalCtxCap -PerModelCap $perModelCap)) {
+                throw ("optimize-model target context {0} exceeds the selected model or session cap" -f $targetCtx)
+            }
+            $primaryKv = [string]$target.primary_kv_profile
+            if (-not (Test-OptimizeKvProfileSupported -Profile $primaryKv -Capabilities $llamaCapabilities `
+                -SupportsCacheK $supportsCacheK -SupportsCacheV $supportsCacheV)) {
+                throw ("optimize-model primary KV profile '{0}' is not supported by this llama.cpp build" -f $primaryKv)
+            }
+            $q4Supported = Test-OptimizeKvProfileSupported -Profile 'q4_0' -Capabilities $llamaCapabilities `
+                -SupportsCacheK $supportsCacheK -SupportsCacheV $supportsCacheV
+            $rescueSettings = $cfg.planning.kv_rescue
+            $rescueEnabled = $q4Supported -and (-not $rescueSettings -or $rescueSettings.enabled -ne $false)
+            $fitArg = if ($calibration -and $calibration.calibrated -and $supportsFit) { ' --fit off' } else { '' }
+            $cacheArg = if ($supportsCacheK -and $supportsCacheV) {
+                " --cache-type-k $primaryKv --cache-type-v $primaryKv"
+            } else { '' }
+            $placementSpecs = @()
+            switch ($sweep) {
+                'context' {
+                    $placementSpecs += @{ placement_args = '--gpu-layers 99'; label = 'resident_ngl_99'; fit_offset = $null }
+                }
+                'moe-cpu' {
+                    $values = if ($calibration -and @($calibration.benchmark_n_cpu_moe).Count -gt 0) {
+                        @($calibration.benchmark_n_cpu_moe | ForEach-Object { [int]$_ })
+                    } else { @(Get-FallbackMoeCpuLayers) }
+                    foreach ($n in $values) {
+                        $anchor = if ($calibration -and $null -ne $calibration.verified_n_cpu_moe) {
+                            [int]$calibration.verified_n_cpu_moe
+                        } elseif ($calibration -and $null -ne $calibration.structural_n_cpu_moe) {
+                            [int]$calibration.structural_n_cpu_moe
+                        } else { $null }
+                        $placementSpecs += @{
+                            placement_args = "--gpu-layers 99 --n-cpu-moe $n"
+                            label = "ncpumoe_$n"
+                            fit_offset = if ($null -ne $anchor) { [int]$n - $anchor } else { $null }
+                        }
+                    }
+                }
+                'offload' {
+                    $layers = if ($calibration -and $calibration.calibrated -and @($calibration.benchmark_layers).Count -gt 0) {
+                        @($calibration.benchmark_layers | ForEach-Object { [int]$_ })
+                    } else { @(Get-FallbackOffloadLayers) }
+                    foreach ($n in $layers) {
+                        $placementSpecs += @{
+                            placement_args = "--gpu-layers $n"
+                            label = "ngl_$n"
+                            fit_offset = if ($calibration -and $null -ne $calibration.verified_fit_layers) {
+                                [int]$n - [int]$calibration.verified_fit_layers
+                            } else { $null }
+                        }
+                    }
+                }
+            }
+            if ($placementSpecs.Count -eq 0) {
+                throw ("optimize-model produced no structurally eligible placements for {0}" -f $m.model)
+            }
+            foreach ($spec in $placementSpecs) {
+                $common = "--ctx-size $targetCtx --parallel $([int]$target.parallelism) $($spec.placement_args)"
+                $primaryArgs = "$common$cacheArg $modelBase$fitArg --ctx-size $targetCtx --parallel $([int]$target.parallelism)$cacheArg"
+                $primaryLabel = "ctx=${targetCtx}_$($spec.label)_kv=$primaryKv"
+                $primaryItems = @(New-OptimizePlacementItems `
+                    -Meta $m -Sweep $sweep -Level $level -ExtraArgs $primaryArgs -Label $primaryLabel `
+                    -TargetContract $target -PlacementKvProfile $primaryKv `
+                    -Calibration $calibration -CalibrationId $calibrationId -FitOffset $spec.fit_offset `
+                    -MmapPolicy $mmapPolicy)
+                $plan += $primaryItems
+                $idx += $primaryItems.Count
+
+                if ($rescueEnabled) {
+                    $rescueArgs = "$common --cache-type-k q4_0 --cache-type-v q4_0 $modelBase$fitArg --ctx-size $targetCtx --parallel $([int]$target.parallelism) --cache-type-k q4_0 --cache-type-v q4_0"
+                    $rescueLabel = "ctx=${targetCtx}_$($spec.label)_kv=q4_0_rescue"
+                    $rescueItems = @(New-OptimizePlacementItems `
+                        -Meta $m -Sweep $sweep -Level $level -ExtraArgs $rescueArgs -Label $rescueLabel `
+                        -TargetContract $target -PlacementKvProfile 'q4_0' `
+                        -Calibration $calibration -CalibrationId $calibrationId -FitOffset $spec.fit_offset `
+                        -MmapPolicy $mmapPolicy -ConditionalSourceId ([string]$primaryItems[0].id))
+                    $plan += $rescueItems
+                    $idx += $rescueItems.Count
+                }
+            }
+            continue
+        }
+
+        $modelPlanStart = $plan.Count
         $plan += (New-PlanItem `
             -meta $m -sweep $sweep -level $level -extraArgs "" `
             -label "vanilla_llama_cpp" -idx $idx -ControlKind "vanilla")
@@ -629,7 +1107,7 @@ function Invoke-Plan {
                     $requestedRescueV = if ($rescueSettings -and $rescueSettings.kv_v) { [string]$rescueSettings.kv_v } else { 'q4_0' }
                     $rescueK = Resolve-CompatibleKvType -Requested $requestedRescueK -Allowed $llamaCapabilities.cacheTypesK
                     $rescueV = Resolve-CompatibleKvType -Requested $requestedRescueV -Allowed $llamaCapabilities.cacheTypesV
-                    if ($rescueEnabled -and [int]$c.ctx -ge $rescueMinCtx -and
+                    if (-not $isCompare -and $rescueEnabled -and [int]$c.ctx -ge $rescueMinCtx -and
                         ($kv.k -ne $rescueK -or $kv.v -ne $rescueV)) {
                         $rescueCacheArgs = if ($supportsCacheK -and $supportsCacheV) { " --cache-type-k $rescueK --cache-type-v $rescueV" } else { "" }
                         $rescueArgs = "--ctx-size $($c.ctx) --gpu-layers 99$rescueCacheArgs $modelBase$fitArg"
@@ -798,6 +1276,13 @@ function Invoke-Plan {
                 }
             }
 
+        }
+        if ($isCompare) {
+            for ($planIndex = $modelPlanStart; $planIndex -lt $plan.Count; $planIndex++) {
+                [void](Set-CompareModelCandidateContract `
+                    -Item $plan[$planIndex] -TargetContract $PlanningPolicy.compare_target `
+                    -SupportsCacheK $supportsCacheK -SupportsCacheV $supportsCacheV)
+            }
         }
     }
     $plan | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8 $CALIBR_PLAN

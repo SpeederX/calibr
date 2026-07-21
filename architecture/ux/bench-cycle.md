@@ -2,8 +2,11 @@
 
 ## Goal
 
-Turn a model selection into comparable measurements, winners, launchers, and a
-report without asking the user to manage engine stages.
+Turn a model selection into comparable measurements and a report without asking
+the user to manage engine stages. `optimize-model` can emit one configuration
+winner and canonical launcher when its target evidence is complete.
+`compare-models` instead emits independent model decisions by capability class
+and never emits a global launcher. Both make `no-winner` explicit.
 
 ## User journey
 
@@ -13,10 +16,18 @@ report without asking the user to manage engine stages.
 4. Follow model/config progress and live telemetry.
 5. Inspect results in the CLI or open the generated HTML report.
 
-The CLI makes one raw `all` adapter call. PowerShell internally performs setup,
-discovery, planning, benchmarking, retention, and report emission. Catalog
-models are downloaded and benchmarked one at a time so retention can bound disk
-usage.
+Most Guided scopes make one raw `all` adapter call. PowerShell internally
+performs setup, discovery, planning, benchmarking, retention, and report
+emission. Catalog
+models are downloaded and benchmarked one at a time. Cleanup retention keeps
+disk use close to the largest active download; keep-all accumulates the selected
+model set.
+
+`compare-models` is a multi-stage campaign. It runs one target-aligned shallow
+`all` call, one deep `all` call in `optimize-model` mode for every surviving
+exact model path/variant, then one `report` call with the explicitly captured
+multi-session policy input. The shallow stage gates eligibility but does not
+rank survivors.
 
 ## Resume and artifacts
 
@@ -30,5 +41,11 @@ product behavior must be designed around guided run.
 
 - Every attempted config has an explicit result or failure reason.
 - Cached successful work is reusable.
-- The CLI and report agree on metrics and winners.
-- Generated launchers reproduce the selected configuration.
+- For configuration scopes, the CLI and report agree on the canonical global
+  decision. A unique winner produces one reproducible launcher; `no-winner`
+  leaves no generated launcher behind.
+- For `compare-models`, the CLI and report agree on every capability-class
+  decision and no launcher is emitted.
+- Guided `compare-models` V1 publishes no partial Layer 2 decision. Incomplete
+  shallow capability or exact-identity evidence, or any failed/uncapturable
+  deep stage, stops the campaign before final policy input and report emission.
