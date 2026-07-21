@@ -40,6 +40,7 @@ import {
   ModelFolderSavedView,
 } from "./ModelFolderViews.js";
 import { ScopeSelectorView } from "./ScopeSelectorView.js";
+import { TargetNumberInputView } from "./TargetNumberInputView.js";
 import {
   formatPickerModelMetadata,
   localPickerModelMetadata,
@@ -1236,29 +1237,8 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       || phase.kind === "modelFolderCreate"
       || phase.kind === "modelFolderSaved"
       || phase.kind === "scopeSelector"
+      || phase.kind === "targetNumberInput"
     ) return;
-    if (phase.kind === "targetNumberInput") {
-      if (key.escape) { setPhase({ kind: "form" }); return; }
-      if (key.return) {
-        const value = Number(targetNumberDraft);
-        if (!Number.isSafeInteger(value) || value <= 0) {
-          setPhase({ ...phase, error: "Enter a positive whole number." });
-          return;
-        }
-        saveTargetNumber(phase.field, value);
-        return;
-      }
-      if (key.backspace || key.delete || input === "\u007f") {
-        setTargetNumberDraft(value => value.slice(0, -1));
-        setPhase({ kind: "targetNumberInput", field: phase.field });
-        return;
-      }
-      if (input && /^\d+$/.test(input)) {
-        setTargetNumberDraft(value => (value + input).slice(0, 10));
-        setPhase({ kind: "targetNumberInput", field: phase.field });
-      }
-      return;
-    }
     if (phase.kind === "gate") {
       if (key.escape || input === "q" || input === "n" || input === "N") {
         setPhase({ kind: "form" });
@@ -1309,14 +1289,21 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
           : targetWorkloadKind === "prefill" ? "minimum prompt evidence tokens"
             : "minimum cached evidence tokens";
     return (
-      <Box flexDirection="column">
-        <Text bold color="cyan">{label}</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text>value: <Text color="cyan">{targetNumberDraft || "(empty)"}</Text></Text>
-          {phase.error && <Text color="red">{phase.error}</Text>}
-        </Box>
-        <Box marginTop={1}><Text dimColor>enter saves | backspace edits | esc cancels</Text></Box>
-      </Box>
+      <TargetNumberInputView
+        label={label}
+        value={targetNumberDraft}
+        error={phase.error}
+        onChange={(next) => { setTargetNumberDraft(next); setPhase({ kind: "targetNumberInput", field: phase.field }); }}
+        onSubmit={() => {
+          const value = Number(targetNumberDraft);
+          if (!Number.isSafeInteger(value) || value <= 0) {
+            setPhase({ ...phase, error: "Enter a positive whole number." });
+            return;
+          }
+          saveTargetNumber(phase.field, value);
+        }}
+        onCancel={() => setPhase({ kind: "form" })}
+      />
     );
   }
 
