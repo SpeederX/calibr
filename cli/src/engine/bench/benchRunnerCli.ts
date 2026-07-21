@@ -9,6 +9,7 @@ import {
   eraseLlamaSlot,
   runNonStreamingChatCompletion,
   runStreamingChatCompletion,
+  type ChatCompletionRequest,
   type LlamaTimings,
   type RunNonStreamingChatCompletionOptions,
   type RunStreamingChatCompletionOptions,
@@ -75,27 +76,19 @@ export interface BenchRunnerDeps {
   onStreamEvent?: RunStreamingChatCompletionOptions["onStreamEvent"];
 }
 
-export async function runFromPayload(
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function requestFor(
   payload: BenchRunnerPayload,
-  deps: BenchRunnerDeps = {},
-): Promise<BenchRunnerOutput> {
-  const slotId = Math.max(0, Math.trunc(payload.slotId ?? 0));
-  const prepareStarted = (deps.nowMs ?? Date.now)();
-  let prepared;
-  try {
-    prepared = await prepareWorkloadPrompt({
-      baseUrl: payload.baseUrl,
-      basePrompt: payload.prompt,
-      kind: payload.workloadKind,
-      prefillTargetTokens: payload.prefillTargetTokens,
-      kvFillTargetTokens: payload.kvFillTargetTokens,
-      fetchImpl: deps.workloadFetchImpl,
-    });
-  } catch (error) {
-    return failure(error instanceof Error ? error.message : String(error));
-  }
-  const workloadPrepareMs = Math.max(0, (deps.nowMs ?? Date.now)() - prepareStarted);
-  const requestFor = (prompt: string, maxTokens: number, stream: boolean, cachePrompt: boolean) => ({
+  slotId: number,
+  prompt: string,
+  maxTokens: number,
+  stream: boolean,
+  cachePrompt: boolean,
+): ChatCompletionRequest {
+  return {
     ...buildChatCompletionRequest({
       prompt,
       maxTokens,
@@ -107,25 +100,63 @@ export async function runFromPayload(
       ignoreEos: true,
     }),
     ...(stream ? { timings_per_token: true, return_progress: true } : {}),
-  });
+  };
+}
+
+export async function runFromPayload(
+  payload: BenchRunnerPayload,
+  deps: BenchRunnerDeps = {},
+): Promise<BenchRunnerOutput> {
+  const nowMs = deps.nowMs ?? Date.now;
+  const slotId = Math.max(0, Math.trunc(payload.slotId ?? 0));
+  const prepareStarted = nowMs();
+
+  let prepared;
+  try {
+    prepared = await prepareWorkloadPrompt({
+      baseUrl: payload.baseUrl,
+      basePrompt: payload.prompt,
+      kind: payload.workloadKind,
+      prefillTargetTokens: payload.prefillTargetTokens,
+      kvFillTargetTokens: payload.kvFillTargetTokens,
+      fetchImpl: deps.workloadFetchImpl,
+    });
+  } catch (error) {
+    return failure(errorMessage(error));
+  }
+  const workloadPrepareMs = Math.max(0, nowMs() - prepareStarted);
 
   let warmupError: string | undefined;
   if (payload.warmup) {
     deps.onPhase?.("warmup");
     const warmup = await runNonStreamingChatCompletion({
       baseUrl: payload.baseUrl,
-      request: requestFor(payload.prompt, payload.warmupMaxTokens ?? 8, false, true),
+      request: requestFor(
+        payload,
+        slotId,
+        payload.prompt,
+        payload.warmupMaxTokens ?? 8,
+        false,
+        true,
+      ),
       fetchImpl: deps.fetchImpl,
       nowMs: deps.nowMs,
       timeoutMs: payload.timeoutMs,
     });
-    if (!warmup.ok) warmupError = warmup.error ?? `HTTP ${warmup.status}`;
-    else {
-      const resetError = await (deps.eraseSlot ?? eraseLlamaSlot)(payload.baseUrl, slotId);
-      if (resetError) return {
-        ...failure(`cache reset failed: ${resetError}`),
-        status: 0,
-      };
+
+    if (!warmup.ok) {
+      warmupError = warmup.error ?? `HTTP ${warmup.status}`;
+    } else {
+      const resetError = await (deps.eraseSlot ?? eraseLlamaSlot)(
+        payload.baseUrl,
+        slotId,
+      );
+      if (resetError) {
+        return {
+          ...failure(`cache reset failed: ${resetError}`),
+          status: 0,
+        };
+      }
     }
   }
 
@@ -134,12 +165,13 @@ export async function runFromPayload(
     deps.onPhase?.("kv_fill");
     const fill = await runNonStreamingChatCompletion({
       baseUrl: payload.baseUrl,
-      request: requestFor(prepared.fillPrompt, 1, false, true),
+      request: requestFor(payload, slotId, prepared.fillPrompt, 1, false, true),
       fetchImpl: deps.fetchImpl,
       nowMs: deps.nowMs,
       timeoutMs: payload.timeoutMs,
     });
     kvFillMs = fill.total_request_ms;
+
     if (!fill.ok) {
       return {
         ...failure(`KV fill failed: ${fill.error ?? `HTTP ${fill.status}`}`),
@@ -155,45 +187,57 @@ export async function runFromPayload(
   deps.onPhase?.("latency_prompt");
   const measured = await runStreamingChatCompletion({
     baseUrl: payload.baseUrl,
-    request: requestFor(prepared.measuredPrompt, payload.maxTokens, true, prepared.kind === "kv-fill"),
+    request: requestFor(
+      payload,
+      slotId,
+      prepared.measuredPrompt,
+      payload.maxTokens,
+      true,
+      prepared.kind === "kv-fill",
+    ),
     fetchImpl: deps.streamFetchImpl,
     nowMs: deps.nowMs,
     timeoutMs: payload.timeoutMs,
     onStreamEvent: deps.onStreamEvent,
   });
+
+  const latency = measured.ok ? measured.latency : null;
   return {
     ok: measured.ok,
     status: measured.status,
     total_request_ms: measured.total_request_ms,
-    timings: measured.ok ? measured.latency.timings : null,
-    ttfr_ms: measured.ok ? measured.latency.ttfr_ms : null,
-    e2e_ttft_ms: measured.ok ? measured.latency.e2e_ttft_ms : null,
-    ttfh_ms: measured.ok ? measured.latency.ttfh_ms : null,
-    stream_open_ms: measured.ok ? measured.latency.stream_open_ms : null,
-    client_ttft_ms: measured.ok ? measured.latency.client_ttft_ms : null,
-    e2e_first_reasoning_ms: measured.ok ? measured.latency.e2e_first_reasoning_ms : null,
-    e2e_first_content_ms: measured.ok ? measured.latency.e2e_first_content_ms : null,
-    reasoning_delay_ms: measured.ok ? measured.latency.reasoning_delay_ms : null,
-    e2e_latency_ms: measured.ok ? measured.latency.e2e_latency_ms : null,
-    server_prefill_ms: measured.ok ? measured.latency.server_prefill_ms : null,
-    server_ttft_ms: measured.ok ? measured.latency.server_ttft_ms : null,
-    tpot_ms: measured.ok ? measured.latency.tpot_ms : null,
-    itl_p95_ms: measured.ok ? measured.latency.itl_p95_ms : null,
-    delivery_gap_median_ms: measured.ok ? measured.latency.delivery_gap_median_ms : null,
-    delivery_gap_p95_ms: measured.ok ? measured.latency.delivery_gap_p95_ms : null,
-    delivery_gap_max_ms: measured.ok ? measured.latency.delivery_gap_max_ms : null,
+    timings: latency?.timings ?? null,
+    ttfr_ms: latency?.ttfr_ms ?? null,
+    e2e_ttft_ms: latency?.e2e_ttft_ms ?? null,
+    ttfh_ms: latency?.ttfh_ms ?? null,
+    stream_open_ms: latency?.stream_open_ms ?? null,
+    client_ttft_ms: latency?.client_ttft_ms ?? null,
+    e2e_first_reasoning_ms: latency?.e2e_first_reasoning_ms ?? null,
+    e2e_first_content_ms: latency?.e2e_first_content_ms ?? null,
+    reasoning_delay_ms: latency?.reasoning_delay_ms ?? null,
+    e2e_latency_ms: latency?.e2e_latency_ms ?? null,
+    server_prefill_ms: latency?.server_prefill_ms ?? null,
+    server_ttft_ms: latency?.server_ttft_ms ?? null,
+    tpot_ms: latency?.tpot_ms ?? null,
+    itl_p95_ms: latency?.itl_p95_ms ?? null,
+    delivery_gap_median_ms: latency?.delivery_gap_median_ms ?? null,
+    delivery_gap_p95_ms: latency?.delivery_gap_p95_ms ?? null,
+    delivery_gap_max_ms: latency?.delivery_gap_max_ms ?? null,
     workload_prepare_ms: workloadPrepareMs,
-    workload_prompt_tokens: prepared.kind === "baseline" ? null : prepared.actualTokens,
-    workload_target_error_tokens: prepared.kind === "baseline" ? null : prepared.targetErrorTokens,
+    workload_prompt_tokens:
+      prepared.kind === "baseline" ? null : prepared.actualTokens,
+    workload_target_error_tokens:
+      prepared.kind === "baseline" ? null : prepared.targetErrorTokens,
     kv_fill_ms: kvFillMs,
-    kv_fill_cached_tokens: prepared.kind === "kv-fill"
-      ? (measured.latency.timings?.cache_n ?? null)
-      : null,
+    kv_fill_cached_tokens:
+      prepared.kind === "kv-fill" ? (latency?.timings?.cache_n ?? null) : null,
     // Legacy alias retained while existing result/report readers still carry
     // the old two-request field name. It now equals total_request_ms.
     latency_total_request_ms: measured.total_request_ms,
     ...(warmupError ? { warmup_error: warmupError } : {}),
-    ...(!measured.ok ? { error: measured.error ?? `HTTP ${measured.status}` } : {}),
+    ...(!measured.ok
+      ? { error: measured.error ?? `HTTP ${measured.status}` }
+      : {}),
   };
 }
 
@@ -201,7 +245,9 @@ function readStdin(): Promise<string> {
   return new Promise((resolve) => {
     let data = "";
     process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk) => { data += chunk; });
+    process.stdin.on("data", (chunk) => {
+      data += chunk;
+    });
     process.stdin.on("end", () => resolve(data));
     process.stdin.on("error", () => resolve(data));
   });
@@ -215,10 +261,19 @@ function failure(error: string): BenchRunnerOutput {
     timings: null,
     ttfr_ms: null,
     e2e_ttft_ms: null,
-    ttfh_ms: null, stream_open_ms: null, client_ttft_ms: null,
-    e2e_first_reasoning_ms: null, e2e_first_content_ms: null, reasoning_delay_ms: null,
-    e2e_latency_ms: null, server_prefill_ms: null, server_ttft_ms: null, tpot_ms: null,
-    itl_p95_ms: null, delivery_gap_median_ms: null, delivery_gap_p95_ms: null,
+    ttfh_ms: null,
+    stream_open_ms: null,
+    client_ttft_ms: null,
+    e2e_first_reasoning_ms: null,
+    e2e_first_content_ms: null,
+    reasoning_delay_ms: null,
+    e2e_latency_ms: null,
+    server_prefill_ms: null,
+    server_ttft_ms: null,
+    tpot_ms: null,
+    itl_p95_ms: null,
+    delivery_gap_median_ms: null,
+    delivery_gap_p95_ms: null,
     delivery_gap_max_ms: null,
     latency_total_request_ms: null,
     workload_prepare_ms: null,
@@ -230,42 +285,57 @@ function failure(error: string): BenchRunnerOutput {
   };
 }
 
+function argumentValue(argv: string[], name: string): string {
+  const index = argv.indexOf(name);
+  return index >= 0 ? (argv[index + 1] ?? "") : "";
+}
+
+async function readPayload(argv: string[]): Promise<string> {
+  const inlineJson = argumentValue(argv, "--json");
+  if (inlineJson) return inlineJson;
+
+  const jsonFile = argumentValue(argv, "--json-file");
+  if (jsonFile) return readFile(jsonFile, "utf8");
+
+  return readStdin();
+}
+
+function writeOutput(output: BenchRunnerOutput): void {
+  process.stdout.write(`${JSON.stringify(output)}\n`);
+}
+
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-  const jsonIdx = argv.indexOf("--json");
-  const jsonFileIdx = argv.indexOf("--json-file");
-  let raw = "";
-  if (jsonIdx >= 0) {
-    raw = argv[jsonIdx + 1] ?? "";
-  } else if (jsonFileIdx >= 0) {
-    const path = argv[jsonFileIdx + 1] ?? "";
-    try {
-      raw = await readFile(path, "utf8");
-    } catch (error) {
-      process.stdout.write(JSON.stringify(failure(`could not read payload file: ${error instanceof Error ? error.message : String(error)}`)) + "\n");
-      return;
-    }
-  } else {
-    raw = await readStdin();
+  let raw: string;
+  try {
+    raw = await readPayload(process.argv.slice(2));
+  } catch (error) {
+    writeOutput(failure(`could not read payload file: ${errorMessage(error)}`));
+    process.exitCode = 2;
+    return;
   }
 
   let payload: BenchRunnerPayload;
   try {
     payload = JSON.parse(raw) as BenchRunnerPayload;
   } catch {
-    process.stdout.write(JSON.stringify(failure("invalid payload json")) + "\n");
+    writeOutput(failure("invalid payload json"));
+    process.exitCode = 2;
     return;
   }
 
-  let out: BenchRunnerOutput;
+  let output: BenchRunnerOutput;
   try {
-    out = await runFromPayload(payload);
+    output = await runFromPayload(payload);
   } catch (error) {
-    out = failure(error instanceof Error ? error.message : String(error));
+    output = failure(errorMessage(error));
   }
-  process.stdout.write(JSON.stringify(out) + "\n");
+
+  writeOutput(output);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
   void main();
 }

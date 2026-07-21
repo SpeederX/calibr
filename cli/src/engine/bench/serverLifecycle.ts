@@ -1,5 +1,12 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname } from "node:path";
 
 export interface ServerLifecyclePayload {
@@ -16,12 +23,7 @@ export interface ServerLifecyclePayload {
 }
 
 export type ServerLifecycleState =
-  | "started"
-  | "ready"
-  | "timeout"
-  | "exited"
-  | "stopped"
-  | "error";
+  "started" | "ready" | "timeout" | "exited" | "stopped" | "error";
 
 export interface ServerLifecycleStatus {
   state: ServerLifecycleState;
@@ -40,14 +42,56 @@ export interface ReadinessDeps {
   isExited?: () => boolean;
 }
 
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+export interface ServerReadinessResult {
+  ready: boolean;
+  loadMs: number;
+  reason: "ready" | "timeout" | "exited";
+}
 
-export function validateLifecyclePayload(payload: ServerLifecyclePayload): string | null {
+const DEFAULT_POLL_INTERVAL_MS = 250;
+const MAX_READINESS_REQUEST_MS = 1_000;
+const PROCESS_STOP_GRACE_MS = 3_000;
+
+const delay = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function normalizeBaseUrl(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "");
+}
+
+function closeFileDescriptor(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // Best-effort cleanup: the descriptor may already have been closed.
+  }
+}
+
+export function validateLifecyclePayload(
+  payload: ServerLifecyclePayload,
+): string | null {
   if (!payload.executable) return "missing executable";
   if (!Array.isArray(payload.args)) return "args must be an array";
   if (!payload.baseUrl) return "missing baseUrl";
-  if (!Number.isFinite(payload.timeoutMs) || payload.timeoutMs <= 0) return "timeoutMs must be positive";
-  if (!payload.statusFile || !payload.stopFile || !payload.stdoutFile || !payload.stderrFile) {
+  if (!Number.isFinite(payload.timeoutMs) || payload.timeoutMs <= 0) {
+    return "timeoutMs must be positive";
+  }
+  if (
+    payload.pollIntervalMs !== undefined &&
+    (!Number.isFinite(payload.pollIntervalMs) || payload.pollIntervalMs <= 0)
+  ) {
+    return "pollIntervalMs must be positive";
+  }
+  if (
+    !payload.statusFile ||
+    !payload.stopFile ||
+    !payload.stdoutFile ||
+    !payload.stderrFile
+  ) {
     return "missing lifecycle file path";
   }
   return null;
@@ -56,47 +100,70 @@ export function validateLifecyclePayload(payload: ServerLifecyclePayload): strin
 export async function waitForServerReady(
   baseUrl: string,
   timeoutMs: number,
-  pollIntervalMs = 250,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   deps: ReadinessDeps = {},
-): Promise<{ ready: boolean; loadMs: number; reason: "ready" | "timeout" | "exited" }> {
+): Promise<ServerReadinessResult> {
   const fetchImpl = deps.fetchImpl ?? fetch;
-  const nowMs = deps.nowMs ?? (() => Date.now());
+  const nowMs = deps.nowMs ?? Date.now;
   const sleep = deps.sleep ?? delay;
+  const intervalMs = Math.max(1, Math.trunc(pollIntervalMs));
   const started = nowMs();
+  const modelsUrl = `${normalizeBaseUrl(baseUrl)}/v1/models`;
 
   while (nowMs() - started < timeoutMs) {
-    if (deps.isExited?.()) return { ready: false, loadMs: nowMs() - started, reason: "exited" };
+    if (deps.isExited?.()) {
+      return {
+        ready: false,
+        loadMs: nowMs() - started,
+        reason: "exited",
+      };
+    }
+
+    const controller = new AbortController();
+    const requestTimeoutMs = Math.min(
+      MAX_READINESS_REQUEST_MS,
+      Math.max(1, intervalMs * 2),
+    );
+    const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), Math.min(1000, pollIntervalMs * 2));
-      try {
-        const response = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/v1/models`, {
-          signal: controller.signal,
-        });
-        const body = response.ok ? await response.text() : "";
-        if (response.ok && body.length > 10) {
-          return { ready: true, loadMs: nowMs() - started, reason: "ready" };
-        }
-      } finally {
-        clearTimeout(timer);
+      const response = await fetchImpl(modelsUrl, {
+        signal: controller.signal,
+      });
+      const body = response.ok ? await response.text() : "";
+      if (response.ok && body.length > 10) {
+        return {
+          ready: true,
+          loadMs: nowMs() - started,
+          reason: "ready",
+        };
       }
     } catch {
-      // Server is still starting.
+      // The server is still starting or closed the probe connection.
+    } finally {
+      clearTimeout(timer);
     }
-    await sleep(pollIntervalMs);
+
+    await sleep(intervalMs);
   }
-  return { ready: false, loadMs: nowMs() - started, reason: "timeout" };
+
+  return {
+    ready: false,
+    loadMs: nowMs() - started,
+    reason: "timeout",
+  };
 }
 
 function writeStatus(path: string, status: ServerLifecycleStatus): void {
   mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify(status), "utf8");
-  renameSync(temp, path);
+  const temporaryPath = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporaryPath, JSON.stringify(status), "utf8");
+  renameSync(temporaryPath, path);
 }
 
 export function stopProcessTree(child: ChildProcess): void {
   if (!child.pid || child.exitCode !== null) return;
+
   if (process.platform === "win32") {
     spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
       windowsHide: true,
@@ -104,10 +171,15 @@ export function stopProcessTree(child: ChildProcess): void {
     });
     return;
   }
+
   try {
     process.kill(-child.pid, "SIGTERM");
   } catch {
-    try { child.kill("SIGTERM"); } catch { }
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // The process already exited between the checks above.
+    }
   }
 }
 
@@ -121,19 +193,34 @@ function processExists(pid: number | undefined): boolean {
   }
 }
 
-export async function superviseServer(payload: ServerLifecyclePayload): Promise<ServerLifecycleStatus> {
-  const error = validateLifecyclePayload(payload);
-  const startedAt = new Date().toISOString();
-  const baseStatus = (): ServerLifecycleStatus => ({
+function baseStatus(startedAt: string): ServerLifecycleStatus {
+  return {
     state: "error",
     supervisorPid: process.pid,
     serverPid: null,
     startedAt,
     loadMs: null,
     exitCode: null,
-  });
-  if (error) {
-    const status = { ...baseStatus(), error };
+  };
+}
+
+async function waitForExit(
+  isExited: () => boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!isExited() && Date.now() < deadline) await delay(50);
+  return isExited();
+}
+
+export async function superviseServer(
+  payload: ServerLifecyclePayload,
+): Promise<ServerLifecycleStatus> {
+  const validationError = validateLifecyclePayload(payload);
+  const startedAt = new Date().toISOString();
+
+  if (validationError) {
+    const status = { ...baseStatus(startedAt), error: validationError };
     writeStatus(payload.statusFile, status);
     return status;
   }
@@ -142,6 +229,7 @@ export async function superviseServer(payload: ServerLifecyclePayload): Promise<
   mkdirSync(dirname(payload.stderrFile), { recursive: true });
   const stdoutFd = openSync(payload.stdoutFile, "a");
   const stderrFd = openSync(payload.stderrFile, "a");
+
   let child: ChildProcess;
   try {
     child = spawn(payload.executable, payload.args, {
@@ -149,12 +237,12 @@ export async function superviseServer(payload: ServerLifecyclePayload): Promise<
       windowsHide: true,
       detached: process.platform !== "win32",
     });
-  } catch (spawnError) {
-    closeSync(stdoutFd);
-    closeSync(stderrFd);
+  } catch (error) {
+    closeFileDescriptor(stdoutFd);
+    closeFileDescriptor(stderrFd);
     const status = {
-      ...baseStatus(),
-      error: spawnError instanceof Error ? spawnError.message : String(spawnError),
+      ...baseStatus(startedAt),
+      error: errorMessage(error),
     };
     writeStatus(payload.statusFile, status);
     return status;
@@ -162,6 +250,12 @@ export async function superviseServer(payload: ServerLifecyclePayload): Promise<
 
   let exited = false;
   let exitCode: number | null = null;
+  let spawnError: string | null = null;
+
+  child.once("error", (error) => {
+    spawnError = error.message;
+    exited = true;
+  });
   child.once("exit", (code) => {
     exited = true;
     exitCode = code;
@@ -180,36 +274,61 @@ export async function superviseServer(payload: ServerLifecyclePayload): Promise<
   const readiness = await waitForServerReady(
     payload.baseUrl,
     payload.timeoutMs,
-    payload.pollIntervalMs ?? 250,
-    { isExited: () => exited || !processExists(payload.parentPid) },
+    payload.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
+    {
+      isExited: () =>
+        exited || Boolean(spawnError) || !processExists(payload.parentPid),
+    },
   );
+
   current = {
     ...current,
-    state: readiness.reason === "ready" ? "ready" : readiness.reason,
+    state: spawnError
+      ? "error"
+      : readiness.reason === "ready"
+        ? "ready"
+        : readiness.reason,
     loadMs: readiness.loadMs,
     exitCode,
+    ...(spawnError ? { error: spawnError } : {}),
   };
   writeStatus(payload.statusFile, current);
 
-  if (readiness.ready) {
-    while (!exited && !existsSync(payload.stopFile) && processExists(payload.parentPid)) await delay(100);
+  if (readiness.ready && !spawnError) {
+    while (
+      !exited &&
+      !existsSync(payload.stopFile) &&
+      processExists(payload.parentPid)
+    ) {
+      await delay(100);
+    }
   }
 
   if (!exited) {
     stopProcessTree(child);
-    const deadline = Date.now() + 3000;
-    while (!exited && Date.now() < deadline) await delay(50);
-    if (!exited) {
-      try { child.kill("SIGKILL"); } catch { }
+    if (!(await waitForExit(() => exited, PROCESS_STOP_GRACE_MS))) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // The process may have exited just before the forced kill.
+      }
     }
   }
 
-  closeSync(stdoutFd);
-  closeSync(stderrFd);
+  closeFileDescriptor(stdoutFd);
+  closeFileDescriptor(stderrFd);
+
   current = {
     ...current,
-    state: existsSync(payload.stopFile) ? "stopped" : (readiness.ready ? "exited" : current.state),
+    state: spawnError
+      ? "error"
+      : existsSync(payload.stopFile)
+        ? "stopped"
+        : readiness.ready
+          ? "exited"
+          : current.state,
     exitCode,
+    ...(spawnError ? { error: spawnError } : {}),
   };
   writeStatus(payload.statusFile, current);
   return current;

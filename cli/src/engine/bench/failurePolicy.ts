@@ -63,46 +63,97 @@ export interface FailureClassificationInput {
   maxAttempts?: number;
 }
 
-function includesAny(value: string, patterns: RegExp[]): boolean {
-  return patterns.some((pattern) => pattern.test(value));
-}
-
-function evidence(error: string, stderr: string, fallback: string): string {
-  const source = error.trim() || stderr.trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || fallback;
-  return source.replace(/\u001b\[[0-9;]*m/g, "").slice(0, 500);
-}
-
-function actionFor(
-  cause: FailureCause,
-  workloadKind: string,
-): {
+interface FailurePolicy {
   action: FailureAction;
   exhaustedAction: FailureAction;
   retryable: boolean;
-} {
+}
+
+interface FailureMatch {
+  cause: FailureCause;
+  phase: FailurePhase;
+}
+
+const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;]*m/g;
+const MEMORY_ALLOCATION_PATTERNS = [
+  /out of memory/i,
+  /cuda.*alloc.*fail/i,
+  /failed to allocate/i,
+  /not enough memory/i,
+];
+const INCOMPATIBLE_CACHE_PATTERNS = [
+  /quantized V cache.*requires Flash Attention/i,
+  /cache type.*not supported/i,
+  /cannot use.*cache.*Flash Attention/i,
+];
+
+function includesAny(value: string, patterns: readonly RegExp[]): boolean {
+  return patterns.some((pattern) => pattern.test(value));
+}
+
+function failureEvidence(
+  error: string,
+  stderr: string,
+  fallback: string,
+): string {
+  const lastStderrLine = stderr.trim().split(/\r?\n/).filter(Boolean).at(-1);
+  const source = error.trim() || lastStderrLine || fallback;
+  return source.replace(ANSI_ESCAPE_PATTERN, "").slice(0, 500);
+}
+
+function actionFor(cause: FailureCause, workloadKind: string): FailurePolicy {
   const skipTarget: FailureAction =
     workloadKind === "prefill" || workloadKind === "kv-fill"
       ? "skip_larger_targets"
       : "skip_config_continue";
+
   switch (cause) {
     case "unsupported_architecture":
-      return { action: "abandon_model", exhaustedAction: "abandon_model", retryable: false };
+      return {
+        action: "abandon_model",
+        exhaustedAction: "abandon_model",
+        retryable: false,
+      };
     case "unsupported_argument":
     case "incompatible_cache_profile":
     case "engine_assert":
-      return { action: "abandon_profile", exhaustedAction: "abandon_profile", retryable: false };
+      return {
+        action: "abandon_profile",
+        exhaustedAction: "abandon_profile",
+        retryable: false,
+      };
     case "cuda_kv_cache_oom":
-      return { action: "reduce_kv_cache_or_context", exhaustedAction: "reduce_kv_cache_or_context", retryable: false };
+      return {
+        action: "reduce_kv_cache_or_context",
+        exhaustedAction: "reduce_kv_cache_or_context",
+        retryable: false,
+      };
     case "load_oom":
-      return { action: "abandon_heavier", exhaustedAction: "abandon_heavier", retryable: false };
+      return {
+        action: "abandon_heavier",
+        exhaustedAction: "abandon_heavier",
+        retryable: false,
+      };
     case "request_timeout":
-      return { action: "retry_same_config", exhaustedAction: skipTarget, retryable: true };
+      return {
+        action: "retry_same_config",
+        exhaustedAction: skipTarget,
+        retryable: true,
+      };
     case "model_missing":
-      return { action: "skip_config_continue", exhaustedAction: "skip_config_continue", retryable: false };
+      return {
+        action: "skip_config_continue",
+        exhaustedAction: "skip_config_continue",
+        retryable: false,
+      };
     case "user_cancelled":
     case "engine_unavailable":
     case "persistence_error":
-      return { action: "abort_benchmark", exhaustedAction: "abort_benchmark", retryable: false };
+      return {
+        action: "abort_benchmark",
+        exhaustedAction: "abort_benchmark",
+        retryable: false,
+      };
     case "load_process_exit":
     case "readiness_timeout":
     case "transport_error":
@@ -116,90 +167,159 @@ function actionFor(
   }
 }
 
-export function classifyRuntimeFailure(input: FailureClassificationInput): RuntimeFailure | null {
+function classifyFailure(
+  input: FailureClassificationInput,
+  combined: string,
+  workloadKind: string,
+): FailureMatch {
+  if (
+    /model file\(s\) not found|no such file or directory|failed to open.*gguf/i.test(
+      combined,
+    )
+  ) {
+    return { cause: "model_missing", phase: "preflight" };
+  }
+
+  if (
+    input.unsupportedArchitecture ||
+    /unknown model architecture/i.test(combined)
+  ) {
+    return { cause: "unsupported_architecture", phase: "compatibility" };
+  }
+
+  // Check availability before the generic compatibility pattern. Messages such
+  // as "compatibility check failed: could not inspect llama-server" describe a
+  // missing engine, not an unsupported CLI option.
+  if (
+    /spawn .*ENOENT|llama_server_exe missing|backend unavailable|could not inspect llama-server/i.test(
+      combined,
+    )
+  ) {
+    return { cause: "engine_unavailable", phase: "spawn" };
+  }
+
+  if (
+    /compatibility check failed|unknown argument|unrecognized option|invalid argument.*--/i.test(
+      combined,
+    )
+  ) {
+    return { cause: "unsupported_argument", phase: "compatibility" };
+  }
+
+  if (includesAny(combined, INCOMPATIBLE_CACHE_PATTERNS)) {
+    return { cause: "incompatible_cache_profile", phase: "load" };
+  }
+
+  if (/GGML_ASSERT|ggml assertion|assertion.*failed/i.test(combined)) {
+    return { cause: "engine_assert", phase: "load" };
+  }
+
+  if (
+    /failed to initialize the context: failed to allocate buffer for kv cache|failed to allocate buffer for kv cache|cudaMalloc failed: out of memory[\s\S]{0,300}kv cache|kv cache[\s\S]{0,300}cudaMalloc failed/i.test(
+      combined,
+    )
+  ) {
+    return { cause: "cuda_kv_cache_oom", phase: "context_init" };
+  }
+
+  if (includesAny(combined, MEMORY_ALLOCATION_PATTERNS)) {
+    return {
+      cause: "load_oom",
+      phase: input.ready === false ? "load" : "completion",
+    };
+  }
+
+  if (
+    /user cancel|cancelled by user|canceled by user|SIGINT|SIGTERM/i.test(
+      combined,
+    )
+  ) {
+    return { cause: "user_cancelled", phase: "unknown" };
+  }
+
+  if (
+    /ENOSPC|disk full|no space left|results? (?:file )?.*not writable|EACCES.*(?:result|log)/i.test(
+      combined,
+    )
+  ) {
+    return { cause: "persistence_error", phase: "persistence" };
+  }
+
+  if (
+    input.readinessReason === "timeout" ||
+    /readiness timeout|server did not become ready \(timeout\)/i.test(combined)
+  ) {
+    return { cause: "readiness_timeout", phase: "readiness" };
+  }
+
+  if (
+    input.readinessReason === "exited" ||
+    (input.ready === false &&
+      /server did not become ready \(exited\)/i.test(combined))
+  ) {
+    return { cause: "load_process_exit", phase: "load" };
+  }
+
+  if (
+    /timed? ?out|operation was aborted|AbortError|headers timeout|body timeout/i.test(
+      combined,
+    )
+  ) {
+    return {
+      cause: "request_timeout",
+      phase: workloadKind === "kv-fill" ? "kv_fill" : "completion",
+    };
+  }
+
+  if (
+    /fetch failed|ECONNRESET|ECONNREFUSED|socket|network|HTTP 5\d\d/i.test(
+      combined,
+    )
+  ) {
+    return {
+      cause: "transport_error",
+      phase: workloadKind === "kv-fill" ? "kv_fill" : "completion",
+    };
+  }
+
+  if (
+    /too few tokens|invalid completion|no readable stream|invalid JSON|response.*missing/i.test(
+      combined,
+    )
+  ) {
+    return { cause: "invalid_completion", phase: "completion" };
+  }
+
+  if (input.ready === false) {
+    return { cause: "load_process_exit", phase: "load" };
+  }
+
+  return { cause: "unknown", phase: "completion" };
+}
+
+export function classifyRuntimeFailure(
+  input: FailureClassificationInput,
+): RuntimeFailure | null {
   if (input.ok === true) return null;
+
   const error = String(input.error ?? "");
   const stderr = String(input.stderr ?? "");
   const combined = `${error}\n${stderr}`;
   const attempt = Math.max(1, Math.trunc(input.attempt ?? 1));
   const maxAttempts = Math.max(1, Math.trunc(input.maxAttempts ?? 3));
   const workloadKind = String(input.workloadKind ?? "baseline");
+  const match = classifyFailure(input, combined, workloadKind);
+  const policy = actionFor(match.cause, workloadKind);
+  const retryExhausted = policy.retryable && attempt >= maxAttempts;
 
-  let cause: FailureCause = "unknown";
-  let phase: FailurePhase = "unknown";
-
-  if (/model file\(s\) not found|no such file or directory|failed to open.*gguf/i.test(combined)) {
-    cause = "model_missing";
-    phase = "preflight";
-  } else if (input.unsupportedArchitecture || /unknown model architecture/i.test(combined)) {
-    cause = "unsupported_architecture";
-    phase = "compatibility";
-  } else if (/compatibility check failed|unknown argument|unrecognized option|invalid argument.*--/i.test(combined)) {
-    cause = "unsupported_argument";
-    phase = "compatibility";
-  } else if (includesAny(combined, [
-    /quantized V cache.*requires Flash Attention/i,
-    /cache type.*not supported/i,
-    /cannot use.*cache.*Flash Attention/i,
-  ])) {
-    cause = "incompatible_cache_profile";
-    phase = "load";
-  } else if (/GGML_ASSERT|ggml assertion|assertion.*failed/i.test(combined)) {
-    cause = "engine_assert";
-    phase = "load";
-  } else if (/failed to initialize the context: failed to allocate buffer for kv cache|failed to allocate buffer for kv cache|cudaMalloc failed: out of memory[\s\S]{0,300}kv cache|kv cache[\s\S]{0,300}cudaMalloc failed/i.test(combined)) {
-    cause = "cuda_kv_cache_oom";
-    phase = "context_init";
-  } else if (includesAny(combined, [
-    /out of memory/i,
-    /cuda.*alloc.*fail/i,
-    /failed to allocate/i,
-    /not enough memory/i,
-  ])) {
-    cause = "load_oom";
-    phase = input.ready === false ? "load" : "completion";
-  } else if (/user cancel|cancelled by user|canceled by user|SIGINT|SIGTERM/i.test(combined)) {
-    cause = "user_cancelled";
-    phase = "unknown";
-  } else if (/ENOSPC|disk full|no space left|results? (?:file )?.*not writable|EACCES.*(?:result|log)/i.test(combined)) {
-    cause = "persistence_error";
-    phase = "persistence";
-  } else if (/spawn .*ENOENT|llama_server_exe missing|backend unavailable|could not inspect llama-server/i.test(combined)) {
-    cause = "engine_unavailable";
-    phase = "spawn";
-  } else if (input.readinessReason === "timeout" || /readiness timeout|server did not become ready \(timeout\)/i.test(combined)) {
-    cause = "readiness_timeout";
-    phase = "readiness";
-  } else if (input.readinessReason === "exited" || (input.ready === false && /server did not become ready \(exited\)/i.test(combined))) {
-    cause = "load_process_exit";
-    phase = "load";
-  } else if (/timed? ?out|operation was aborted|AbortError|headers timeout|body timeout/i.test(combined)) {
-    cause = "request_timeout";
-    phase = workloadKind === "kv-fill" ? "kv_fill" : "completion";
-  } else if (/fetch failed|ECONNRESET|ECONNREFUSED|socket|network|HTTP 5\d\d/i.test(combined)) {
-    cause = "transport_error";
-    phase = workloadKind === "kv-fill" ? "kv_fill" : "completion";
-  } else if (/too few tokens|invalid completion|no readable stream|invalid JSON|response.*missing/i.test(combined)) {
-    cause = "invalid_completion";
-    phase = "completion";
-  } else if (input.ready === false) {
-    cause = "load_process_exit";
-    phase = "load";
-  } else {
-    cause = "unknown";
-    phase = "completion";
-  }
-
-  const policy = actionFor(cause, workloadKind);
-  const exhausted = policy.retryable && attempt >= maxAttempts;
   return {
-    phase,
-    cause,
-    evidence: evidence(error, stderr, cause),
-    action: exhausted ? policy.exhaustedAction : policy.action,
+    phase: match.phase,
+    cause: match.cause,
+    evidence: failureEvidence(error, stderr, match.cause),
+    action: retryExhausted ? policy.exhaustedAction : policy.action,
     retryable: policy.retryable,
     attempts: attempt,
-    retry_exhausted: exhausted,
+    retry_exhausted: retryExhausted,
   };
 }
 

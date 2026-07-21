@@ -8,6 +8,13 @@ import {
 } from "./benchCoordinator.js";
 import { METRIC_SCHEMA_VERSION } from "../results/resultCore.js";
 
+const USAGE =
+  "usage: benchCoordinatorCli --json-file <payload> --result-file <result>";
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function failure(error: string): BenchCoordinatorOutput {
   return {
     ok: false,
@@ -17,13 +24,19 @@ function failure(error: string): BenchCoordinatorOutput {
       metric_schema_version: METRIC_SCHEMA_VERSION,
       model_storage: "not-measured",
       paging_state: "not-measured",
-      storage_diagnostic_reason: "No successful measured run is available for storage diagnostics.",
+      storage_diagnostic_reason:
+        "No successful measured run is available for storage diagnostics.",
       process_virtual_headroom_gap_mib: null,
     },
     runs: [],
     attempts: [],
     error,
   };
+}
+
+function argumentValue(argv: string[], name: string): string {
+  const index = argv.indexOf(name);
+  return index >= 0 ? (argv[index + 1] ?? "") : "";
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -38,60 +51,78 @@ function isProcessAlive(pid: number): boolean {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const payloadIndex = argv.indexOf("--json-file");
-  const resultIndex = argv.indexOf("--result-file");
-  const payloadPath = payloadIndex >= 0 ? argv[payloadIndex + 1] ?? "" : "";
-  const resultPath = resultIndex >= 0 ? argv[resultIndex + 1] ?? "" : "";
+  const payloadPath = argumentValue(argv, "--json-file");
+  const resultPath = argumentValue(argv, "--result-file");
+
   if (!payloadPath || !resultPath) {
-    process.stderr.write("usage: benchCoordinatorCli --json-file <payload> --result-file <result>\n");
+    process.stderr.write(`${USAGE}\n`);
     process.exitCode = 2;
     return;
   }
 
-  let wroteResult = false;
+  let writePromise: Promise<void> | null = null;
   let shuttingDown = false;
   let parentTimer: NodeJS.Timeout | null = null;
-  const writeOutputOnce = async (output: BenchCoordinatorOutput): Promise<void> => {
-    if (wroteResult) return;
-    wroteResult = true;
-    await writeFile(resultPath, JSON.stringify(output), "utf8");
+
+  const writeOutputOnce = (output: BenchCoordinatorOutput): Promise<void> => {
+    writePromise ??= writeFile(resultPath, JSON.stringify(output), "utf8");
+    return writePromise;
   };
-  const shutdown = (reason: string) => {
+
+  const shutdown = (reason: string): void => {
     if (shuttingDown) return;
     shuttingDown = true;
     if (parentTimer) clearInterval(parentTimer);
     stopActiveBenchServers();
+
     void writeOutputOnce(failure(reason))
       .catch((error) => {
-        process.stderr.write(`failed to write bench coordinator shutdown result: ${error instanceof Error ? error.message : String(error)}\n`);
+        process.stderr.write(
+          `failed to write bench coordinator shutdown result: ${errorMessage(error)}\n`,
+        );
       })
       .finally(() => {
         process.exit(130);
       });
   };
-  process.once("SIGINT", () => shutdown("bench coordinator interrupted by SIGINT"));
-  process.once("SIGTERM", () => shutdown("bench coordinator interrupted by SIGTERM"));
+
+  process.once("SIGINT", () =>
+    shutdown("bench coordinator interrupted by SIGINT"),
+  );
+  process.once("SIGTERM", () =>
+    shutdown("bench coordinator interrupted by SIGTERM"),
+  );
 
   let output: BenchCoordinatorOutput;
   try {
-    const payload = JSON.parse(await readFile(payloadPath, "utf8")) as BenchCoordinatorPayload;
+    const payload = JSON.parse(
+      await readFile(payloadPath, "utf8"),
+    ) as BenchCoordinatorPayload;
     const parentPid = Number(payload.parentPid);
+
     if (Number.isFinite(parentPid) && parentPid > 0) {
       parentTimer = setInterval(() => {
-        if (!isProcessAlive(parentPid)) shutdown(`bench coordinator parent process ${parentPid} exited`);
-      }, 1000);
+        if (!isProcessAlive(parentPid)) {
+          shutdown(`bench coordinator parent process ${parentPid} exited`);
+        }
+      }, 1_000);
       parentTimer.unref?.();
     }
+
     output = await runBenchCoordinator(payload);
   } catch (error) {
-    output = failure(error instanceof Error ? error.message : String(error));
+    output = failure(errorMessage(error));
   } finally {
     if (parentTimer) clearInterval(parentTimer);
   }
+
   await writeOutputOnce(output);
   if (!output.ok) process.exitCode = 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
   void main();
 }
