@@ -196,6 +196,39 @@ test("planning.offload-calibration reports a fallback object (not a bridge error
   });
 });
 
+test("bench.coordinate rejects a non-object payload as bad-payload (no long-running work started)", () => {
+  withTempDir((dir) => {
+    const payloadPath = writeEnvelope(dir, { bridge: 1, op: "bench.coordinate", payload: null });
+    const proc = runDispatcher(["--json-file", payloadPath]);
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, false);
+    assert.equal(out.error.code, "bad-payload");
+  });
+});
+
+test("bench.metrics-poll rejects a payload missing pid/outFile as bad-payload (no poller started)", () => {
+  withTempDir((dir) => {
+    const payloadPath = writeEnvelope(dir, { bridge: 1, op: "bench.metrics-poll", payload: {} });
+    const proc = runDispatcher(["--json-file", payloadPath]);
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, false);
+    assert.equal(out.error.code, "bad-payload");
+  });
+});
+
+test("server.lifecycle rejects a non-object payload as bad-payload (no server started)", () => {
+  withTempDir((dir) => {
+    const payloadPath = writeEnvelope(dir, { bridge: 1, op: "server.lifecycle", payload: "nope" });
+    const proc = runDispatcher(["--json-file", payloadPath]);
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, false);
+    assert.equal(out.error.code, "bad-payload");
+  });
+});
+
 test("gguf.metadata batch mode returns one entry per requested path, including a single path", () => {
   withTempDir((dir) => {
     const onlyPath = join(dir, "solo.gguf");

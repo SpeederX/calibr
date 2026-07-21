@@ -73,7 +73,7 @@ test("waitForServerReady distinguishes ready, timeout and process exit", async (
   assert.equal(exited.reason, "exited");
 });
 
-test("serverLifecycleCli owns start, readiness and explicit stop", async () => {
+test("dispatcher's server.lifecycle owns start, readiness and explicit stop", async () => {
   const root = mkdtempSync(join(tmpdir(), "calibr-lifecycle-"));
   const port = await freePort();
   const fakeServer = join(root, "fake-server.mjs");
@@ -98,18 +98,22 @@ test("serverLifecycleCli owns start, readiness and explicit stop", async () => {
     process.on("SIGTERM", stop); process.on("SIGINT", stop);
   `, "utf8");
   writeFileSync(payloadPath, JSON.stringify({
-    executable: process.execPath,
-    args: [fakeServer, "--port", String(port)],
-    baseUrl: `http://127.0.0.1:${port}`,
-    timeoutMs: 3000,
-    pollIntervalMs: 50,
-    statusFile,
-    stopFile,
-    stdoutFile,
-    stderrFile,
+    bridge: 1,
+    op: "server.lifecycle",
+    payload: {
+      executable: process.execPath,
+      args: [fakeServer, "--port", String(port)],
+      baseUrl: `http://127.0.0.1:${port}`,
+      timeoutMs: 3000,
+      pollIntervalMs: 50,
+      statusFile,
+      stopFile,
+      stdoutFile,
+      stderrFile,
+    },
   }), "utf8");
 
-  const supervisor = spawn(process.execPath, ["dist/engine/bench/serverLifecycleCli.js", "--json-file", payloadPath], {
+  const supervisor = spawn(process.execPath, ["dist/engine/bridge/dispatcherCli.js", "--json-file", payloadPath], {
     cwd: process.cwd(),
     windowsHide: true,
   });

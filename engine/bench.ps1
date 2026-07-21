@@ -680,6 +680,9 @@ function Stop-BenchMetricPoller {
             Receive-Job -Job $Poller.job -ErrorAction SilentlyContinue | Out-Null
             Remove-Job -Job $Poller.job -Force -ErrorAction SilentlyContinue | Out-Null
         }
+        if ($Poller.payload_file) {
+            Remove-Item -LiteralPath $Poller.payload_file -Force -ErrorAction SilentlyContinue
+        }
     } catch { }
     $samples = @()
     try {
@@ -825,18 +828,13 @@ function Resolve-TsBenchRunnerScript {
 }
 
 function Resolve-TsBenchCoordinatorScript {
+    # Path resolution is now Resolve-CalibrTsDispatcher's job (shared bridge
+    # build); this function keeps its "" when disabled/unavailable, else a
+    # script path" contract as the CALIBR_TS_COORDINATOR opt-out's testable
+    # seam (Invoke-TsBenchCoordinator now spawns via Start-TsBridgeProcess,
+    # which resolves the dispatcher itself).
     if ($env:CALIBR_TS_COORDINATOR -eq '0') { return "" }
-    if ($env:CALIBR_TS_COORDINATOR_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_COORDINATOR_SCRIPT)) {
-        return $env:CALIBR_TS_COORDINATOR_SCRIPT
-    }
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\bench\benchCoordinatorCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\bench\benchCoordinatorCli.js")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
-    }
-    return ""
+    return (Resolve-CalibrTsDispatcher)
 }
 
 function Invoke-TsBenchCoordinator {
@@ -846,10 +844,8 @@ function Invoke-TsBenchCoordinator {
     if ([string]$cfg.hardware.gpu_backend_hint -ne 'cuda') { return $null }
     $script = Resolve-TsBenchCoordinatorScript
     if (-not $script) { return $null }
-    $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-coordinator-{0}" -f ([Guid]::NewGuid().ToString("N")))
     New-Item -ItemType Directory -Path $root -Force | Out-Null
-    $payloadPath = Join-Path $root "payload.json"
     $resultPath = Join-Path $root "result.json"
     $eventPath = Join-Path $root "events.log"
     $payload = [ordered]@{
@@ -865,19 +861,12 @@ function Invoke-TsBenchCoordinator {
             bench_session_started_at = if ($script:BENCH_SESSION_STARTED_AT) { $script:BENCH_SESSION_STARTED_AT } else { '' }
             llama_server_version     = if ($script:LLAMA_SERVER_VERSION)     { $script:LLAMA_SERVER_VERSION }     else { 'unknown' }
         }
-    } | ConvertTo-Json -Compress -Depth 30
-    $p = $null
+    }
+    $started = $null
     try {
-        [System.IO.File]::WriteAllText($payloadPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $node
-        $psi.Arguments = "{0} --json-file {1} --result-file {2}" -f (ConvertTo-ProcessArgument $script), (ConvertTo-ProcessArgument $payloadPath), (ConvertTo-ProcessArgument $resultPath)
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $p = [System.Diagnostics.Process]::Start($psi)
-        if (-not $p) { return $null }
+        $started = Start-TsBridgeProcess -Op "bench.coordinate" -Payload $payload -ResultFile $resultPath -Depth 30
+        if (-not $started) { return $null }
+        $p = $started.process
         $shown = 0
         while (-not $p.HasExited) {
             Start-Sleep -Milliseconds 100
@@ -897,48 +886,39 @@ function Invoke-TsBenchCoordinator {
             }
         }
         if (-not (Test-Path -LiteralPath $resultPath)) { return $null }
-        return (Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json)
+        $resp = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+        if (-not $resp -or $resp.bridge -ne 1 -or -not $resp.ok -or $null -eq $resp.result) { return $null }
+        return $resp.result
     } catch {
         return $null
     } finally {
-        if ($p -and -not $p.HasExited) {
+        if ($started -and $started.process -and -not $started.process.HasExited) {
             if ($IsWindows -or $env:OS -eq 'Windows_NT') {
-                try { & taskkill /PID $p.Id /T /F | Out-Null } catch { }
+                try { & taskkill /PID $started.process.Id /T /F | Out-Null } catch { }
             }
-            try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+            try { if (-not $started.process.HasExited) { $started.process.Kill() } } catch { }
+        }
+        if ($started -and $started.payload_file) {
+            Remove-Item -LiteralPath $started.payload_file -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
 function Resolve-TsMetricsPollerScript {
+    # Path resolution is now Resolve-CalibrTsDispatcher's job (shared bridge
+    # build); this function keeps its "" when disabled/unavailable, else a
+    # script path" contract as the CALIBR_TS_METRICS opt-out's testable seam.
     if ($env:CALIBR_TS_METRICS -eq '0') { return "" }
-    if ($env:CALIBR_TS_METRICS_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_METRICS_SCRIPT)) {
-        return $env:CALIBR_TS_METRICS_SCRIPT
-    }
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\bench\metricsPollerCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\bench\metricsPollerCli.js")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
-    }
-    return ""
+    return (Resolve-CalibrTsDispatcher)
 }
 
 function Resolve-TsServerLifecycleScript {
+    # Path resolution is now Resolve-CalibrTsDispatcher's job (shared bridge
+    # build); this function keeps its "" when disabled/unavailable, else a
+    # script path" contract as the CALIBR_TS_LIFECYCLE opt-out's testable seam.
     if ($env:CALIBR_TS_LIFECYCLE -eq '0') { return "" }
-    if ($env:CALIBR_TS_LIFECYCLE_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_LIFECYCLE_SCRIPT)) {
-        return $env:CALIBR_TS_LIFECYCLE_SCRIPT
-    }
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\bench\serverLifecycleCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\bench\serverLifecycleCli.js")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
-    }
-    return ""
+    return (Resolve-CalibrTsDispatcher)
 }
 
 function Get-TsServerLifecycleStatus {
@@ -960,11 +940,9 @@ function Start-TsServerLifecycle {
     )
     $script = Resolve-TsServerLifecycleScript
     if (-not $script) { return $null }
-    $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     $id = [Guid]::NewGuid().ToString("N")
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-lifecycle-{0}" -f $id)
     New-Item -ItemType Directory -Path $root -Force | Out-Null
-    $payloadPath = Join-Path $root "payload.json"
     $statusPath = Join-Path $root "status.json"
     $stopPath = Join-Path $root "stop"
     $stdoutPath = Join-Path $root "server.stdout.log"
@@ -980,18 +958,12 @@ function Start-TsServerLifecycle {
         stdoutFile = $stdoutPath
         stderrFile = $stderrPath
         parentPid = $PID
-    } | ConvertTo-Json -Compress -Depth 10
+    }
+    $started = $null
     try {
-        [System.IO.File]::WriteAllText($payloadPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $node
-        $psi.Arguments = "{0} --json-file {1}" -f (ConvertTo-ProcessArgument $script), (ConvertTo-ProcessArgument $payloadPath)
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $p = [System.Diagnostics.Process]::Start($psi)
-        if (-not $p) { throw "could not start TS lifecycle supervisor" }
+        $started = Start-TsBridgeProcess -Op "server.lifecycle" -Payload $payload -Depth 10
+        if (-not $started) { throw "could not start TS lifecycle supervisor" }
+        $p = $started.process
         $stdoutTask = $p.StandardOutput.ReadToEndAsync()
         $stderrTask = $p.StandardError.ReadToEndAsync()
         $deadline = (Get-Date).AddSeconds(5)
@@ -1013,13 +985,16 @@ function Start-TsServerLifecycle {
             stop_file = $stopPath
             stdout_file = $stdoutPath
             stderr_file = $stderrPath
-            payload_file = $payloadPath
+            payload_file = $started.payload_file
             root = $root
             stdout_task = $stdoutTask
             stderr_task = $stderrTask
             kind = 'ts'
         }
     } catch {
+        if ($started -and $started.payload_file) {
+            Remove-Item -LiteralPath $started.payload_file -Force -ErrorAction SilentlyContinue
+        }
         try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue } catch { }
         return $null
     }
@@ -1043,6 +1018,9 @@ function Stop-TsServerLifecycle {
         }
         return ""
     } finally {
+        if ($Lifecycle.payload_file) {
+            Remove-Item -LiteralPath $Lifecycle.payload_file -Force -ErrorAction SilentlyContinue
+        }
         try { Remove-Item -LiteralPath $Lifecycle.root -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
 }
@@ -1054,24 +1032,25 @@ function Start-TsBenchMetricPoller {
     )
     $script = Resolve-TsMetricsPollerScript
     if (-not $script) { return $null }
-    $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     $path = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-bench-poll-{0}.jsonl" -f ([Guid]::NewGuid().ToString("N")))
     try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $node
-        $psi.Arguments = "{0} --pid {1} --interval-ms {2} --out-file {3}" -f (ConvertTo-ProcessArgument $script), $ProcessId, $IntervalMs, (ConvertTo-ProcessArgument $path)
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $p = [System.Diagnostics.Process]::Start($psi)
-        if (-not $p) { return $null }
+        # The old CLI took bare --pid/--interval-ms/--out-file flags with no
+        # JSON envelope at all; the bridge normalizes that to a payload (see
+        # cli/src/engine/bridge/lifecycleOps.ts) but the sampled .jsonl file
+        # this function/Stop-BenchMetricPoller share is unchanged.
+        $started = Start-TsBridgeProcess -Op "bench.metrics-poll" -Payload @{ pid = $ProcessId; outFile = $path; intervalMs = $IntervalMs }
+        if (-not $started) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            return $null
+        }
+        $p = $started.process
         Start-Sleep -Milliseconds 40
         if ($p.HasExited) {
             try { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } catch { }
+            try { Remove-Item -LiteralPath $started.payload_file -Force -ErrorAction SilentlyContinue } catch { }
             return $null
         }
-        return @{ process = $p; path = $path; kind = 'ts' }
+        return @{ process = $p; path = $path; payload_file = $started.payload_file; kind = 'ts' }
     } catch {
         try { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } catch { }
         return $null

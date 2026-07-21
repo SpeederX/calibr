@@ -11,6 +11,7 @@ import { resultOpsRegistry } from "./resultOps.js";
 import { benchOpsRegistry } from "./benchOps.js";
 import { planningOpsRegistry } from "./planningOps.js";
 import { catalogOpsRegistry } from "./catalogOps.js";
+import { lifecycleOpsRegistry } from "./lifecycleOps.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -66,4 +67,7 @@ export const registry: Record<string, OpHandler> = {
   ...planningOpsRegistry,
   // catalog.* <- modelDownloadCli / modelIntakeCli (see catalogOps.ts).
   ...catalogOpsRegistry,
+  // bench.coordinate / bench.metrics-poll / server.lifecycle <-
+  // benchCoordinatorCli / metricsPollerCli / serverLifecycleCli (see lifecycleOps.ts).
+  ...lifecycleOpsRegistry,
 };
