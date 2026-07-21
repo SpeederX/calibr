@@ -19,6 +19,7 @@ writeFileSync(process.env.CALIBR_CONFIG, JSON.stringify({
 const { GuidedRunView } = await import("../dist/guidedRun/GuidedRunView.js");
 
 const tick = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
+const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 test("reopening the custom picker restores applied catalog models and contexts", async () => {
   const { lastFrame, stdin, unmount } = render(
@@ -44,11 +45,15 @@ test("reopening the custom picker restores applied catalog models and contexts",
     stdin.write("\r");
     await tick(40);
 
-    for (let i = 0; i < 20 && !/^> > custom: pick exact models/m.test(lastFrame()); i++) {
+    // The cursor row is rendered with inverse+color, which prepends an SGR
+    // escape before the "> >" text (Ink must emit the style before the
+    // characters it styles). Match against the ANSI-stripped frame so the
+    // ^ anchor lines up with the literal row text, not the escape codes.
+    for (let i = 0; i < 20 && !/^> > custom: pick exact models/m.test(stripAnsi(lastFrame())); i++) {
       stdin.write("\x1B[B");
       await tick(10);
     }
-    assert.match(lastFrame(), /^> > custom: pick exact models/m);
+    assert.match(stripAnsi(lastFrame()), /^> > custom: pick exact models/m);
     stdin.write("\r");
     await tick(50);
 
