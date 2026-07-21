@@ -6,7 +6,10 @@
 // internals are never modified here.
 import { BridgePayloadError, type OpHandler } from "./contract.js";
 import { readGgufHeaderMetadata, type GgufHeaderMetadata } from "../discover/ggufMetadata.js";
+import { inspectLlamaServer } from "../bench/llamaCompatibility.js";
 import { resultOpsRegistry } from "./resultOps.js";
+import { benchOpsRegistry } from "./benchOps.js";
+import { planningOpsRegistry } from "./planningOps.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -34,10 +37,30 @@ async function ggufMetadataOp(payload: unknown): Promise<unknown> {
   throw new BridgePayloadError("gguf.metadata requires payload.path or payload.paths[]");
 }
 
+// llama.compatibility <- llamaCompatibilityCli: the old CLI took the
+// executable path as a bare positional argv (no JSON envelope at all - it
+// predates even the --json-file convention). The bridge normalizes that to
+// a payload field like every other op; inspectLlamaServer itself (the
+// wrapped module) is untouched and still returns its bare
+// {ok, version, options, ...} object directly (single-wrap, like
+// gguf.metadata). There was never a kill-switch for this op - none is
+// invented here.
+function llamaCompatibilityOp(payload: unknown): unknown {
+  if (!isRecord(payload) || typeof payload.executable !== "string" || !payload.executable) {
+    throw new BridgePayloadError("llama.compatibility requires payload.executable");
+  }
+  return inspectLlamaServer(payload.executable);
+}
+
 export const registry: Record<string, OpHandler> = {
   // Diagnostics/tests only: returns the payload verbatim.
   "bridge.echo": (payload) => payload,
   "gguf.metadata": ggufMetadataOp,
+  "llama.compatibility": llamaCompatibilityOp,
   // result.* <- resultCoreCli (see resultOps.ts).
   ...resultOpsRegistry,
+  // bench.run <- benchRunnerCli (see benchOps.ts).
+  ...benchOpsRegistry,
+  // planning.* <- moeCalibrationCli / offloadCalibrationCli (see planningOps.ts).
+  ...planningOpsRegistry,
 };

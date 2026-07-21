@@ -315,27 +315,9 @@ Describe "Dynamic vanilla-anchored bench planning" {
 }
 
 Describe "Resolve-TsBenchRunnerScript" {
-    It "finds the local cli/dist runner for standalone repo runs" {
-        $oldRoot = $script:CALIBR_ROOT
-        $oldFlag = $env:CALIBR_TS_BENCH
-        $oldScript = $env:CALIBR_TS_BENCH_SCRIPT
-        $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) "calibr-ts-runner-test-$([Guid]::NewGuid().ToString('N'))"
-        $runner = Join-Path $tmpRoot "cli\dist\engine\bench\benchRunnerCli.js"
-        New-Item -ItemType Directory -Path (Split-Path $runner -Parent) -Force | Out-Null
-        Set-Content -LiteralPath $runner -Value "stub" -Encoding UTF8
-        try {
-            $script:CALIBR_ROOT = $tmpRoot
-            $env:CALIBR_TS_BENCH = $null
-            $env:CALIBR_TS_BENCH_SCRIPT = $null
-            Assert-Equal $runner (Resolve-TsBenchRunnerScript)
-        } finally {
-            $script:CALIBR_ROOT = $oldRoot
-            $env:CALIBR_TS_BENCH = $oldFlag
-            $env:CALIBR_TS_BENCH_SCRIPT = $oldScript
-            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
+    # Path resolution itself is now Resolve-CalibrTsDispatcher's job (see
+    # tests/unit/bridge.Tests.ps1); this function's remaining, still-tested
+    # contract is just the CALIBR_TS_BENCH opt-out.
     It "honors CALIBR_TS_BENCH=0 as an opt-out" {
         $oldFlag = $env:CALIBR_TS_BENCH
         try {

@@ -144,6 +144,58 @@ test("gguf.metadata reads a single path and never throws on a missing file", () 
   });
 });
 
+test("llama.compatibility rejects a payload without an executable as bad-payload", () => {
+  withTempDir((dir) => {
+    const payloadPath = writeEnvelope(dir, { bridge: 1, op: "llama.compatibility", payload: {} });
+    const proc = runDispatcher(["--json-file", payloadPath]);
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, false);
+    assert.equal(out.error.code, "bad-payload");
+  });
+});
+
+test("llama.compatibility reports ok:false without throwing for a missing executable", () => {
+  withTempDir((dir) => {
+    const payloadPath = writeEnvelope(dir, {
+      bridge: 1,
+      op: "llama.compatibility",
+      payload: { executable: join(dir, "does-not-exist-llama-server") },
+    });
+    const proc = runDispatcher(["--json-file", payloadPath]);
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, true);
+    assert.equal(out.result.ok, false);
+  });
+});
+
+test("planning.moe-calibration reports a fallback object (not a bridge error) for an incomplete payload", () => {
+  withTempDir((dir) => {
+    const payloadPath = writeEnvelope(dir, { bridge: 1, op: "planning.moe-calibration", payload: {} });
+    const proc = runDispatcher(["--json-file", payloadPath]);
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, true);
+    assert.equal(out.result.calibrated, false);
+    assert.equal(out.result.mode, "fallback");
+    assert.equal(out.result.reason, "missing executable");
+  });
+});
+
+test("planning.offload-calibration reports a fallback object (not a bridge error) for an incomplete payload", () => {
+  withTempDir((dir) => {
+    const payloadPath = writeEnvelope(dir, { bridge: 1, op: "planning.offload-calibration", payload: {} });
+    const proc = runDispatcher(["--json-file", payloadPath]);
+    assert.equal(proc.status, 0);
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, true);
+    assert.equal(out.result.calibrated, false);
+    assert.equal(out.result.mode, "fallback");
+    assert.equal(out.result.reason, "missing executable");
+  });
+});
+
 test("gguf.metadata batch mode returns one entry per requested path, including a single path", () => {
   withTempDir((dir) => {
     const onlyPath = join(dir, "solo.gguf");

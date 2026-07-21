@@ -1,16 +1,13 @@
 # Narrow adapter for TypeScript-owned adaptive --n-cpu-moe calibration.
 
 function Resolve-TsMoeCalibrationScript {
+    # Path resolution is now Resolve-CalibrTsDispatcher's job (shared bridge
+    # build); this function keeps its "$null when disabled or unavailable,
+    # otherwise a script path" contract so Invoke-TsMoeCalibration and
+    # Invoke-CalibrationNodeProcess (engine/offload.ps1) need no other change.
     if ($env:CALIBR_TS_MOE_CALIBRATION -eq '0') { return $null }
-    foreach ($candidate in @(
-        $env:CALIBR_TS_MOE_CALIBRATION_SCRIPT,
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\planning\moeCalibrationCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\planning\moeCalibrationCli.js")
-    )) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
-            return (Resolve-Path -LiteralPath $candidate).Path
-        }
-    }
+    $dispatcher = Resolve-CalibrTsDispatcher
+    if ($dispatcher) { return $dispatcher }
     return $null
 }
 
@@ -105,7 +102,13 @@ function Invoke-TsMoeCalibration {
     $payloadPath = Join-Path $script:CALIBR_DATA_DIR ("moe-calibration-{0}.json" -f [guid]::NewGuid().ToString('N'))
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     try {
-        [System.IO.File]::WriteAllText($payloadPath, ($payload | ConvertTo-Json -Depth 12), (New-Object System.Text.UTF8Encoding($false)))
+        # Invoke-CalibrationNodeProcess only knows "run this script with this
+        # payload file"; it is not bridge-aware and needs no change, so the
+        # [planning-probe] stderr capture/filter/coloring it enables keeps
+        # working unchanged. Only the payload file's content (now a bridge
+        # envelope) and the response shape (now bridge-wrapped once) differ.
+        $envelope = [ordered]@{ bridge = 1; op = "planning.moe-calibration"; payload = $payload }
+        [System.IO.File]::WriteAllText($payloadPath, ($envelope | ConvertTo-Json -Depth 12), (New-Object System.Text.UTF8Encoding($false)))
         $processResult = Invoke-CalibrationNodeProcess `
             -Node $node -Script $script -PayloadPath $payloadPath -Prefix "moe-calibration"
         foreach ($line in @($processResult.stderr)) {
@@ -116,8 +119,11 @@ function Invoke-TsMoeCalibration {
         $json = @($processResult.stdout | Where-Object {
             $_ -and $_.ToString().TrimStart().StartsWith('{')
         } | Select-Object -Last 1)
-        if (-not $json) { return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $($processResult.exit_code))" } }
-        return ConvertTo-Hashtable -obj ($json | ConvertFrom-Json)
+        $resp = if ($json) { $json | ConvertFrom-Json } else { $null }
+        if (-not $resp -or $resp.bridge -ne 1 -or -not $resp.ok -or $null -eq $resp.result) {
+            return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $($processResult.exit_code))" }
+        }
+        return ConvertTo-Hashtable -obj $resp.result
     } catch {
         return @{ calibrated = $false; mode = 'fallback'; reason = $_.Exception.Message }
     } finally {

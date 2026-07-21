@@ -796,8 +796,6 @@ function Invoke-TsBenchRequest {
         [int]$PrefillTargetTokens = 0,
         [int]$KvFillTargetTokens = 0
     )
-    $node   = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
-    $script = $env:CALIBR_TS_BENCH_SCRIPT
     $payload = [ordered]@{
         baseUrl      = "http://127.0.0.1:$Port"
         prompt       = $Prompt
@@ -811,39 +809,19 @@ function Invoke-TsBenchRequest {
         workloadKind = $WorkloadKind
         prefillTargetTokens = $PrefillTargetTokens
         kvFillTargetTokens = $KvFillTargetTokens
-    } | ConvertTo-Json -Compress -Depth 5
-    # Use a UTF-8 temp file instead of stdin. Windows PowerShell can pipe
-    # native-process stdin as UTF-16, which made Node read invalid JSON.
-    $payloadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-bench-{0}.json" -f ([Guid]::NewGuid().ToString("N")))
-    try {
-        [System.IO.File]::WriteAllText($payloadPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
-        $out  = & $node $script --json-file $payloadPath
-        $text = (@($out) -join "`n").Trim()
-        if (-not $text) { return [pscustomobject]@{ ok = $false; error = 'ts bench runner produced no output' } }
-        try { return ($text | ConvertFrom-Json) }
-        catch { return [pscustomobject]@{ ok = $false; error = "ts bench runner returned non-JSON: $($text.Substring(0, [Math]::Min(200, $text.Length)))" } }
-    } finally {
-        Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue
     }
+    $resp = Invoke-TsBridge -Op "bench.run" -Payload $payload -Depth 5
+    if ($null -eq $resp) { return [pscustomobject]@{ ok = $false; error = 'ts bench runner produced no output' } }
+    return $resp
 }
 
 function Resolve-TsBenchRunnerScript {
-    # CLI runs inject CALIBR_TS_BENCH_SCRIPT directly. For local standalone
-    # repo runs (`.\calibr.ps1 bench/all`), fall back to cli/dist so latency
-    # measurements still work after `npm run build`. For packaged npm installs,
-    # calibr.ps1 lives in package/engine while dist lives in package/dist.
+    # Kept as the CALIBR_TS_BENCH opt-out's testable seam. The actual script
+    # path is resolved by Invoke-TsBridge (via Resolve-CalibrTsDispatcher);
+    # only this function's truthiness gates whether the call site attempts
+    # the TS path at all, exactly as before.
     if ($env:CALIBR_TS_BENCH -eq '0') { return "" }
-    if ($env:CALIBR_TS_BENCH_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_BENCH_SCRIPT)) {
-        return $env:CALIBR_TS_BENCH_SCRIPT
-    }
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\bench\benchRunnerCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\bench\benchRunnerCli.js")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
-    }
-    return ""
+    return (Resolve-CalibrTsDispatcher)
 }
 
 function Resolve-TsBenchCoordinatorScript {
@@ -1349,7 +1327,6 @@ function Invoke-OneBenchRun {
             if ($tsBenchScript) {
                 # One Node call owns warmup + reset + the measured streaming
                 # request while this poller samples the complete sequence.
-                $env:CALIBR_TS_BENCH_SCRIPT = $tsBenchScript
                 $resp = Invoke-TsBenchRequest `
                     -Port $port `
                     -Prompt $prompt `
