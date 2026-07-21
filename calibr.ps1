@@ -253,6 +253,7 @@ function Clear-CanonicalRecommendation {
 # ============================================================================
 $script:CALIBR_ENGINE_DIR = Join-Path $CALIBR_ROOT "engine"
 $script:CALIBR_ENGINE_MODULES = @(
+    'bridge.ps1'
     'trace.ps1'
     'platform.ps1'
     'config.ps1'

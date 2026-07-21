@@ -1002,12 +1002,6 @@ function Resolve-TsServerLifecycleScript {
     return ""
 }
 
-function ConvertTo-ProcessArgument {
-    param([string]$Value)
-    if ($null -eq $Value) { return '""' }
-    return '"' + ($Value -replace '\\', '\\' -replace '"', '\"') + '"'
-}
-
 function Get-TsServerLifecycleStatus {
     param($Lifecycle)
     if (-not $Lifecycle -or -not (Test-Path -LiteralPath $Lifecycle.status_file)) { return $null }
