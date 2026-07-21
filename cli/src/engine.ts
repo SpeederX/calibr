@@ -1,7 +1,6 @@
 import { spawn, spawnSync, ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve, parse as parsePath } from "node:path";
-import { fileURLToPath } from "node:url";
 import { buildReportRows } from "./engine/results/resultCore.js";
 import {
   evaluateGuidedLayer2Policy,
@@ -12,285 +11,29 @@ import {
   type WinnerPolicyResult,
 } from "./engine/results/winnerPolicy.js";
 import { planCatalogIntake } from "./engine/catalog/modelIntake.js";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-// Locate the PowerShell engine. Two modes:
-//   bundled: running from an npm install — calibr.ps1 sits next to dist/
-//            inside our own package (cli/engine/calibr.ps1).
-//   dev:     running from the repo — walk up until we find calibr.ps1 at
-//            the project root.
-// Dev mode takes priority so a developer with a checkout sees their own
-// engine + data even if an older bundled copy exists.
-function findEngineLocation(): { root: string; bundled: boolean } {
-  const envRoot = process.env.CALIBR_ROOT;
-  if (envRoot && existsSync(join(envRoot, "calibr.ps1"))) {
-    return { root: envRoot, bundled: false };
-  }
-
-  // Walk up first so a repo checkout always wins over the bundled copy.
-  let dir = __dirname;
-  for (let i = 0; i < 8; i++) {
-    if (existsSync(join(dir, "calibr.ps1"))) return { root: dir, bundled: false };
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-
-  const bundled = resolve(__dirname, "..", "engine");
-  if (existsSync(join(bundled, "calibr.ps1"))) return { root: bundled, bundled: true };
-
-  if (existsSync(join(process.cwd(), "calibr.ps1"))) {
-    return { root: process.cwd(), bundled: false };
-  }
-
-  throw new Error(
-    "Could not locate calibr.ps1. Set CALIBR_ROOT, run from the project directory, or reinstall calibr."
-  );
-}
-
-const { root: ENGINE_ROOT, bundled: IS_BUNDLED } = findEngineLocation();
-
-function defaultDataDir(): string {
-  if (process.env.CALIBR_DATA_DIR) return process.env.CALIBR_DATA_DIR;
-  if (IS_BUNDLED) {
-    if (process.platform === "win32") {
-      const base = process.env.LOCALAPPDATA || process.env.APPDATA || process.env.USERPROFILE;
-      if (!base) {
-        throw new Error("Cannot determine data directory: LOCALAPPDATA, APPDATA, and USERPROFILE are all unset.");
-      }
-      return join(base, "calibr");
-    }
-    // POSIX: XDG Base Directory spec, defaulting to ~/.local/share.
-    const xdg = process.env.XDG_DATA_HOME;
-    const home = process.env.HOME;
-    if (xdg) return join(xdg, "calibr");
-    if (home) return join(home, ".local", "share", "calibr");
-    throw new Error("Cannot determine data directory: XDG_DATA_HOME and HOME are both unset.");
-  }
-  return join(ENGINE_ROOT, "data");
-}
-
-export const CALIBR_ROOT = ENGINE_ROOT;
-export const CALIBR_BUNDLED = IS_BUNDLED;
-export const CALIBR_DATA_DIR = defaultDataDir();
-mkdirSync(CALIBR_DATA_DIR, { recursive: true });
-
-function defaultConfigPath(): string {
-  if (process.env.CALIBR_CONFIG) return process.env.CALIBR_CONFIG;
-  if (IS_BUNDLED) return join(CALIBR_DATA_DIR, "config.json");
-  return join(ENGINE_ROOT, "config.json");
-}
-
-export const CALIBR_CATALOG = join(CALIBR_DATA_DIR, "catalog.json");
-export const CALIBR_PLAN = join(CALIBR_DATA_DIR, "plan.json");
-export const CALIBR_RESULTS_DIR = join(CALIBR_DATA_DIR, "results");
-export const CALIBR_LOGS_DIR = join(CALIBR_DATA_DIR, "logs");
-export const CALIBR_ACTION_TRACE = join(CALIBR_LOGS_DIR, "action-trace.jsonl");
-export const CALIBR_ACTION_TRACE_LOG = join(CALIBR_LOGS_DIR, "action-trace.log");
-export const CALIBR_REPORT = join(CALIBR_DATA_DIR, "report.html");
-export const CALIBR_REPORT_V2 = join(CALIBR_DATA_DIR, "report-v2.html");
-export const CALIBR_RECOMMENDATION = join(CALIBR_DATA_DIR, "recommendation.json");
-export const CALIBR_DEFAULT_CFG = join(ENGINE_ROOT, "config.default.json");
-export const CALIBR_LOCAL_CFG = defaultConfigPath();
-export const CALIBR_PS1 = join(ENGINE_ROOT, "calibr.ps1");
-export const CALIBR_TRACE_SESSION_ID = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 8)}`;
-
-export type TraceStatus = "started" | "selected" | "completed" | "failed" | "cancelled" | "skipped";
-
-export interface TraceContext {
-  flow: string;
-  action: string;
-  message?: string;
-  details?: Record<string, unknown>;
-}
-
-export interface TraceEvent extends TraceContext {
-  status: TraceStatus;
-  source?: "cli" | "engine";
-  details?: Record<string, unknown>;
-}
-
-function replaceAllLiteral(value: string, search: string, replacement: string): string {
-  if (!search) return value;
-  return value.split(search).join(replacement);
-}
-
-function redactTraceString(value: string): string {
-  let out = value;
-  const home = process.env.USERPROFILE || process.env.HOME || "";
-  const localAppData = process.env.LOCALAPPDATA || "";
-  const appData = process.env.APPDATA || "";
-  const replacements: Array<[string, string]> = [
-    [CALIBR_DATA_DIR, "<CALIBR_DATA_DIR>"],
-    [CALIBR_ROOT, "<CALIBR_ROOT>"],
-    [home, process.platform === "win32" ? "%USERPROFILE%" : "$HOME"],
-    [localAppData, "%LOCALAPPDATA%"],
-    [appData, "%APPDATA%"],
-  ];
-  for (const [needle, label] of replacements.sort((a, b) => b[0].length - a[0].length)) {
-    if (!needle) continue;
-    out = replaceAllLiteral(out, needle, label);
-    if (process.platform === "win32") out = replaceAllLiteral(out, needle.replace(/\\/g, "/"), label);
-  }
-  return out;
-}
-
-function sanitizeTraceValue(value: unknown): unknown {
-  if (typeof value === "string") return redactTraceString(value);
-  if (Array.isArray(value)) return value.map(sanitizeTraceValue);
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = sanitizeTraceValue(item);
-    }
-    return out;
-  }
-  return value;
-}
-
-function detailsToText(details: Record<string, unknown>): string {
-  const parts = Object.entries(details)
-    .filter(([, value]) => value !== undefined && value !== null && value !== "")
-    .map(([key, value]) => {
-      const rendered = typeof value === "object" ? JSON.stringify(value) : String(value);
-      return `${key}=${rendered}`;
-    });
-  return parts.join(", ");
-}
-
-function appendHumanTraceLine(event: {
-  ts: string;
-  source: string;
-  sessionId: string;
-  flow: string;
-  action: string;
-  status: string;
-  message: string;
-  details: Record<string, unknown>;
-}): void {
-  const time = event.ts.slice(11, 19);
-  const row = [
-    time.padEnd(10),
-    event.source.padEnd(8).slice(0, 8),
-    event.flow.padEnd(22).slice(0, 22),
-    event.action.padEnd(30).slice(0, 30),
-    event.status.padEnd(10).slice(0, 10),
-    (detailsToText(event.details) || event.message),
-  ].join(" | ");
-  appendFileSync(CALIBR_ACTION_TRACE_LOG, row + "\n", "utf8");
-}
-
-export function traceSessionStart(): void {
-  try {
-    mkdirSync(CALIBR_LOGS_DIR, { recursive: true });
-    const now = new Date().toISOString();
-    const line = "=".repeat(110);
-    const header = [
-      "",
-      line,
-      `SESSION ${CALIBR_TRACE_SESSION_ID} | ${now} | ${process.platform} | data=<CALIBR_DATA_DIR>`,
-      line,
-      "TIME       | SOURCE   | FLOW                   | ACTION                         | STATUS     | DETAILS",
-      "-".repeat(110),
-    ].join("\n");
-    appendFileSync(CALIBR_ACTION_TRACE_LOG, header + "\n", "utf8");
-    traceAction({
-      flow: "session",
-      action: "start",
-      status: "started",
-      message: "session > start",
-      details: { sessionId: CALIBR_TRACE_SESSION_ID, platform: process.platform, dataDir: CALIBR_DATA_DIR },
-    });
-  } catch {
-    // Trace logging must never break app startup.
-  }
-}
-
-export function traceSessionEnd(reason = "user exit"): void {
-  traceAction({
-    flow: "session",
-    action: "end",
-    status: "completed",
-    message: "session > end",
-    details: { sessionId: CALIBR_TRACE_SESSION_ID, reason },
-  });
-}
-
-export function traceAction(event: TraceEvent): void {
-  try {
-    mkdirSync(CALIBR_LOGS_DIR, { recursive: true });
-    const details = sanitizeTraceValue(event.details ?? {}) as Record<string, unknown>;
-    const line = {
-      ts: new Date().toISOString(),
-      source: event.source ?? "cli",
-      sessionId: CALIBR_TRACE_SESSION_ID,
-      flow: event.flow,
-      action: event.action,
-      status: event.status,
-      message: redactTraceString(event.message ?? `${event.flow} > ${event.action} ${event.status}`),
-      details,
-    };
-    appendFileSync(CALIBR_ACTION_TRACE, JSON.stringify(line) + "\n", "utf8");
-    appendHumanTraceLine(line);
-  } catch {
-    // Trace logging must never break the app path it is trying to observe.
-  }
-}
-
-function readJsonSafe<T>(path: string, fallback: T): T {
-  try {
-    if (!existsSync(path)) return fallback;
-    let raw = readFileSync(path, "utf8");
-    // PowerShell writes JSON with a UTF-8 BOM; JSON.parse rejects it.
-    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function deepMerge<T extends Record<string, any>>(base: T, over: any): T {
-  if (!over || typeof over !== "object") return base;
-  const out: any = Array.isArray(base) ? [...(base as any)] : { ...base };
-  for (const k of Object.keys(over)) {
-    const bv = (base as any)[k];
-    const ov = over[k];
-    if (
-      bv && ov &&
-      typeof bv === "object" && typeof ov === "object" &&
-      !Array.isArray(bv) && !Array.isArray(ov)
-    ) {
-      out[k] = deepMerge(bv, ov);
-    } else {
-      out[k] = ov;
-    }
-  }
-  return out;
-}
-
-export interface Config {
-  llama_server_exe?: string;
-  scan_paths?: string[];
-  hardware?: {
-    vram_total_mib?: number;
-    vram_budget_mib?: number;
-    vram_driver_usable_mib?: number;
-    vram_budget_source?: string;
-    fb_reserved_mib?: number;
-    gpu_name?: string;
-    gpu_backend_hint?: string;
-    memory_unified?: boolean;
-    unified_memory_total_mib?: number;
-  };
-  [k: string]: any;
-}
-
-export function loadConfig(): Config {
-  const def = readJsonSafe<Config>(CALIBR_DEFAULT_CFG, {});
-  const loc = readJsonSafe<Config>(CALIBR_LOCAL_CFG, {});
-  return deepMerge(def, loc);
-}
+import {
+  CALIBR_ACTION_TRACE,
+  CALIBR_ACTION_TRACE_LOG,
+  CALIBR_BUNDLED,
+  CALIBR_CATALOG,
+  CALIBR_DATA_DIR,
+  CALIBR_DEFAULT_CFG,
+  CALIBR_LOCAL_CFG,
+  CALIBR_LOGS_DIR,
+  CALIBR_PLAN,
+  CALIBR_PS1,
+  CALIBR_RECOMMENDATION,
+  CALIBR_REPORT,
+  CALIBR_REPORT_V2,
+  CALIBR_RESULTS_DIR,
+  CALIBR_ROOT,
+  CALIBR_TRACE_SESSION_ID,
+} from "./engineHost/paths.js";
+export * from "./engineHost/paths.js";
+import { traceAction, type TraceContext } from "./engineHost/trace.js";
+export * from "./engineHost/trace.js";
+import { loadConfig, readJsonSafe, type Config } from "./engineHost/engineConfig.js";
+export * from "./engineHost/engineConfig.js";
 
 export interface LlamaServerCandidate {
   path: string;
@@ -540,7 +283,7 @@ export function readStatus(): Status {
     resultsCount,
     hasReport: existsSync(CALIBR_REPORT),
     hasLocalConfig: existsSync(CALIBR_LOCAL_CFG),
-    bundled: IS_BUNDLED,
+    bundled: CALIBR_BUNDLED,
     dataDir: CALIBR_DATA_DIR,
   };
 }
@@ -1365,7 +1108,7 @@ export function runEngine(args: string[], trace?: TraceContext): EngineRun {
     details: { ...(traceContext.details ?? {}), args: traceArgs },
   });
   const proc = spawn(shell, psArgs, {
-    cwd: ENGINE_ROOT,
+    cwd: CALIBR_ROOT,
     windowsHide: true,
     // On POSIX, give the engine its own process group so killTree can reap
     // the whole tree (pwsh + the llama-server it spawns) with kill(-pgid).
@@ -1410,7 +1153,7 @@ export function captureEngine(args: string[]): Promise<{ code: number; stdout: s
     ...injectNonInteractive(injectConfigArg(args)),
   ];
   return new Promise((res) => {
-    const proc = spawn(shell, psArgs, { cwd: ENGINE_ROOT, windowsHide: true, env: buildEngineEnv() });
+    const proc = spawn(shell, psArgs, { cwd: CALIBR_ROOT, windowsHide: true, env: buildEngineEnv() });
     let stdout = "", stderr = "";
     proc.stdout?.on("data", (d) => { stdout += d.toString(); });
     proc.stderr?.on("data", (d) => { stderr += d.toString(); });
@@ -1701,7 +1444,7 @@ export interface CatalogEntry {
 }
 
 export function readModelCatalog(): CatalogEntry[] {
-  const path = join(ENGINE_ROOT, "models_catalog.json");
+  const path = join(CALIBR_ROOT, "models_catalog.json");
   const parsed = readJsonSafe<{ models?: CatalogEntry[] }>(path, {});
   return Array.isArray(parsed.models) ? parsed.models : [];
 }
@@ -1816,7 +1559,7 @@ export function readPresetCatalog(): Record<string, Preset> {
   // override defaults (replace, not merge).
   const merged: Record<string, Preset> = {};
   const paths = [
-    join(ENGINE_ROOT, "default_bench_presets.json"),
+    join(CALIBR_ROOT, "default_bench_presets.json"),
     join(CALIBR_DATA_DIR, "user_bench_presets.json"),
   ];
   for (const p of paths) {
