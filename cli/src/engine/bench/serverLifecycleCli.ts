@@ -6,6 +6,12 @@ import {
   type ServerLifecycleStatus,
 } from "./serverLifecycle.js";
 
+const USAGE = "usage: serverLifecycleCli --json-file <path>";
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function failure(message: string): ServerLifecycleStatus {
   return {
     state: "error",
@@ -18,30 +24,42 @@ function failure(message: string): ServerLifecycleStatus {
   };
 }
 
+function writeResult(result: ServerLifecycleStatus): void {
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
+function argumentValue(argv: string[], name: string): string {
+  const index = argv.indexOf(name);
+  return index >= 0 ? (argv[index + 1] ?? "") : "";
+}
+
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-  const fileIndex = argv.indexOf("--json-file");
-  const path = fileIndex >= 0 ? (argv[fileIndex + 1] ?? "") : "";
+  const path = argumentValue(process.argv.slice(2), "--json-file");
   if (!path) {
-    process.stdout.write(JSON.stringify(failure("usage: serverLifecycleCli --json-file <path>")) + "\n");
+    writeResult(failure(USAGE));
     process.exitCode = 2;
     return;
   }
 
   let payload: ServerLifecyclePayload;
   try {
-    payload = JSON.parse(await readFile(path, "utf8")) as ServerLifecyclePayload;
+    payload = JSON.parse(
+      await readFile(path, "utf8"),
+    ) as ServerLifecyclePayload;
   } catch (error) {
-    process.stdout.write(JSON.stringify(failure(error instanceof Error ? error.message : String(error))) + "\n");
+    writeResult(failure(errorMessage(error)));
     process.exitCode = 2;
     return;
   }
 
   const result = await superviseServer(payload);
-  process.stdout.write(JSON.stringify(result) + "\n");
+  writeResult(result);
   if (result.state === "error") process.exitCode = 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
   void main();
 }
