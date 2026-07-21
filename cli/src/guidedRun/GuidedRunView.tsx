@@ -35,6 +35,11 @@ import {
   LlamaSourceView,
 } from "./LlamaSetupViews.js";
 import {
+  ModelFolderCreateView,
+  ModelFolderInputView,
+  ModelFolderSavedView,
+} from "./ModelFolderViews.js";
+import {
   formatPickerModelMetadata,
   localPickerModelMetadata,
   readLocalPickerMetadataCache,
@@ -1164,6 +1169,35 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     setPhase({ kind: "modelFolderSaved", path, count, created });
   }
 
+  function submitModelFolderInput() {
+    if (!modelFolderDraft.trim()) {
+      setPhase({ kind: "modelFolderInput", error: "Type or paste a folder path, or press esc to cancel." });
+      return;
+    }
+    const nextFolder = normalizedModelFolder(modelFolderDraft);
+    if (!existsSync(nextFolder)) {
+      traceAction({
+        flow: "guided run",
+        action: "model folder",
+        status: "selected",
+        message: "guided run > model folder missing; asking to create",
+        details: { modelFolder: "<model_folder_dir>" },
+      });
+      setPhase({ kind: "modelFolderCreate", path: nextFolder });
+      return;
+    }
+    try {
+      if (!statSync(nextFolder).isDirectory()) {
+        setPhase({ kind: "modelFolderInput", error: "That path exists but is not a folder." });
+        return;
+      }
+    } catch {
+      setPhase({ kind: "modelFolderInput", error: "Cannot read that path. Check permissions or choose another folder." });
+      return;
+    }
+    saveModelFolder(nextFolder, false);
+  }
+
   function chooseModelFolder() {
     if (process.platform !== "win32") {
       setModelFolderDraft(modelFolderDisplay);
@@ -1197,6 +1231,9 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       || phase.kind === "llamaDownloadVersion"
       || phase.kind === "llamaLocalPick"
       || phase.kind === "llamaNoLocal"
+      || phase.kind === "modelFolderInput"
+      || phase.kind === "modelFolderCreate"
+      || phase.kind === "modelFolderSaved"
     ) return;
     if (phase.kind === "targetNumberInput") {
       if (key.escape) { setPhase({ kind: "form" }); return; }
@@ -1218,88 +1255,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         setTargetNumberDraft(value => (value + input).slice(0, 10));
         setPhase({ kind: "targetNumberInput", field: phase.field });
       }
-      return;
-    }
-    if (phase.kind === "modelFolderInput") {
-      if (key.escape) { setPhase({ kind: "form" }); return; }
-      if (key.return) {
-        if (!modelFolderDraft.trim()) {
-          setPhase({ kind: "modelFolderInput", error: "Type or paste a folder path, or press esc to cancel." });
-          return;
-        }
-        const nextFolder = normalizedModelFolder(modelFolderDraft);
-        if (!existsSync(nextFolder)) {
-          traceAction({
-            flow: "guided run",
-            action: "model folder",
-            status: "selected",
-            message: "guided run > model folder missing; asking to create",
-            details: { modelFolder: "<model_folder_dir>" },
-          });
-          setPhase({ kind: "modelFolderCreate", path: nextFolder });
-          return;
-        }
-        try {
-          if (!statSync(nextFolder).isDirectory()) {
-            setPhase({ kind: "modelFolderInput", error: "That path exists but is not a folder." });
-            return;
-          }
-        } catch {
-          setPhase({ kind: "modelFolderInput", error: "Cannot read that path. Check permissions or choose another folder." });
-          return;
-        }
-        saveModelFolder(nextFolder, false);
-        return;
-      }
-      if (key.backspace || key.delete || input === "\u007f") {
-        setModelFolderDraft(v => v.slice(0, -1));
-        setPhase({ kind: "modelFolderInput" });
-        return;
-      }
-      if (input && !key.ctrl && !key.meta) {
-        setModelFolderDraft(v => v + input);
-        setPhase({ kind: "modelFolderInput" });
-      }
-      return;
-    }
-    if (phase.kind === "modelFolderCreate") {
-      if (key.escape || input === "q" || input === "n" || input === "N") {
-        traceAction({
-          flow: "guided run",
-          action: "model folder create",
-          status: "cancelled",
-          message: "guided run > model folder create cancelled",
-          details: { modelFolder: "<model_folder_dir>" },
-        });
-        setPhase({ kind: "modelFolderInput" });
-        return;
-      }
-      if (key.return || input === "y" || input === "Y") {
-        try {
-          mkdirSync(phase.path, { recursive: true });
-          traceAction({
-            flow: "guided run",
-            action: "model folder create",
-            status: "completed",
-            message: "guided run > model folder create completed",
-            details: { modelFolder: "<model_folder_dir>" },
-          });
-          saveModelFolder(phase.path, true);
-        } catch (error) {
-          traceAction({
-            flow: "guided run",
-            action: "model folder create",
-            status: "failed",
-            message: "guided run > model folder create failed",
-            details: { modelFolder: "<model_folder_dir>", error: error instanceof Error ? error.message : String(error) },
-          });
-          setPhase({ kind: "modelFolderInput", error: "Could not create that folder. Check the path or permissions." });
-        }
-      }
-      return;
-    }
-    if (phase.kind === "modelFolderSaved") {
-      setPhase({ kind: "form" });
       return;
     }
     if (phase.kind === "scopeSelector") {
@@ -1416,52 +1371,64 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
 
   if (phase.kind === "modelFolderInput") {
     return (
-      <Box flexDirection="column">
-        <Text bold color="cyan">model folder</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text dimColor>Paste or type the folder that contains local .gguf files.</Text>
-          <Text dimColor>Catalog downloads are also stored here when you choose to keep them.</Text>
-          <Text dimColor>Use <Text color="cyan">&lt;CURRENT_PATH&gt;</Text> for the folder where calibr was launched.</Text>
-        </Box>
-        <Box marginTop={1} flexDirection="column">
-          <Text>path: <Text color="cyan">{modelFolderDraft || "(empty)"}</Text></Text>
-          {phase.error && <Text color="red">{phase.error}</Text>}
-        </Box>
-        <Box marginTop={1}><Text dimColor>enter saves | backspace edits | esc cancels</Text></Box>
-      </Box>
+      <ModelFolderInputView
+        value={modelFolderDraft}
+        error={phase.error}
+        onChange={(next) => { setModelFolderDraft(next); setPhase({ kind: "modelFolderInput" }); }}
+        onSubmit={submitModelFolderInput}
+        onCancel={() => setPhase({ kind: "form" })}
+      />
     );
   }
 
   if (phase.kind === "modelFolderCreate") {
     return (
-      <Box flexDirection="column">
-        <Text bold color="yellow">model folder does not exist</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text dimColor>calibr could not find this folder:</Text>
-          <Text color="cyan">{phase.path}</Text>
-        </Box>
-        <Box marginTop={1}>
-          <Text>Create it now? <Text color="cyan">[y/n]</Text></Text>
-        </Box>
-        <Box marginTop={1}><Text dimColor>enter/y creates | n/q/esc back</Text></Box>
-      </Box>
+      <ModelFolderCreateView
+        path={phase.path}
+        onConfirm={() => {
+          try {
+            mkdirSync(phase.path, { recursive: true });
+            traceAction({
+              flow: "guided run",
+              action: "model folder create",
+              status: "completed",
+              message: "guided run > model folder create completed",
+              details: { modelFolder: "<model_folder_dir>" },
+            });
+            saveModelFolder(phase.path, true);
+          } catch (error) {
+            traceAction({
+              flow: "guided run",
+              action: "model folder create",
+              status: "failed",
+              message: "guided run > model folder create failed",
+              details: { modelFolder: "<model_folder_dir>", error: error instanceof Error ? error.message : String(error) },
+            });
+            setPhase({ kind: "modelFolderInput", error: "Could not create that folder. Check the path or permissions." });
+          }
+        }}
+        onCancel={() => {
+          traceAction({
+            flow: "guided run",
+            action: "model folder create",
+            status: "cancelled",
+            message: "guided run > model folder create cancelled",
+            details: { modelFolder: "<model_folder_dir>" },
+          });
+          setPhase({ kind: "modelFolderInput" });
+        }}
+      />
     );
   }
 
   if (phase.kind === "modelFolderSaved") {
     return (
-      <Box flexDirection="column">
-        <Text bold color="green">model folder saved</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text>folder: <Text color="cyan">{phase.path}</Text></Text>
-          <Text>
-            In the path provided, we found <Text color="cyan">{phase.count}</Text>{" "}
-            model{phase.count === 1 ? "" : "s"} available.
-          </Text>
-          {phase.created && <Text dimColor>The folder was created because it did not exist.</Text>}
-        </Box>
-        <Box marginTop={1}><Text dimColor>press any key to return</Text></Box>
-      </Box>
+      <ModelFolderSavedView
+        path={phase.path}
+        count={phase.count}
+        created={phase.created}
+        onDismiss={() => setPhase({ kind: "form" })}
+      />
     );
   }
 
