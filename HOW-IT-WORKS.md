@@ -28,6 +28,14 @@ The CLI invokes the raw `all` verb once. `engine/workflow.ps1` coordinates the
 internal stages. Direct PowerShell verbs remain available for maintainers,
 headless experiments, diagnostics, and resuming a specific artifact boundary.
 
+PowerShell reaches migrated TypeScript logic through one versioned bridge:
+`engine/bridge.ps1` resolves `cli/dist/engine/bridge/dispatcherCli.js` once
+(overridable with `CALIBR_TS_DISPATCHER`) and every call exchanges a
+`{bridge: 1, op, payload}` request for a `{bridge: 1, ok, result|error}`
+response. Long-running ops keep their file-based event/status protocols.
+Per-feature kill-switch environment variables and the per-call-site
+fallback-to-PowerShell or throw semantics are unchanged.
+
 ## Guided workflow
 
 1. **Resolve setup**
@@ -469,9 +477,11 @@ key removes that override and restores the default.
 
 ```text
 cli/                    TypeScript CLI and migrated runtime logic
+cli/src/engine/bridge/  op registry + dispatcher for the PS-to-TS bridge
 cli/src/reportV2/       modular TypeScript/CSS source for Report V2
 cli/scripts/build-report-v2.mjs
                         standalone Report V2 template builder
+engine/bridge.ps1       single PowerShell entry to the TS dispatcher
 engine/workflow.ps1     unified raw workflow orchestration
 engine/*.ps1            adapter, platform, and internal stage modules
 calibr.ps1              raw engine entrypoint
