@@ -29,6 +29,12 @@ import {
   targetContextCapacityLabel,
 } from "./TargetContextChoiceView.js";
 import {
+  LlamaDownloadVersionView,
+  LlamaLocalPickView,
+  LlamaNoLocalView,
+  LlamaSourceView,
+} from "./LlamaSetupViews.js";
+import {
   formatPickerModelMetadata,
   localPickerModelMetadata,
   readLocalPickerMetadataCache,
@@ -1181,10 +1187,17 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   }
 
   useInput((input, key) => {
-    // The custom phase delegates all input handling to CustomScopeView
-    // (which has its own useInput inside) so we MUST not also consume
-    // keystrokes here — otherwise the picker can't toggle.
-    if (phase.kind === "custom" || phase.kind === "targetContextChoice") return;
+    // These phases delegate all input handling to their own extracted view
+    // (each has its own useInput inside) so we MUST not also consume
+    // keystrokes here — otherwise the picker/input can't respond.
+    if (
+      phase.kind === "custom"
+      || phase.kind === "targetContextChoice"
+      || phase.kind === "llamaSource"
+      || phase.kind === "llamaDownloadVersion"
+      || phase.kind === "llamaLocalPick"
+      || phase.kind === "llamaNoLocal"
+    ) return;
     if (phase.kind === "targetNumberInput") {
       if (key.escape) { setPhase({ kind: "form" }); return; }
       if (key.return) {
@@ -1289,66 +1302,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       setPhase({ kind: "form" });
       return;
     }
-    if (phase.kind === "llamaSource") {
-      if (key.escape || input === "q") { setPhase({ kind: "form" }); return; }
-      if (key.upArrow || input === "k") { setLlamaSourceCursor(c => Math.max(0, c - 1)); return; }
-      if (key.downArrow || input === "j") { setLlamaSourceCursor(c => Math.min(2, c + 1)); return; }
-      if (key.return || input === " ") {
-        if (llamaSourceCursor === 0) {
-          setLlamaVersionInput("");
-          setPhase({ kind: "llamaDownloadVersion" });
-        } else if (llamaSourceCursor === 1) {
-          chooseLocalLlama();
-        } else {
-          setPhase({ kind: "form" });
-        }
-      }
-      return;
-    }
-    if (phase.kind === "llamaDownloadVersion") {
-      if (key.escape) { setLlamaSourceCursor(0); setPhase({ kind: "llamaSource" }); return; }
-      if (key.return) { submitDownloadVersion(); return; }
-      if (key.backspace || key.delete) {
-        setLlamaVersionInput(v => v.slice(0, -1));
-        setPhase({ kind: "llamaDownloadVersion" });
-        return;
-      }
-      if (input && /^[bB0-9]+$/.test(input)) {
-        setLlamaVersionInput(v => (v + input).slice(0, 5));
-        setPhase({ kind: "llamaDownloadVersion" });
-      }
-      return;
-    }
-    if (phase.kind === "llamaLocalPick") {
-      if (key.escape || input === "q") { setLlamaSourceCursor(1); setPhase({ kind: "llamaSource" }); return; }
-      if (key.upArrow || input === "k") { setLlamaCursor(c => Math.max(0, c - 1)); return; }
-      if (key.downArrow || input === "j") { setLlamaCursor(c => Math.min(llamaCandidates.length - 1, c + 1)); return; }
-      if (key.return || input === " ") {
-        const picked = llamaCandidates[llamaCursor];
-        if (picked) {
-          const decision: LlamaDecision = { kind: "local", path: picked.path };
-          traceAction({
-            flow: "guided run",
-            action: "llama.cpp pick local",
-            status: "selected",
-            message: "guided run > llama.cpp > pick local selected candidate",
-            details: { path: picked.path, label: picked.label },
-          });
-          setLlamaDecision(decision);
-          onSessionChange?.({ llamaDecision: decision });
-          startAfterLlamaSetup(decision);
-        }
-      }
-      return;
-    }
-    if (phase.kind === "llamaNoLocal") {
-      if (key.escape || input === "q") { setLlamaSourceCursor(1); setPhase({ kind: "llamaSource" }); return; }
-      if (input === "d" || input === "D" || key.return) {
-        setLlamaVersionInput("");
-        setPhase({ kind: "llamaDownloadVersion" });
-      }
-      return;
-    }
     if (phase.kind === "scopeSelector") {
       const applyIdx = scopeSelectorChoices.length + 1;
       const customIdx = scopeSelectorChoices.length;
@@ -1450,29 +1403,14 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   }
 
   if (phase.kind === "llamaSource") {
-    const sourceRows = [
-      "download official llama.cpp",
-      "scan existing llama-server",
-      "back",
-    ];
     return (
-      <Box flexDirection="column">
-        <Text bold color="cyan">llama.cpp setup</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text dimColor>llama_server_exe is not configured. Choose how guided run should continue.</Text>
-        </Box>
-        <Box marginTop={1} flexDirection="column">
-          {sourceRows.map((label, i) => {
-            const selected = i === llamaSourceCursor;
-            return (
-              <Text key={label} color={selected ? "cyan" : undefined} inverse={selected}>
-                {selected ? "> " : "  "}{label}
-              </Text>
-            );
-          })}
-        </Box>
-        <Box marginTop={1}><Text dimColor>up/down to move | enter to select | q/esc back</Text></Box>
-      </Box>
+      <LlamaSourceView
+        cursor={llamaSourceCursor}
+        onCursorChange={setLlamaSourceCursor}
+        onChooseDownload={() => { setLlamaVersionInput(""); setPhase({ kind: "llamaDownloadVersion" }); }}
+        onChooseLocal={chooseLocalLlama}
+        onCancel={() => setPhase({ kind: "form" })}
+      />
     );
   }
 
@@ -1529,46 +1467,46 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
 
   if (phase.kind === "llamaDownloadVersion") {
     return (
-      <Box flexDirection="column">
-        <Text bold color="cyan">download llama.cpp</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text>build tag: <Text color="cyan">{llamaVersionInput || "(latest)"}</Text></Text>
-          <Text dimColor>Enter bNNNN or NNNN, 1-4 digits. Leave empty for latest.</Text>
-          {phase.error && <Text color="red">{phase.error}</Text>}
-        </Box>
-        <Box marginTop={1}><Text dimColor>type build | enter continue | backspace edit | esc back</Text></Box>
-      </Box>
+      <LlamaDownloadVersionView
+        value={llamaVersionInput}
+        error={phase.error}
+        onChange={(next) => { setLlamaVersionInput(next); setPhase({ kind: "llamaDownloadVersion" }); }}
+        onSubmit={submitDownloadVersion}
+        onBack={() => { setLlamaSourceCursor(0); setPhase({ kind: "llamaSource" }); }}
+      />
     );
   }
 
   if (phase.kind === "llamaLocalPick") {
     return (
-      <Box flexDirection="column">
-        <Text bold color="cyan">choose local llama-server</Text>
-        <Box marginTop={1} flexDirection="column">
-          {llamaCandidates.map((candidate, i) => {
-            const selected = i === llamaCursor;
-            return (
-              <Text key={candidate.path} color={selected ? "cyan" : undefined} inverse={selected}>
-                {selected ? "> " : "  "}{candidate.label}
-              </Text>
-            );
-          })}
-        </Box>
-        <Box marginTop={1}><Text dimColor>up/down to move | enter to use | q/esc back</Text></Box>
-      </Box>
+      <LlamaLocalPickView
+        candidates={llamaCandidates}
+        cursor={llamaCursor}
+        onCursorChange={setLlamaCursor}
+        onPick={(picked) => {
+          const decision: LlamaDecision = { kind: "local", path: picked.path };
+          traceAction({
+            flow: "guided run",
+            action: "llama.cpp pick local",
+            status: "selected",
+            message: "guided run > llama.cpp > pick local selected candidate",
+            details: { path: picked.path, label: picked.label },
+          });
+          setLlamaDecision(decision);
+          onSessionChange?.({ llamaDecision: decision });
+          startAfterLlamaSetup(decision);
+        }}
+        onCancel={() => { setLlamaSourceCursor(1); setPhase({ kind: "llamaSource" }); }}
+      />
     );
   }
 
   if (phase.kind === "llamaNoLocal") {
     return (
-      <Box flexDirection="column">
-        <Text bold color="yellow">no local llama-server found</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text dimColor>calibr did not find llama-server on PATH, in its llama-bin folder, or nearby folders.</Text>
-          <Text>Press <Text color="cyan">enter</Text> to download official llama.cpp, or <Text color="cyan">q</Text> to go back.</Text>
-        </Box>
-      </Box>
+      <LlamaNoLocalView
+        onDownload={() => { setLlamaVersionInput(""); setPhase({ kind: "llamaDownloadVersion" }); }}
+        onCancel={() => { setLlamaSourceCursor(1); setPhase({ kind: "llamaSource" }); }}
+      />
     );
   }
 
