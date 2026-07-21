@@ -22,7 +22,7 @@ import {
 import {
   buildGuidedWinnerCandidatesFromRows,
   handleResultCorePayload,
-} from "../dist/engine/results/resultCoreCli.js";
+} from "../dist/engine/bridge/resultOps.js";
 
 function item(overrides = {}) {
   return {
@@ -667,36 +667,36 @@ test("aggregateBenchResult does not infer linkage for legacy items", () => {
   assert.equal(result.conditional_source_id, null);
 });
 
-test("resultCoreCli reads a JSON-file aggregate payload", () => {
-  const dir = mkdtempSync(join(tmpdir(), "calibr-result-core-"));
+function runDispatcher(op, payload) {
+  const dir = mkdtempSync(join(tmpdir(), "calibr-dispatcher-result-"));
   const payloadPath = join(dir, "payload.json");
-  writeFileSync(payloadPath, JSON.stringify({
-    action: "aggregate",
-    item: item(),
-    cfg: cfg(),
-    runs: [run(0, 7000, 30, 410, 46), run(1, 7200, 50, 430, 64), run(2, 7100, 40, 420, 55)],
-  }), "utf8");
-
+  writeFileSync(payloadPath, JSON.stringify({ bridge: 1, op, payload }), "utf8");
   try {
-    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "results", "resultCoreCli.js"), "--json-file", payloadPath], {
+    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "bridge", "dispatcherCli.js"), "--json-file", payloadPath], {
       encoding: "utf8",
       timeout: 10000,
     });
     assert.equal(proc.status, 0);
-    const out = JSON.parse(proc.stdout.trim());
-    assert.equal(out.ok, true);
-    assert.equal(out.result.eval_tps, 55);
-    assert.equal(out.result.first_eval_tps, 46);
+    return JSON.parse(proc.stdout.trim());
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("dispatcher reads a JSON-file result.aggregate payload", () => {
+  const out = runDispatcher("result.aggregate", {
+    item: item(),
+    cfg: cfg(),
+    runs: [run(0, 7000, 30, 410, 46), run(1, 7200, 50, 430, 64), run(2, 7100, 40, 420, 55)],
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.result.ok, true);
+  assert.equal(out.result.result.eval_tps, 55);
+  assert.equal(out.result.result.first_eval_tps, 46);
 });
 
-test("resultCoreCli returns bulk report fields for existing result JSONs", () => {
-  const dir = mkdtempSync(join(tmpdir(), "calibr-result-fields-"));
-  const payloadPath = join(dir, "payload.json");
-  writeFileSync(payloadPath, JSON.stringify({
-    action: "report-fields",
+test("dispatcher returns bulk report fields for existing result JSONs via result.report-fields", () => {
+  const out = runDispatcher("result.report-fields", {
     vramTotalMib: 8192,
     results: [{
       prompt_n: 80,
@@ -707,21 +707,11 @@ test("resultCoreCli returns bulk report fields for existing result JSONs", () =>
       extra_args: "--ctx-size 16384 --gpu-layers 99",
       runs: [{ eval_tps: 45 }, { eval_tps: 50 }, { eval_tps: 55 }],
     }],
-  }), "utf8");
-
-  try {
-    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "results", "resultCoreCli.js"), "--json-file", payloadPath], {
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(proc.status, 0);
-    const out = JSON.parse(proc.stdout.trim());
-    assert.equal(out.ok, true);
-    assert.equal(out.result[0].headroom_mib, 6192);
-    assert.equal(out.result[0].first_eval_tps, 45);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.result.ok, true);
+  assert.equal(out.result.result[0].headroom_mib, 6192);
+  assert.equal(out.result.result[0].first_eval_tps, 45);
 });
 
 test("diagnostic report payload marks recommendation as not evaluated", () => {
@@ -777,9 +767,7 @@ test("explicit recommendation category without policy input remains invalid", ()
   assert.ok(out.result.policyDecision.constraintErrors.length > 0);
 });
 
-test("resultCoreCli links latest-session report candidates only by explicit IDs", () => {
-  const dir = mkdtempSync(join(tmpdir(), "calibr-result-policy-"));
-  const payloadPath = join(dir, "payload.json");
+test("dispatcher links latest-session report candidates only by explicit IDs via result.report-payload", () => {
   const currentSession = {
     bench_session_id: "session-new",
     bench_session_started_at: "2026-07-14T10:00:00.000Z",
@@ -800,8 +788,7 @@ test("resultCoreCli links latest-session report candidates only by explicit IDs"
     extra_args: "--ctx-size 65536 --parallel 1 --gpu-layers 99 --cache-type-k q8_0 --cache-type-v q8_0",
     ...overrides,
   });
-  writeFileSync(payloadPath, JSON.stringify({
-    action: "report-payload",
+  const out = runDispatcher("result.report-payload", {
     cfg: cfg(),
     vramTotalMib: 8192,
     recommendationCategory: "right-sized",
@@ -825,30 +812,18 @@ test("resultCoreCli links latest-session report candidates only by explicit IDs"
         ...currentSession,
       }),
     ],
-  }), "utf8");
-
-  try {
-    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "results", "resultCoreCli.js"), "--json-file", payloadPath], {
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(proc.status, 0);
-    const out = JSON.parse(proc.stdout.trim());
-    assert.equal(out.ok, true);
-    assert.equal(out.result.policyDecision.reason, "invalid_constraints");
-    assert.equal(out.result.policyDecision.candidates.length, 1);
-    assert.equal(out.result.policyDecision.candidates[0].candidate.runConfigId, "new-config");
-    assert.equal(out.result.policyDecision.candidates[0].candidate.baseline.id, "new-baseline");
-    assert.equal(out.result.policyDecision.candidates[0].candidate.workloads["kv-fill:32000"].id, "new-fill");
-    assert.deepEqual(out.result.policyDecision.session, currentSession);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.result.ok, true);
+  assert.equal(out.result.result.policyDecision.reason, "invalid_constraints");
+  assert.equal(out.result.result.policyDecision.candidates.length, 1);
+  assert.equal(out.result.result.policyDecision.candidates[0].candidate.runConfigId, "new-config");
+  assert.equal(out.result.result.policyDecision.candidates[0].candidate.baseline.id, "new-baseline");
+  assert.equal(out.result.result.policyDecision.candidates[0].candidate.workloads["kv-fill:32000"].id, "new-fill");
+  assert.deepEqual(out.result.result.policyDecision.session, currentSession);
 });
 
-test("resultCoreCli report payload accepts a complete explicit best-balanced inventory", () => {
-  const dir = mkdtempSync(join(tmpdir(), "calibr-result-balanced-policy-"));
-  const payloadPath = join(dir, "payload.json");
+test("dispatcher report payload accepts a complete explicit best-balanced inventory via result.report-payload", () => {
   const session = {
     bench_session_id: "balanced-session",
     bench_session_started_at: "2026-07-14T11:00:00.000Z",
@@ -934,8 +909,7 @@ test("resultCoreCli report payload accepts a complete explicit best-balanced inv
     vram_process_peak_mib: 6500,
     ram_used_peak_mib: 13000,
   });
-  writeFileSync(payloadPath, JSON.stringify({
-    action: "report-payload",
+  const out = runDispatcher("result.report-payload", {
     cfg: cfg(),
     vramTotalMib: 8192,
     recommendationSession: session,
@@ -945,27 +919,17 @@ test("resultCoreCli report payload accepts a complete explicit best-balanced inv
       constraints,
       candidates: [left.inventory, right.inventory],
     },
-  }), "utf8");
-
-  try {
-    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "results", "resultCoreCli.js"), "--json-file", payloadPath], {
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(proc.status, 0);
-    const out = JSON.parse(proc.stdout.trim());
-    assert.equal(out.ok, true);
-    assert.equal(out.result.policyDecision.reason, "ambiguous_balanced_tradeoff");
-    assert.equal(out.result.policyDecision.balancedFrontier.length, 2);
-    assert.deepEqual(
-      out.result.policyDecision.balancedFrontier.map((entry) => entry.candidate.runConfigId).sort(),
-      ["cfg-left", "cfg-right"],
-    );
-    assert.equal(out.result.policyDecision.balancedFrontier[0].balancedAxes.targetPreparationSource, "kv_fill_ms");
-    assert.deepEqual(out.result.policyDecision.session, session);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.result.ok, true);
+  assert.equal(out.result.result.policyDecision.reason, "ambiguous_balanced_tradeoff");
+  assert.equal(out.result.result.policyDecision.balancedFrontier.length, 2);
+  assert.deepEqual(
+    out.result.result.policyDecision.balancedFrontier.map((entry) => entry.candidate.runConfigId).sort(),
+    ["cfg-left", "cfg-right"],
+  );
+  assert.equal(out.result.result.policyDecision.balancedFrontier[0].balancedAxes.targetPreparationSource, "kv_fill_ms");
+  assert.deepEqual(out.result.result.policyDecision.session, session);
 });
 function layer2AdapterFixture(path = "C:/models/model-a.gguf") {
   const common = {

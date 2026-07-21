@@ -205,28 +205,14 @@ function Update-OptimizeKvRescueEligibility {
     return $true
 }
 
-function Resolve-TsResultCoreScript {
-    if ($env:CALIBR_TS_RESULT_CORE -eq '0') { return "" }
-    if ($env:CALIBR_TS_RESULT_CORE_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_RESULT_CORE_SCRIPT)) {
-        return $env:CALIBR_TS_RESULT_CORE_SCRIPT
-    }
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\results\resultCoreCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\results\resultCoreCli.js")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
-    }
-    return ""
-}
-
 function Invoke-TsAggregateBenchResult {
+    # Routed through the shared PS<->Node bridge (engine/bridge.ps1). The
+    # bridge's own Invoke-TsBridge already unwraps the transport envelope, so
+    # $resp here is the resultCoreCli-shaped { ok; result } domain object -
+    # same shape this function has always returned .result from.
     param($item, $cfg, $runs)
-    $script = Resolve-TsResultCoreScript
-    if (-not $script) { return $null }
-    $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
+    if ($env:CALIBR_TS_RESULT_CORE -eq '0') { return $null }
     $payload = [ordered]@{
-        action  = "aggregate"
         item    = $item
         cfg     = $cfg
         runs    = @($runs)
@@ -235,48 +221,23 @@ function Invoke-TsAggregateBenchResult {
             bench_session_started_at = if ($script:BENCH_SESSION_STARTED_AT) { $script:BENCH_SESSION_STARTED_AT } else { '' }
             llama_server_version     = if ($script:LLAMA_SERVER_VERSION)     { $script:LLAMA_SERVER_VERSION }     else { 'unknown' }
         }
-    } | ConvertTo-Json -Compress -Depth 20
-    $payloadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-result-core-{0}.json" -f ([Guid]::NewGuid().ToString("N")))
-    try {
-        [System.IO.File]::WriteAllText($payloadPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
-        $out = & $node $script --json-file $payloadPath
-        $text = (@($out) -join "`n").Trim()
-        if (-not $text) { return $null }
-        $resp = $text | ConvertFrom-Json
-        if ($resp.ok -and $null -ne $resp.result) { return $resp.result }
-        return $null
-    } catch {
-        return $null
-    } finally {
-        Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue
     }
+    $resp = Invoke-TsBridge -Op "result.aggregate" -Payload $payload -Depth 20
+    if ($resp -and $resp.ok -and $null -ne $resp.result) { return $resp.result }
+    return $null
 }
 
 function Invoke-TsFinalizeBenchRun {
     param($run, [string]$stderr, $cfg)
-    $script = Resolve-TsResultCoreScript
-    if (-not $script) { return $null }
-    $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
+    if ($env:CALIBR_TS_RESULT_CORE -eq '0') { return $null }
     $payload = [ordered]@{
-        action = "finalize-run"
         run    = $run
         stderr = $stderr
         cfg    = $cfg
-    } | ConvertTo-Json -Compress -Depth 20
-    $payloadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-finalize-run-{0}.json" -f ([Guid]::NewGuid().ToString("N")))
-    try {
-        [System.IO.File]::WriteAllText($payloadPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
-        $out = & $node $script --json-file $payloadPath
-        $text = (@($out) -join "`n").Trim()
-        if (-not $text) { return $null }
-        $resp = $text | ConvertFrom-Json
-        if ($resp.ok -and $null -ne $resp.result) { return $resp.result }
-        return $null
-    } catch {
-        return $null
-    } finally {
-        Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue
     }
+    $resp = Invoke-TsBridge -Op "result.finalize-run" -Payload $payload -Depth 20
+    if ($resp -and $resp.ok -and $null -ne $resp.result) { return $resp.result }
+    return $null
 }
 
 function New-AggregatedBenchResult {

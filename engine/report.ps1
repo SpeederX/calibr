@@ -434,11 +434,8 @@ function Invoke-TsReportPayload {
         $benchSessionStartedAt = ''
         $recommendationSessionMode = 'guided-inventory'
     }
-    $script = Resolve-TsResultCoreScript
-    if (-not $script) { return $null }
-    $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
+    if ($env:CALIBR_TS_RESULT_CORE -eq '0') { return $null }
     $payloadObject = [ordered]@{
-        action       = "report-payload"
         results      = @($results)
         cfg          = $cfg
         vramTotalMib = $vramTotal
@@ -460,22 +457,15 @@ function Invoke-TsReportPayload {
     if ($null -ne $guidedLayer2PolicyInput) {
         $payloadObject.guidedLayer2PolicyInput = $guidedLayer2PolicyInput
     }
-    $payload = $payloadObject | ConvertTo-Json -Compress -Depth 20
-    $payloadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-ts-report-payload-{0}.json" -f ([Guid]::NewGuid().ToString("N")))
-    try {
-        [System.IO.File]::WriteAllText($payloadPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
-        $out = & $node $script --json-file $payloadPath
-        $text = (@($out) -join "`n").Trim()
-        if (-not $text) { throw 'TypeScript report payload builder returned no response.' }
-        $resp = $text | ConvertFrom-Json -ErrorAction Stop
-        if ($resp.ok -and $null -ne $resp.result) { return $resp.result }
-        $message = if ($resp.error) { [string]$resp.error } else { 'unknown TypeScript report payload error' }
-        throw ("TypeScript report payload rejected: {0}" -f $message)
-    } catch {
-        throw
-    } finally {
-        Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue
-    }
+    # Invoke-TsBridge itself never throws (it returns $null on any transport
+    # failure), but this call site's contract predates the bridge and always
+    # threw once the TS path was engaged - only a missing/disabled dispatcher
+    # falls back to $null. Preserve that by re-raising here.
+    $resp = Invoke-TsBridge -Op "result.report-payload" -Payload $payloadObject -Depth 20
+    if ($null -eq $resp) { throw 'TypeScript report payload builder returned no response.' }
+    if ($resp.ok -and $null -ne $resp.result) { return $resp.result }
+    $message = if ($resp.error) { [string]$resp.error } else { 'unknown TypeScript report payload error' }
+    throw ("TypeScript report payload rejected: {0}" -f $message)
 }
 
 function Compress-ReportTelemetry {

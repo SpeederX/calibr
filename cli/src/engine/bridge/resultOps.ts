@@ -1,6 +1,11 @@
-import { readFile } from "node:fs/promises";
+// result.* ops <- absorbed from the former resultCoreCli.ts wrapper (its
+// internal ResultCoreAction dispatcher was the pattern this whole bridge
+// generalizes - see the plan). This module owns the action-dispatch logic;
+// it is not the wrapped module itself (resultCore.ts / winnerPolicy.ts stay
+// untouched) but the thin-wrapper logic that used to live only in the CLI
+// entrypoint. Every op here is a mechanical action = "<name>" shim over
+// handleResultCorePayload, which is unchanged from the former CLI wrapper.
 import { totalmem } from "node:os";
-import { pathToFileURL } from "node:url";
 import {
   aggregateBenchResult,
   buildReportRows,
@@ -9,7 +14,7 @@ import {
   getFailureReason,
   runStats,
   validateGuidedLayer2PolicyInputAgainstRows,
-} from "./resultCore.js";
+} from "../results/resultCore.js";
 import {
   EVAL_FLOOR_PROFILES,
   evaluateGuidedLayer2Policy,
@@ -20,7 +25,8 @@ import {
   type GuidedWinnerCategory,
   type GuidedWinnerPolicyInput,
   type WinnerPolicyResult,
-} from "./winnerPolicy.js";
+} from "../results/winnerPolicy.js";
+import { BridgePayloadError, type OpHandler } from "./contract.js";
 
 export type ResultCoreAction = "aggregate" | "finalize-run" | "derive" | "failure" | "run-stats"
   | "report-fields" | "report-payload" | "guided-winner-policy" | "guided-layer2-policy";
@@ -297,25 +303,6 @@ export function compactReportV2Policy(policy: Record<string, unknown>): Record<s
   return compactReportV2Value(policy) as Record<string, unknown>;
 }
 
-function readStdin(): Promise<string> {
-  return new Promise((resolve) => {
-    let data = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk) => { data += chunk; });
-    process.stdin.on("end", () => resolve(data));
-    process.stdin.on("error", () => resolve(data));
-  });
-}
-
-async function readPayload(): Promise<string> {
-  const argv = process.argv.slice(2);
-  const jsonIdx = argv.indexOf("--json");
-  const jsonFileIdx = argv.indexOf("--json-file");
-  if (jsonIdx >= 0) return argv[jsonIdx + 1] ?? "";
-  if (jsonFileIdx >= 0) return readFile(argv[jsonFileIdx + 1] ?? "", "utf8");
-  return readStdin();
-}
-
 export function handleResultCorePayload(payload: ResultCorePayload): Record<string, unknown> {
   if (payload.action === "aggregate") {
     if (!payload.item || !payload.cfg || !Array.isArray(payload.runs)) {
@@ -438,30 +425,31 @@ export function handleResultCorePayload(payload: ResultCorePayload): Record<stri
   return failure(`unknown action: ${String(payload.action)}`);
 }
 
-async function main(): Promise<void> {
-  let raw = "";
-  try {
-    raw = await readPayload();
-  } catch (error) {
-    process.stdout.write(JSON.stringify(failure(`could not read payload: ${error instanceof Error ? error.message : String(error)}`)) + "\n");
-    return;
-  }
-
-  let payload: ResultCorePayload;
-  try {
-    payload = JSON.parse(raw) as ResultCorePayload;
-  } catch {
-    process.stdout.write(JSON.stringify(failure("invalid payload json")) + "\n");
-    return;
-  }
-
-  try {
-    process.stdout.write(JSON.stringify(handleResultCorePayload(payload)) + "\n");
-  } catch (error) {
-    process.stdout.write(JSON.stringify(failure(error instanceof Error ? error.message : String(error))) + "\n");
-  }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  void main();
+// Bridge op registry entries: the "result.<action>" op name carries the
+// action that used to be a required field of the CLI payload. The call site
+// now sends only the action-specific fields; the action itself comes from
+// the op name.
+function resultOp(action: ResultCoreAction): OpHandler {
+  return (payload: unknown) => {
+    if (!isRecord(payload)) {
+      throw new BridgePayloadError(`result.${action} requires an object payload`);
+    }
+    return handleResultCorePayload({ ...payload, action } as ResultCorePayload);
+  };
 }
+
+export const resultOpsRegistry: Record<string, OpHandler> = {
+  "result.aggregate": resultOp("aggregate"),
+  "result.finalize-run": resultOp("finalize-run"),
+  "result.derive": resultOp("derive"),
+  "result.failure": resultOp("failure"),
+  "result.run-stats": resultOp("run-stats"),
+  "result.report-fields": resultOp("report-fields"),
+  "result.report-payload": resultOp("report-payload"),
+  "result.guided-winner-policy": resultOp("guided-winner-policy"),
+  "result.guided-layer2-policy": resultOp("guided-layer2-policy"),
+};
