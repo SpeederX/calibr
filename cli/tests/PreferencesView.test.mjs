@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 test("preferences view exposes the VRAM warning preference", async () => {
   const dir = mkdtempSync(join(tmpdir(), "calibr-preferences-"));
@@ -18,7 +19,10 @@ test("preferences view exposes the VRAM warning preference", async () => {
       React.createElement(PreferencesView, { onExit: () => {} })
     );
     await tick();
-    const frame = lastFrame();
+    // Labels and their values render as separate <Text color="gray"> spans,
+    // so Ink puts an SGR escape between e.g. "planning: " and the value.
+    // Match against the ANSI-stripped frame rather than raw styled output.
+    const frame = stripAnsi(lastFrame());
     assert.match(frame, /preferences/);
     assert.match(frame, /saved defaults/);
     assert.match(frame, /vram usage warning/);

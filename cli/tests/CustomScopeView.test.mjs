@@ -6,6 +6,7 @@ import { render } from "ink-testing-library";
 import { CustomScopeView } from "../dist/guidedRun/CustomScopeView.js";
 
 const tick = (ms = 30) => new Promise(r => setTimeout(r, ms));
+const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 test("renders models, the context-size set and the submit row", async () => {
   const { lastFrame, unmount } = render(
@@ -82,7 +83,10 @@ test("'/' enters search mode and live-narrows the catalog", async () => {
   await tick(20);
   stdin.write("q"); stdin.write("w"); stdin.write("e"); stdin.write("n"); // "qwen"
   await tick(40);
-  const f = lastFrame();
+  // The typed query renders in its own <Text color="cyan"> span, so an SGR
+  // reset/color-change escape sits between "search: " and the query text.
+  // Strip ANSI before matching instead of asserting on raw styled output.
+  const f = stripAnsi(lastFrame());
   assert.match(f, /search: qwen/);
   assert.match(f, /match/);     // shows "<n>/<total> match"
   unmount();

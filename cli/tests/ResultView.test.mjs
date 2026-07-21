@@ -5,6 +5,7 @@ import { render } from "ink-testing-library";
 import { Layer2PolicySummary, policySummary } from "../dist/resultMenu/ResultView.js";
 
 const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 function candidate(runConfigId, model, variant, modelPath) {
   return {
@@ -119,7 +120,11 @@ test("Layer 2 results summarize exact winners, alternatives, and no-winner class
 
   const view = render(React.createElement(Layer2PolicySummary, { decision }));
   await tick();
-  const frame = view.lastFrame();
+  // Each row bolds only the capability-class name (<Text bold>{capabilityClass}</Text>
+  // | rest of the line), so Ink emits an SGR reset between the class name and
+  // " | winner: ...". Match against the ANSI-stripped frame instead of raw
+  // styled output.
+  const frame = stripAnsi(view.lastFrame());
   assert.match(frame, /best-balanced models by capability class/);
   assert.match(frame, /medium \| winner: shared-model \| variant Q8_0/);
   assert.match(frame, /large \| alternatives \(2\) \| measured trade-off; no single model dominates/);

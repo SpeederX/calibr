@@ -19,6 +19,7 @@ writeFileSync(process.env.CALIBR_CONFIG, JSON.stringify({
 const { GuidedRunView } = await import("../dist/guidedRun/GuidedRunView.js");
 
 const tick = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
+const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 test("local Compare scope applies exact files and restores them when reopened", async () => {
   const modelDir = mkdtempSync(join(tmpdir(), "calibr models, local-"));
@@ -89,10 +90,13 @@ test("local Compare scope applies exact files and restores them when reopened", 
     await press("\r"); // Alpha
     await press("\x1B[B");
     await press("\r"); // Beta
-    for (let index = 0; index < 20 && !/^> > apply selected/m.test(lastFrame()); index += 1) {
+    // The cursor row is <Text inverse color="cyan"|"green">, so Ink emits the
+    // SGR escape before the "> >" text it styles. Strip ANSI so the ^ anchor
+    // lines up with the literal row text instead of the leading escape.
+    for (let index = 0; index < 20 && !/^> > apply selected/m.test(stripAnsi(lastFrame())); index += 1) {
       await press("\x1B[B");
     }
-    assert.match(lastFrame(), /^> > apply selected/m);
+    assert.match(stripAnsi(lastFrame()), /^> > apply selected/m);
     await press("\r"); // apply
 
     assert.match(lastFrame(), /scope:\s+custom selection - 2 local files/);
