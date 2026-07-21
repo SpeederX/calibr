@@ -799,6 +799,34 @@ function constraintPassed(observed: number, constraint: GuidedAbsoluteResourceCo
   return observed === expected;
 }
 
+// Per-category eligibility switches used by evaluateGuidedWinnerCandidate.
+// Table-driven because each is a single boolean read at one call site; the
+// category's actual ranking/aggregation behavior (below) stays branched where
+// the three categories are not just different flags but different algorithms.
+interface CategoryEligibilityRules {
+  requiresCapabilityMetadata: boolean;
+  requiresKnownKvProfile: boolean;
+  requiresBalancedEvidence: boolean;
+}
+
+const CATEGORY_ELIGIBILITY_RULES: Readonly<Record<GuidedWinnerCategory, CategoryEligibilityRules>> = {
+  "fastest-usable-eval": {
+    requiresCapabilityMetadata: false,
+    requiresKnownKvProfile: false,
+    requiresBalancedEvidence: false,
+  },
+  "right-sized": {
+    requiresCapabilityMetadata: true,
+    requiresKnownKvProfile: true,
+    requiresBalancedEvidence: false,
+  },
+  "best-balanced-config": {
+    requiresCapabilityMetadata: false,
+    requiresKnownKvProfile: true,
+    requiresBalancedEvidence: true,
+  },
+};
+
 export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
   candidate: GuidedWinnerCandidate<T>,
   constraints: GuidedWinnerConstraints,
@@ -823,7 +851,7 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
   if (!nonEmpty(candidate.model)) reasons.add("model_missing");
   const capabilityTotalParams = optionalFiniteNumber(candidate.capabilityTotalParams);
   const capabilitySource = nonEmpty(candidate.capabilitySource);
-  if (category === "right-sized") {
+  if (CATEGORY_ELIGIBILITY_RULES[category].requiresCapabilityMetadata) {
     if (capabilityTotalParams === null || capabilityTotalParams <= 0) reasons.add("capability_total_missing");
     if (!capabilitySource) reasons.add("capability_provenance_missing");
     else if (capabilitySource !== "gguf-tensor-shapes") reasons.add("capability_provenance_invalid");
@@ -882,7 +910,7 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
   const rankingEvalTps = rankingWorkload?.status === "observed" ? rankingWorkload.evalTps : null;
   if (rankingEvalTps === null) reasons.add("ranking_workload_unavailable");
   const kv = guidedKvProfile(rankingWorkload?.result ?? baseline);
-  if ((category === "right-sized" || category === "best-balanced-config") && kv.profile === "unknown") {
+  if (CATEGORY_ELIGIBILITY_RULES[category].requiresKnownKvProfile && kv.profile === "unknown") {
     reasons.add("kv_profile_unknown");
   }
   addResultEvidence(evidence, baseline, "baseline");
@@ -911,10 +939,10 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
     }
   }
 
-  const balancedObservation = category === "best-balanced-config"
+  const balancedObservation = CATEGORY_ELIGIBILITY_RULES[category].requiresBalancedEvidence
     ? balancedAxesForWorkload(rankingWorkload)
     : { axes: null, missing: [] as GuidedBalancedAxisId[] };
-  if (category === "best-balanced-config" && reasons.size === 0) {
+  if (CATEGORY_ELIGIBILITY_RULES[category].requiresBalancedEvidence && reasons.size === 0) {
     for (const axis of balancedObservation.missing) reasons.add(`balanced_metric_missing:${axis}`);
     if (balancedObservation.missing.length === 0
       && !balancedTargetMatchesBaseline(candidate, rankingWorkload?.result ?? null)) {
@@ -1480,6 +1508,22 @@ function rightSizedOrder<T extends WinnerPolicyResult>(
   return 0;
 }
 
+// Table-driven: both arms are a single comparator swap. equivalentTopCandidates
+// (below) stays branched on purpose -- its two arms are different tie-break
+// algorithms (single-axis equality vs. capability+model+kv+eval), not just a
+// different comparator value, so a lookup table would only relocate the branch.
+interface CategoryOrderFn {
+  <T extends WinnerPolicyResult>(
+    left: GuidedWinnerCandidateDecision<T>,
+    right: GuidedWinnerCandidateDecision<T>,
+  ): number;
+}
+
+const CATEGORY_ORDER: Readonly<Record<"fastest-usable-eval" | "right-sized", CategoryOrderFn>> = {
+  "fastest-usable-eval": fastestUsableOrder,
+  "right-sized": rightSizedOrder,
+};
+
 function equivalentTopCandidates<T extends WinnerPolicyResult>(
   category: Exclude<GuidedWinnerCategory, "best-balanced-config">,
   left: GuidedWinnerCandidateDecision<T>,
@@ -1588,7 +1632,7 @@ export function evaluateGuidedWinnerPolicy<T extends WinnerPolicyResult>(
     };
   }
 
-  const order = input.category === "fastest-usable-eval" ? fastestUsableOrder : rightSizedOrder;
+  const order = CATEGORY_ORDER[input.category];
   const eligible = candidates.filter((candidate) => candidate.eligible).sort(order);
   if (eligible.length === 0) {
     return { ...base(), status: "no-winner", reason: "no_eligible_candidate", winner: null };
@@ -1623,4 +1667,129 @@ export function rowRole(result: WinnerPolicyResult): "candidate" | "raw_control"
 
 export function isWinnerEligible(result: WinnerPolicyResult): boolean {
   return rowRole(result) === "candidate";
+}
+
+// Declarative category registry (methodology/report/proposed/category-objective-
+// constraint-baseline.md): "category = objective + constraints + baseline for
+// claim". Every guided winner category must be defined by all five fields below
+// before it can carry a product claim. This registry is metadata only -- it
+// documents the behavior implemented above, it does not drive it. Field names
+// match the methodology record verbatim (snake_case) so report/CLI rendering
+// can quote this object without re-deriving or renaming anything.
+export type DescribableWinnerCategory = GuidedWinnerCategory | "best-balanced-model";
+
+export interface CategoryDefinition {
+  /** What the category ranks candidates by. */
+  objective_metric: string;
+  /** The eligible set: what a candidate must satisfy before it can be ranked. */
+  eligibility_constraints: readonly string[];
+  /** What the winner is claimed against, and why that comparison is fair. */
+  baseline_role: string;
+  /** What must hold for the policy to emit a winner rather than a tie/gap. */
+  claim_gate: string;
+  /** What this category deliberately ignores or accepts as a limitation. */
+  known_tradeoffs: string;
+}
+
+export const CATEGORY_DEFINITIONS: Readonly<Record<DescribableWinnerCategory, CategoryDefinition>> = {
+  "fastest-usable-eval": {
+    objective_metric: "Maximize measured target-workload eval throughput (tokens/s) on the "
+      + "ranking workload; capability class and every balanced-resource axis are ignored.",
+    eligibility_constraints: [
+      "row role must be \"candidate\" (raw_control, fair_control, and diagnostic rows are excluded)",
+      "baseline and every required workload must be observed (not missing/failed/invalid) and "
+        + "meet the selected eval-floor profile",
+      "observed context and parallelism must match the explicit constraint values on baseline and "
+        + "every required-workload row",
+      "a q4 KV placement is eligible only with verified same-target rescue evidence",
+    ],
+    baseline_role: "Baseline is the candidate's own recorded baseline row (rowRole === \"candidate\"); "
+      + "it is never compared against an untargeted raw or fair control.",
+    claim_gate: "Ties break only on exact equality of ranking eval tokens/s (ambiguous_top_candidates "
+      + "when two candidates match exactly). The 5%-floor claim-noise gate is a separate, later step "
+      + "applied at report claim-wording time, not by this policy.",
+    known_tradeoffs: "Ignores capability class entirely, so a much smaller model with a faster "
+      + "measured target eval can outrank a larger one -- the objective+constraints+baseline rule "
+      + "exists to make that tradeoff explicit rather than hide it behind a single \"fastest\" claim.",
+  },
+  "right-sized": {
+    objective_metric: "Maximize capability first, using verified total GGUF parameters (including "
+      + "MoE weight); within the same model only, then prefer the better KV profile and finally the "
+      + "higher measured target eval.",
+    eligibility_constraints: [
+      "everything fastest-usable-eval requires (row role, workload/baseline observation and eval "
+        + "floor, context/parallelism match, verified q4 rescue)",
+      "capability metadata must be present with provenance exactly \"gguf-tensor-shapes\" (never a "
+        + "parameter count parsed from the model name)",
+      "the ranking/baseline KV placement must resolve to a known profile (f16/bf16, q8, or verified "
+        + "q4-rescue) -- kv_profile_unknown is ineligible",
+    ],
+    baseline_role: "Same as fastest-usable-eval: baseline must be the candidate's own recorded, "
+      + "valid baseline row, never an untargeted control.",
+    claim_gate: "Cross-model ties on exactly equal total parameters always return "
+      + "ambiguous_top_candidates. KV-profile and eval tie-breaks apply only between two placements "
+      + "of the same model.",
+    known_tradeoffs: "Never falls back to a name-parsed parameter count. Ignores eval margin and "
+      + "every balanced-resource axis (VRAM/RAM/shared) across different models, so a heavier or "
+      + "slower configuration of a bigger model still outranks a lighter, faster smaller one.",
+  },
+  "best-balanced-config": {
+    objective_metric: "Build an exact Pareto frontier over five observed target-row axes: maximize "
+      + "eval tokens/s; minimize preparation time (server_prefill_ms or kv_fill_ms); minimize "
+      + "attributable VRAM; minimize ram_used_peak_mib; minimize the shared-allocation class. No "
+      + "weights, percentage tolerance, epsilon, or headroom veto.",
+    eligibility_constraints: [
+      "everything right-sized requires except capability metadata (target eligibility, eval floor, "
+        + "context/parallelism, KV profile resolved, verified q4 rescue)",
+      "all five balanced axes must be observed on the ranking workload row "
+        + "(balanced_metric_missing:<axis> otherwise)",
+      "baseline and target must share model path, KV identity, GPU-layer setting, and n-cpu-moe "
+        + "setting (balanced_target_identity_mismatch otherwise)",
+      "the compared set must be a single model and a single target scope (balanced_model_mismatch / "
+        + "balanced_target_identity_mismatch at the policy level)",
+    ],
+    baseline_role: "Strict fair-baseline rule: same present model path, KV identity, GPU-layer, and "
+      + "n-cpu-moe setting between baseline and target -- an untargeted or mismatched control cannot "
+      + "anchor a balanced comparison.",
+    claim_gate: "Exactly one non-dominated candidate produces winner_selected. Two or more "
+      + "non-dominated alternatives return no-winner / ambiguous_balanced_tradeoff and stay visible "
+      + "with their pairwise tradeoffs. Dominance is no-worse-on-every-axis-and-better-on-one, never "
+      + "headroom or an epsilon band.",
+    known_tradeoffs: "Conservative by design: any pair that trades one axis for another (faster but "
+      + "more VRAM, say) stays an unresolved tie rather than being collapsed by a hidden weighting, "
+      + "at the cost of fewer single-winner recommendations.",
+  },
+  "best-balanced-model": {
+    objective_metric: "Within each observed capability class, union every exact model's own "
+      + "best-balanced-config frontier and re-apply the same Pareto rule; a class wins only when the "
+      + "surviving frontier belongs to a single model. Capability totals never rank models inside "
+      + "the class.",
+    eligibility_constraints: [
+      "exact model identity must be verifiable (agreeing path/variant/model label across baseline "
+        + "and workload rows) and capability metadata must be internally consistent",
+      "every model in the class must independently satisfy best-balanced-config candidate coverage "
+        + "and balanced evidence",
+      "primary and target KV identities must be a single, agreed value across the whole class "
+        + "(target_identity_mismatch otherwise)",
+      "capability class must resolve (not \"unknown\"); an eligible f16/bf16 or q8 point in the "
+        + "class suppresses q4-rescue points",
+    ],
+    baseline_role: "Same strict per-candidate baseline/target identity rule as best-balanced-config, "
+      + "evaluated inside each model group before the cross-model union.",
+    claim_gate: "winner_model_selected only when every point left after cross-model Pareto reduction "
+      + "traces back to one exact model; otherwise ambiguous_model_tradeoff keeps the measured "
+      + "alternatives visible with no class launcher.",
+    known_tradeoffs: "Deliberately spans multiple deep benchmark sessions and emits no global winner "
+      + "or launcher across capability classes in V1; an optional class filter narrows which groups "
+      + "are shown but never changes the grouping itself.",
+  },
+};
+
+/**
+ * Look up a category's objective/constraints/baseline/claim-gate/tradeoffs
+ * metadata. Exposed so report V2 and the CLI can render this text without
+ * re-deriving it; no UI consumes it yet.
+ */
+export function describeCategory(category: DescribableWinnerCategory): CategoryDefinition {
+  return CATEGORY_DEFINITIONS[category];
 }
