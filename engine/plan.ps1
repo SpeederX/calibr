@@ -9,27 +9,20 @@ function Get-SweepKind {
     return Get-FallbackSweepKind -Meta $meta -Config $cfg
 }
 
-function Resolve-TsLlamaCompatibilityScript {
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\bench\llamaCompatibilityCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\bench\llamaCompatibilityCli.js")
-    )
-    return @($candidates | Where-Object { Test-Path $_ } | Select-Object -First 1)[0]
-}
-
 function Get-LlamaArgumentCapabilities {
+    # Routed through the shared PS<->Node bridge (engine/bridge.ps1). There
+    # was never a kill-switch for this probe; none is added here. Invoke-
+    # TsBridge never throws, so a failed/unavailable dispatcher build is
+    # reported the same way an exception used to be: a DarkYellow warning
+    # and $null (the caller already tolerates a missing capabilities probe).
     param($Config)
     if (-not $Config.llama_server_exe -or -not (Test-Path $Config.llama_server_exe)) { return $null }
-    $scriptPath = Resolve-TsLlamaCompatibilityScript
-    if (-not $scriptPath) { return $null }
-    try {
-        $json = & node $scriptPath $Config.llama_server_exe
-        if (-not $json) { return $null }
-        return ($json | ConvertFrom-Json)
-    } catch {
-        Write-Host ("  llama.cpp compatibility inspection failed: {0}" -f $_.Exception.Message) -ForegroundColor DarkYellow
+    $result = Invoke-TsBridge -Op "llama.compatibility" -Payload @{ executable = $Config.llama_server_exe }
+    if ($null -eq $result) {
+        Write-Host "  llama.cpp compatibility inspection failed" -ForegroundColor DarkYellow
         return $null
     }
+    return $result
 }
 
 function Test-LlamaArgumentOption {

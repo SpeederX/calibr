@@ -206,66 +206,36 @@ function Get-ModelMetadata {
     }
 }
 
-function Resolve-TsGgufMetadataScript {
-    if ($env:CALIBR_TS_GGUF_METADATA -eq '0') { return "" }
-    if ($env:CALIBR_TS_GGUF_METADATA_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_GGUF_METADATA_SCRIPT)) {
-        return $env:CALIBR_TS_GGUF_METADATA_SCRIPT
-    }
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\discover\ggufMetadataCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\discover\ggufMetadataCli.js")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
-    }
-    return ""
-}
-
 function Read-TsGgufHeader {
-    # Single-file GGUF header via the Node reader (@huggingface/gguf). Throws if
-    # the build is missing - no PowerShell fallback.
+    # Single-file GGUF header via the Node reader (@huggingface/gguf), through
+    # the shared PS<->Node bridge (engine/bridge.ps1). Throws if the dispatcher
+    # build is missing or the opt-out is set - no PowerShell fallback.
     param([string]$Path)
-    $reader = Resolve-TsGgufMetadataScript
-    if (-not $reader) {
-        throw "Node GGUF reader build not found. Run 'npm run build' in cli/ (expected dist/engine/discover/ggufMetadataCli.js)."
+    if ($env:CALIBR_TS_GGUF_METADATA -eq '0' -or -not (Resolve-CalibrTsDispatcher)) {
+        throw "Node GGUF reader build not found. Run 'npm run build' in cli/ (expected dist/engine/bridge/dispatcherCli.js)."
     }
-    $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
-    $out = & $node $reader --path $Path 2>&1
-    $json = @($out | Where-Object { $_ -and $_.ToString().TrimStart().StartsWith('{') } | Select-Object -Last 1)
-    if ($json.Count -eq 0) { throw "Node GGUF reader produced no result for $Path" }
-    return ConvertTo-Hashtable -obj ($json[0] | ConvertFrom-Json)
+    $result = Invoke-TsBridge -Op "gguf.metadata" -Payload @{ path = $Path }
+    if ($null -eq $result) { throw "Node GGUF reader produced no result for $Path" }
+    return ConvertTo-Hashtable -obj $result
 }
 
 function Set-GgufHeaderCacheFromPaths {
-    # Batch-read every header in one Node call and cache it by path so
+    # Batch-read every header in one bridge call and cache it by path so
     # Get-GgufHeaderMetadata becomes a lookup (no per-file spawn) during discover.
     param([string[]]$Paths)
     if ($null -eq $script:GgufHeaderCache) { $script:GgufHeaderCache = @{} }
     if (-not $Paths -or $Paths.Count -eq 0) { return }
-    $reader = Resolve-TsGgufMetadataScript
-    if (-not $reader) {
-        throw "Node GGUF reader build not found. Run 'npm run build' in cli/ (expected dist/engine/discover/ggufMetadataCli.js)."
+    if ($env:CALIBR_TS_GGUF_METADATA -eq '0' -or -not (Resolve-CalibrTsDispatcher)) {
+        throw "Node GGUF reader build not found. Run 'npm run build' in cli/ (expected dist/engine/bridge/dispatcherCli.js)."
     }
-    $payloadPath = Join-Path $script:CALIBR_DATA_DIR ("gguf-paths-{0}.json" -f [guid]::NewGuid().ToString('N'))
-    $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
-    try {
-        # Use an object wrapper instead of a bare array: Windows PowerShell 5.1
-        # serializes a single-element array as a scalar string, which would make
-        # the Node side iterate characters instead of paths. The CLI accepts both
-        # the wrapped shape and the historical bare array for compatibility.
-        [System.IO.File]::WriteAllText(
-            $payloadPath,
-            (ConvertTo-Json -InputObject @{ paths = @($Paths) } -Depth 3),
-            (New-Object System.Text.UTF8Encoding($false))
-        )
-        $out = & $node $reader --paths-file $payloadPath 2>&1
-        $json = @($out | Where-Object { $_ -and $_.ToString().TrimStart().StartsWith('{') } | Select-Object -Last 1)
-        if ($json.Count -eq 0) { throw "Node GGUF batch reader produced no result" }
-        $map = ConvertTo-Hashtable -obj ($json[0] | ConvertFrom-Json)
-        foreach ($key in @($map.Keys)) { $script:GgufHeaderCache[$key] = $map[$key] }
-    } finally {
-        Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue
-    }
+    # The bridge envelope always wraps payload in a named object property, so
+    # PowerShell 5.1's single-element-array-collapses-to-scalar ConvertTo-Json
+    # quirk (which historically forced an object-wrapper workaround here)
+    # cannot occur regardless of how many paths are in $Paths.
+    $result = Invoke-TsBridge -Op "gguf.metadata" -Payload @{ paths = @($Paths) }
+    if ($null -eq $result) { throw "Node GGUF batch reader produced no result" }
+    $map = ConvertTo-Hashtable -obj $result
+    foreach ($key in @($map.Keys)) { $script:GgufHeaderCache[$key] = $map[$key] }
 }
 
 function Get-GgufHeaderMetadata {

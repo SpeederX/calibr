@@ -315,27 +315,9 @@ Describe "Dynamic vanilla-anchored bench planning" {
 }
 
 Describe "Resolve-TsBenchRunnerScript" {
-    It "finds the local cli/dist runner for standalone repo runs" {
-        $oldRoot = $script:CALIBR_ROOT
-        $oldFlag = $env:CALIBR_TS_BENCH
-        $oldScript = $env:CALIBR_TS_BENCH_SCRIPT
-        $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) "calibr-ts-runner-test-$([Guid]::NewGuid().ToString('N'))"
-        $runner = Join-Path $tmpRoot "cli\dist\engine\bench\benchRunnerCli.js"
-        New-Item -ItemType Directory -Path (Split-Path $runner -Parent) -Force | Out-Null
-        Set-Content -LiteralPath $runner -Value "stub" -Encoding UTF8
-        try {
-            $script:CALIBR_ROOT = $tmpRoot
-            $env:CALIBR_TS_BENCH = $null
-            $env:CALIBR_TS_BENCH_SCRIPT = $null
-            Assert-Equal $runner (Resolve-TsBenchRunnerScript)
-        } finally {
-            $script:CALIBR_ROOT = $oldRoot
-            $env:CALIBR_TS_BENCH = $oldFlag
-            $env:CALIBR_TS_BENCH_SCRIPT = $oldScript
-            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
+    # Path resolution itself is now Resolve-CalibrTsDispatcher's job (see
+    # tests/unit/bridge.Tests.ps1); this function's remaining, still-tested
+    # contract is just the CALIBR_TS_BENCH opt-out.
     It "honors CALIBR_TS_BENCH=0 as an opt-out" {
         $oldFlag = $env:CALIBR_TS_BENCH
         try {
@@ -364,40 +346,25 @@ Describe "TypeScript repeated-run coordinator" {
     It "owns the N-run path on CUDA and preserves the PowerShell fallback" {
         Assert-True ($benchSource -match 'function Resolve-TsBenchCoordinatorScript') "coordinator resolver missing"
         Assert-True ($benchSource -match 'function Invoke-TsBenchCoordinator') "coordinator launcher missing"
-        Assert-True ($benchSource -match 'benchCoordinatorCli\.js') "coordinator entrypoint missing"
+        Assert-True ($benchSource -match 'Start-TsBridgeProcess -Op "bench\.coordinate"') "coordinator bridge op missing"
         Assert-True ($benchSource -match "gpu_backend_hint -ne 'cuda'") "non-CUDA fallback gate missing"
         Assert-True ($benchSource -match '\$coordinated = Invoke-TsBenchCoordinator') "coordinator should run before PowerShell loop"
         Assert-True ($benchSource -match 'for \(\$i = 0; \$i -lt \$N; \$i\+\+\)') "PowerShell fallback loop should remain"
     }
 }
 
-Describe "Resolve-TsResultCoreScript" {
-    It "finds the local cli/dist result-core runner for standalone repo runs" {
-        $oldRoot = $script:CALIBR_ROOT
-        $oldFlag = $env:CALIBR_TS_RESULT_CORE
-        $oldScript = $env:CALIBR_TS_RESULT_CORE_SCRIPT
-        $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) "calibr-ts-result-core-test-$([Guid]::NewGuid().ToString('N'))"
-        $runner = Join-Path $tmpRoot "cli\dist\engine\results\resultCoreCli.js"
-        New-Item -ItemType Directory -Path (Split-Path $runner -Parent) -Force | Out-Null
-        Set-Content -LiteralPath $runner -Value "stub" -Encoding UTF8
-        try {
-            $script:CALIBR_ROOT = $tmpRoot
-            $env:CALIBR_TS_RESULT_CORE = $null
-            $env:CALIBR_TS_RESULT_CORE_SCRIPT = $null
-            Assert-Equal $runner (Resolve-TsResultCoreScript)
-        } finally {
-            $script:CALIBR_ROOT = $oldRoot
-            $env:CALIBR_TS_RESULT_CORE = $oldFlag
-            $env:CALIBR_TS_RESULT_CORE_SCRIPT = $oldScript
-            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
+Describe "TypeScript result-core bridge calls" {
+    # Path resolution itself (env override -> cli/dist -> sibling dist) is
+    # now Resolve-CalibrTsDispatcher's job and is covered by
+    # tests/unit/bridge.Tests.ps1. These functions only need to prove they
+    # (a) still honor their own area kill-switch and (b) still delegate to
+    # the bridge under the "result.<action>" op names the dispatcher expects.
     It "honors CALIBR_TS_RESULT_CORE=0 as an opt-out" {
         $oldFlag = $env:CALIBR_TS_RESULT_CORE
         try {
             $env:CALIBR_TS_RESULT_CORE = "0"
-            Assert-Equal "" (Resolve-TsResultCoreScript)
+            Assert-Equal $null (Invoke-TsAggregateBenchResult -item $null -cfg $null -runs $null)
+            Assert-Equal $null (Invoke-TsFinalizeBenchRun -run $null -stderr "" -cfg $null)
         } finally {
             $env:CALIBR_TS_RESULT_CORE = $oldFlag
         }
@@ -406,7 +373,7 @@ Describe "Resolve-TsResultCoreScript" {
     It "delegates stderr parsing and per-run finalization to TypeScript" {
         $benchSource = Get-Content (Join-Path $PSScriptRoot "..\..\engine\bench.ps1") -Raw
         Assert-True ($benchSource -match 'function Invoke-TsFinalizeBenchRun') "TS run finalizer launcher missing"
-        Assert-True ($benchSource -match 'action\s*=\s*"finalize-run"') "finalize-run action missing"
+        Assert-True ($benchSource -match 'Invoke-TsBridge -Op "result\.finalize-run"') "finalize-run bridge op missing"
         Assert-True ($benchSource -match '\$tsFinalizedRun = Invoke-TsFinalizeBenchRun') "run should be finalized through TypeScript"
         Assert-True ($benchSource -match 'if \(\$null -ne \$tsFinalizedRun\)') "PowerShell fallback should remain"
     }
@@ -416,33 +383,22 @@ Describe "Resolve-TsResultCoreScript" {
 Describe "TypeScript server lifecycle" {
     $benchSource = Get-Content (Join-Path $PSScriptRoot "..\..\engine\bench.ps1") -Raw
 
-    It "finds the local lifecycle runner and honors the opt-out" {
-        $oldRoot = $script:CALIBR_ROOT
+    It "honors the CALIBR_TS_LIFECYCLE opt-out" {
+        # Path resolution itself is now Resolve-CalibrTsDispatcher's job (see
+        # tests/unit/bridge.Tests.ps1).
         $oldFlag = $env:CALIBR_TS_LIFECYCLE
-        $oldScript = $env:CALIBR_TS_LIFECYCLE_SCRIPT
-        $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) "calibr-ts-lifecycle-test-$([Guid]::NewGuid().ToString('N'))"
-        $runner = Join-Path $tmpRoot "cli\dist\engine\bench\serverLifecycleCli.js"
-        New-Item -ItemType Directory -Path (Split-Path $runner -Parent) -Force | Out-Null
-        Set-Content -LiteralPath $runner -Value "stub" -Encoding UTF8
         try {
-            $script:CALIBR_ROOT = $tmpRoot
-            $env:CALIBR_TS_LIFECYCLE = $null
-            $env:CALIBR_TS_LIFECYCLE_SCRIPT = $null
-            Assert-Equal $runner (Resolve-TsServerLifecycleScript)
             $env:CALIBR_TS_LIFECYCLE = "0"
             Assert-Equal "" (Resolve-TsServerLifecycleScript)
         } finally {
-            $script:CALIBR_ROOT = $oldRoot
             $env:CALIBR_TS_LIFECYCLE = $oldFlag
-            $env:CALIBR_TS_LIFECYCLE_SCRIPT = $oldScript
-            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
     It "owns server start/readiness/stop while preserving the PowerShell fallback" {
         Assert-True ($benchSource -match 'function Start-TsServerLifecycle') "TS lifecycle launcher missing"
         Assert-True ($benchSource -match 'function Stop-TsServerLifecycle') "TS lifecycle stop missing"
-        Assert-True ($benchSource -match 'serverLifecycleCli\.js') "lifecycle entrypoint should be wired"
+        Assert-True ($benchSource -match 'Start-TsBridgeProcess -Op "server\.lifecycle"') "lifecycle bridge op missing"
         Assert-True ($benchSource -match '\$serverPid = \[int\]\$lifecycle\.server_pid') "real llama-server PID should be used"
         Assert-True ($benchSource -match 'Get-TsServerLifecycleStatus') "PowerShell adapter should consume lifecycle status"
         Assert-True ($benchSource -match '\$psi = New-Object System\.Diagnostics\.ProcessStartInfo') "direct PowerShell spawn fallback should remain"
@@ -458,7 +414,7 @@ Describe "Background bench polling" {
         Assert-True ($benchSource -match 'function Stop-BenchMetricPoller') "Stop-BenchMetricPoller missing"
         Assert-True ($benchSource -match 'function Resolve-TsMetricsPollerScript') "TS metrics poller resolver missing"
         Assert-True ($benchSource -match 'function Start-TsBenchMetricPoller') "TS metrics poller launcher missing"
-        Assert-True ($benchSource -match 'metricsPollerCli\.js') "TS metrics poller entrypoint should be wired"
+        Assert-True ($benchSource -match 'Start-TsBridgeProcess -Op "bench\.metrics-poll"') "TS metrics poller bridge op should be wired"
         Assert-True ($benchSource -match '\$tsPoller = Start-TsBenchMetricPoller') "Start-BenchMetricPoller should try TS first"
         Assert-True ($benchSource -match '\$inferencePoller = if \(-not \$MinimalPolling\)') "poller should honor -MinimalPolling"
         Assert-True ($benchSource -match 'finally \{\s*\$pollSamples = @\(Stop-BenchMetricPoller') "poller should stop in a finally block"

@@ -3,16 +3,13 @@
 # runs retain an explicit conservative fallback when the adapter is absent.
 
 function Resolve-TsOffloadCalibrationScript {
+    # Path resolution is now Resolve-CalibrTsDispatcher's job (shared bridge
+    # build); this function keeps its "$null when disabled or unavailable,
+    # otherwise a script path" contract so Invoke-TsOffloadCalibration and
+    # Invoke-CalibrationNodeProcess need no other change.
     if ($env:CALIBR_TS_OFFLOAD_CALIBRATION -eq '0') { return $null }
-    foreach ($candidate in @(
-        $env:CALIBR_TS_OFFLOAD_CALIBRATION_SCRIPT,
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\planning\offloadCalibrationCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\planning\offloadCalibrationCli.js")
-    )) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
-            return (Resolve-Path -LiteralPath $candidate).Path
-        }
-    }
+    $dispatcher = Resolve-CalibrTsDispatcher
+    if ($dispatcher) { return $dispatcher }
     return $null
 }
 
@@ -263,9 +260,15 @@ function Invoke-TsOffloadCalibration {
     $payloadPath = Join-Path $script:CALIBR_DATA_DIR ("offload-calibration-{0}.json" -f [guid]::NewGuid().ToString('N'))
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     try {
+        # Invoke-CalibrationNodeProcess only knows "run this script with this
+        # payload file"; it is not bridge-aware and needs no change, so the
+        # [planning-probe] stderr capture/filter/coloring it enables keeps
+        # working unchanged. Only the payload file's content (now a bridge
+        # envelope) and the response shape (now bridge-wrapped once) differ.
+        $envelope = [ordered]@{ bridge = 1; op = "planning.offload-calibration"; payload = $payload }
         [System.IO.File]::WriteAllText(
             $payloadPath,
-            ($payload | ConvertTo-Json -Depth 12),
+            ($envelope | ConvertTo-Json -Depth 12),
             (New-Object System.Text.UTF8Encoding($false))
         )
         $processResult = Invoke-CalibrationNodeProcess `
@@ -278,10 +281,19 @@ function Invoke-TsOffloadCalibration {
         $json = @($processResult.stdout | Where-Object {
             $_ -and $_.ToString().TrimStart().StartsWith('{')
         } | Select-Object -Last 1)
-        if (-not $json) {
+        $resp = if ($json) { $json | ConvertFrom-Json } else { $null }
+        if (-not $resp) {
             return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $($processResult.exit_code))" }
         }
-        return ConvertTo-Hashtable -obj ($json | ConvertFrom-Json)
+        if ($resp.bridge -eq 1) {
+            if ($resp.ok -and $null -ne $resp.result) { return ConvertTo-Hashtable -obj $resp.result }
+            return @{ calibrated = $false; mode = 'fallback'; reason = "adapter returned no result (exit $($processResult.exit_code))" }
+        }
+        # A SIGINT/SIGTERM/parent-death shutdown writes its own bare result
+        # directly (bypassing the bridge envelope, same as before there was
+        # one to bypass) so the specific interruption reason still comes
+        # through instead of collapsing to the generic fallback above.
+        return ConvertTo-Hashtable -obj $resp
     } catch {
         return @{ calibrated = $false; mode = 'fallback'; reason = $_.Exception.Message }
     } finally {

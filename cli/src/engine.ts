@@ -1274,24 +1274,22 @@ function buildEngineEnv(trace?: TraceContext): NodeJS.ProcessEnv {
     NO_COLOR: "1",
     CALIBR_DATA_DIR: CALIBR_DATA_DIR,
     CALIBR_TRACE_SESSION_ID,
-    // Default-on from the CLI: wire the compiled TS bench runner so
-    // engine/bench.ps1 can delegate chat/completions to it. Opt out with
+    // Default-on from the CLI: wire the compiled bridge dispatcher (one
+    // build, every op - see cli/src/engine/bridge/dispatcherCli.ts) so
+    // engine/*.ps1 modules can delegate to it. Opt out with
     // CALIBR_TS_BENCH=0. Standalone calibr.ps1 keeps using PowerShell unless
-    // these adapter-owned vars are provided.
+    // these adapter-owned vars are provided; Resolve-CalibrTsDispatcher
+    // (engine/bridge.ps1) also finds cli/dist next to a standalone repo
+    // checkout without needing CALIBR_TS_DISPATCHER at all.
     ...(process.env.CALIBR_TS_BENCH !== "0"
       ? {
           CALIBR_TS_BENCH: "1",
-          CALIBR_TS_BENCH_SCRIPT: join(__dirname, "benchRunnerCli.js"),
           CALIBR_TS_COORDINATOR: "1",
-          CALIBR_TS_COORDINATOR_SCRIPT: join(__dirname, "benchCoordinatorCli.js"),
           CALIBR_TS_RESULT_CORE: "1",
-          CALIBR_TS_RESULT_CORE_SCRIPT: join(__dirname, "resultCoreCli.js"),
           CALIBR_TS_LIFECYCLE: "1",
-          CALIBR_TS_LIFECYCLE_SCRIPT: join(__dirname, "serverLifecycleCli.js"),
           CALIBR_TS_OFFLOAD_CALIBRATION: "1",
-          CALIBR_TS_OFFLOAD_CALIBRATION_SCRIPT: join(__dirname, "offloadCalibrationCli.js"),
           CALIBR_TS_MOE_CALIBRATION: "1",
-          CALIBR_TS_MOE_CALIBRATION_SCRIPT: join(__dirname, "moeCalibrationCli.js"),
+          CALIBR_TS_DISPATCHER: join(__dirname, "engine", "bridge", "dispatcherCli.js"),
           CALIBR_NODE: process.execPath,
         }
       : {}),

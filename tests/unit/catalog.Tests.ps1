@@ -159,24 +159,16 @@ Describe "Download destination" {
 }
 
 Describe "Node download wiring" {
-    It "Resolve-TsModelDownloadScript finds the local cli/dist downloader" {
-        $oldRoot = $script:CALIBR_ROOT
+    # Path resolution itself is now Resolve-CalibrTsDispatcher's job (see
+    # tests/unit/bridge.Tests.ps1); this function's remaining, still-tested
+    # contract is just the CALIBR_TS_MODEL_DOWNLOAD opt-out.
+    It "honors CALIBR_TS_MODEL_DOWNLOAD=0 as an opt-out" {
         $oldFlag = $env:CALIBR_TS_MODEL_DOWNLOAD
-        $oldScript = $env:CALIBR_TS_MODEL_DOWNLOAD_SCRIPT
-        $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-dl-resolver-{0}" -f [guid]::NewGuid().ToString('N'))
-        $runner = Join-Path $tmpRoot "cli\dist\engine\catalog\modelDownloadCli.js"
-        New-Item -ItemType Directory -Path (Split-Path $runner -Parent) -Force | Out-Null
-        Set-Content -LiteralPath $runner -Value "stub" -Encoding UTF8
         try {
-            $script:CALIBR_ROOT = $tmpRoot
-            $env:CALIBR_TS_MODEL_DOWNLOAD = $null
-            $env:CALIBR_TS_MODEL_DOWNLOAD_SCRIPT = $null
-            Assert-Equal $runner (Resolve-TsModelDownloadScript)
+            $env:CALIBR_TS_MODEL_DOWNLOAD = "0"
+            Assert-Equal "" (Resolve-TsModelDownloadScript)
         } finally {
-            $script:CALIBR_ROOT = $oldRoot
             $env:CALIBR_TS_MODEL_DOWNLOAD = $oldFlag
-            $env:CALIBR_TS_MODEL_DOWNLOAD_SCRIPT = $oldScript
-            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 

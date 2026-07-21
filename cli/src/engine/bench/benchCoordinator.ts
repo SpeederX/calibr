@@ -6,7 +6,7 @@ import {
   runFromPayload,
   type BenchRunnerDeps,
   type BenchRunnerOutput,
-} from "./benchRunnerCli.js";
+} from "../bridge/benchOps.js";
 import { collectMetricSample, type MetricSample } from "./metricsPoller.js";
 import {
   aggregateBenchResult,

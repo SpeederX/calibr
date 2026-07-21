@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { runFromPayload } from "../dist/engine/bench/benchRunnerCli.js";
+import { runFromPayload } from "../dist/engine/bridge/benchOps.js";
 
 async function* streamParts(parts) {
   for (const part of parts) yield part;
@@ -243,24 +243,32 @@ test("runFromPayload fills KV then measures a cached-prefix stream", async () =>
   assert.ok(out.kv_fill_ms >= 0);
 });
 
-test("CLI entrypoint reads payload from --json-file as UTF-8 JSON", () => {
-  const dir = mkdtempSync(join(tmpdir(), "calibr-runner-json-"));
+test("dispatcher reads a bench.run payload from --json-file as UTF-8 JSON and delivers a domain failure, not a transport error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "calibr-dispatcher-bench-"));
   const payloadPath = join(dir, "payload.json");
   writeFileSync(payloadPath, JSON.stringify({
-    baseUrl: "http://127.0.0.1:1",
-    prompt: "ciao",
-    maxTokens: 1,
+    bridge: 1,
+    op: "bench.run",
+    payload: {
+      baseUrl: "http://127.0.0.1:1",
+      prompt: "ciao",
+      maxTokens: 1,
+    },
   }), "utf8");
 
   try {
-    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "bench", "benchRunnerCli.js"), "--json-file", payloadPath], {
+    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "bridge", "dispatcherCli.js"), "--json-file", payloadPath], {
       encoding: "utf8",
       timeout: 10000,
     });
+    // Domain failure (ok:false) still writes the envelope to stdout and
+    // exits 0 - exit 2 is reserved for the dispatcher failing before it can
+    // emit a response at all.
     assert.equal(proc.status, 0);
     const out = JSON.parse(proc.stdout.trim());
-    assert.equal(out.ok, false);
-    assert.notEqual(out.error, "invalid payload json");
+    assert.equal(out.ok, true);
+    assert.equal(out.result.ok, false);
+    assert.notEqual(out.result.error, "invalid payload json");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

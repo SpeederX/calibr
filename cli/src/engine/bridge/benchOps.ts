@@ -1,9 +1,11 @@
-// Node entrypoint for the complete HTTP benchmark sequence: optional warmup,
-// KV reset, then one measured streaming request. Its final server timings are
-// the official throughput source; the same request also provides latency and
-// per-token telemetry. PowerShell only wraps and maps the single JSON result.
-import { readFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
+// bench.run <- absorbed from the former benchRunnerCli.ts wrapper. Owns the
+// complete HTTP benchmark sequence: optional warmup, KV reset, then one
+// measured streaming request. Its final server timings are the official
+// throughput source; the same request also provides latency and per-token
+// telemetry. This module is a mechanical move of benchRunnerCli.ts's
+// exported logic (runFromPayload/requestFor/failure, unchanged) - only the
+// CLI entrypoint (argv/stdin reading, direct stdout write) was dropped in
+// favor of the bridge op wiring at the bottom of this file.
 import {
   buildChatCompletionRequest,
   eraseLlamaSlot,
@@ -13,12 +15,13 @@ import {
   type LlamaTimings,
   type RunNonStreamingChatCompletionOptions,
   type RunStreamingChatCompletionOptions,
-} from "./benchClient.js";
+} from "../bench/benchClient.js";
 import {
   prepareWorkloadPrompt,
   type WorkloadFetch,
   type WorkloadKind,
-} from "./workloadPrompt.js";
+} from "../bench/workloadPrompt.js";
+import type { OpHandler } from "./contract.js";
 
 export interface BenchRunnerPayload {
   baseUrl: string;
@@ -241,18 +244,6 @@ export async function runFromPayload(
   };
 }
 
-function readStdin(): Promise<string> {
-  return new Promise((resolve) => {
-    let data = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk) => {
-      data += chunk;
-    });
-    process.stdin.on("end", () => resolve(data));
-    process.stdin.on("error", () => resolve(data));
-  });
-}
-
 function failure(error: string): BenchRunnerOutput {
   return {
     ok: false,
@@ -285,57 +276,21 @@ function failure(error: string): BenchRunnerOutput {
   };
 }
 
-function argumentValue(argv: string[], name: string): string {
-  const index = argv.indexOf(name);
-  return index >= 0 ? (argv[index + 1] ?? "") : "";
-}
-
-async function readPayload(argv: string[]): Promise<string> {
-  const inlineJson = argumentValue(argv, "--json");
-  if (inlineJson) return inlineJson;
-
-  const jsonFile = argumentValue(argv, "--json-file");
-  if (jsonFile) return readFile(jsonFile, "utf8");
-
-  return readStdin();
-}
-
-function writeOutput(output: BenchRunnerOutput): void {
-  process.stdout.write(`${JSON.stringify(output)}\n`);
-}
-
-async function main(): Promise<void> {
-  let raw: string;
+// bench.run <- benchRunnerCli: the op returns the bare BenchRunnerOutput
+// (matching the old CLI's stdout shape exactly, no extra {ok,result}
+// nesting - same single-wrap contract as gguf.metadata). benchRunnerCli.ts's
+// main() never let a runFromPayload exception escape as a process failure;
+// it always converted it into a normal ok:false BenchRunnerOutput. Preserve
+// that here so a thrown error still becomes a delivered envelope, not an
+// "internal" bridge error.
+async function benchRunOp(payload: unknown): Promise<unknown> {
   try {
-    raw = await readPayload(process.argv.slice(2));
+    return await runFromPayload(payload as BenchRunnerPayload);
   } catch (error) {
-    writeOutput(failure(`could not read payload file: ${errorMessage(error)}`));
-    process.exitCode = 2;
-    return;
+    return failure(errorMessage(error));
   }
-
-  let payload: BenchRunnerPayload;
-  try {
-    payload = JSON.parse(raw) as BenchRunnerPayload;
-  } catch {
-    writeOutput(failure("invalid payload json"));
-    process.exitCode = 2;
-    return;
-  }
-
-  let output: BenchRunnerOutput;
-  try {
-    output = await runFromPayload(payload);
-  } catch (error) {
-    output = failure(errorMessage(error));
-  }
-
-  writeOutput(output);
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
-  void main();
-}
+export const benchOpsRegistry: Record<string, OpHandler> = {
+  "bench.run": benchRunOp,
+};
