@@ -39,6 +39,7 @@ import {
   ModelFolderInputView,
   ModelFolderSavedView,
 } from "./ModelFolderViews.js";
+import { ScopeSelectorView } from "./ScopeSelectorView.js";
 import {
   formatPickerModelMetadata,
   localPickerModelMetadata,
@@ -1234,6 +1235,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       || phase.kind === "modelFolderInput"
       || phase.kind === "modelFolderCreate"
       || phase.kind === "modelFolderSaved"
+      || phase.kind === "scopeSelector"
     ) return;
     if (phase.kind === "targetNumberInput") {
       if (key.escape) { setPhase({ kind: "form" }); return; }
@@ -1254,45 +1256,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       if (input && /^\d+$/.test(input)) {
         setTargetNumberDraft(value => (value + input).slice(0, 10));
         setPhase({ kind: "targetNumberInput", field: phase.field });
-      }
-      return;
-    }
-    if (phase.kind === "scopeSelector") {
-      const applyIdx = scopeSelectorChoices.length + 1;
-      const customIdx = scopeSelectorChoices.length;
-      const maxIdx = applyIdx + 1;
-      if (key.escape || input === "q") { setPhase({ kind: "form" }); return; }
-      if (key.upArrow || input === "k") {
-        setPhase({ ...phase, cursor: Math.max(0, phase.cursor - 1) });
-        return;
-      }
-      if (key.downArrow || input === "j") {
-        setPhase({ ...phase, cursor: Math.min(maxIdx, phase.cursor + 1) });
-        return;
-      }
-      if (key.return || input === " ") {
-        const idx = phase.cursor;
-        if (idx < scopeSelectorChoices.length) {
-          const picked = scopeSelectorChoices[idx]!;
-          const checked = new Set(phase.checked);
-          if (picked === "all") {
-            setPhase({ ...phase, checked: ["all"] });
-            return;
-          }
-          checked.delete("all");
-          checked.has(picked) ? checked.delete(picked) : checked.add(picked);
-          setPhase({ ...phase, checked: [...checked] });
-          return;
-        }
-        if (idx === customIdx) {
-          setPhase({ kind: "custom" });
-          return;
-        }
-        if (idx === applyIdx) {
-          applyScopeSelection(phase.checked);
-          return;
-        }
-        setPhase({ kind: "form" });
       }
       return;
     }
@@ -1517,45 +1480,18 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   }
 
   if (phase.kind === "scopeSelector") {
-    const customIdx = scopeSelectorChoices.length;
-    const applyIdx = customIdx + 1;
-    const backIdx = applyIdx + 1;
-    const checked = new Set(phase.checked);
     return (
-      <Box flexDirection="column">
-        <Text bold color="cyan">benchmark scope</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text dimColor>Pick one or more catalog tiers, or open the exact model picker.</Text>
-          <Text dimColor>Multi-tier scopes run as an explicit -CatalogId list.</Text>
-        </Box>
-        <Box marginTop={1} flexDirection="column">
-          {scopeSelectorChoices.map((name, i) => {
-            const selected = phase.cursor === i;
-            const mark = checked.has(name) ? "[x]" : "[ ]";
-            const p = presets[name];
-            const label = name === "all"
-              ? "all catalog entries"
-              : `${name}${p?.max_ctx ? ` · max ctx ${p.max_ctx}` : ""}`;
-            return (
-              <Text key={name} color={selected ? "cyan" : undefined} inverse={selected}>
-                {selected ? "> " : "  "}{mark} {label}
-              </Text>
-            );
-          })}
-          <Text color={phase.cursor === customIdx ? "cyan" : undefined} inverse={phase.cursor === customIdx}>
-            {phase.cursor === customIdx ? "> " : "  "}{">"} custom: pick exact models × context sizes
-          </Text>
-          <Text color={phase.cursor === applyIdx ? "green" : undefined} inverse={phase.cursor === applyIdx}>
-            {phase.cursor === applyIdx ? "> " : "  "}{">"} apply selected tiers
-          </Text>
-          <Text color={phase.cursor === backIdx ? "cyan" : undefined} inverse={phase.cursor === backIdx}>
-            {phase.cursor === backIdx ? "> " : "  "}back
-          </Text>
-        </Box>
-        <Box marginTop={1}>
-          <Text dimColor>↑/↓ move · space/enter toggle/open/apply · q/esc back</Text>
-        </Box>
-      </Box>
+      <ScopeSelectorView
+        choices={scopeSelectorChoices}
+        presets={presets}
+        cursor={phase.cursor}
+        checked={phase.checked}
+        onCursorChange={(cursor) => setPhase({ ...phase, cursor })}
+        onCheckedChange={(checked) => setPhase({ ...phase, checked })}
+        onOpenCustom={() => setPhase({ kind: "custom" })}
+        onApply={applyScopeSelection}
+        onCancel={() => setPhase({ kind: "form" })}
+      />
     );
   }
 
