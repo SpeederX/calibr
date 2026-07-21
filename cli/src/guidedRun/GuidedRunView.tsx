@@ -9,7 +9,6 @@ import {
   catalogDownloadPlanBytes,
   freeBytesOn,
   downloadDestination,
-  formatBytes,
   loadConfig,
   cachedResultsCount,
   readPresetCatalog,
@@ -41,6 +40,7 @@ import {
 } from "./ModelFolderViews.js";
 import { ScopeSelectorView } from "./ScopeSelectorView.js";
 import { TargetNumberInputView } from "./TargetNumberInputView.js";
+import { CachePromptView, GateView } from "./GateAndCachePromptViews.js";
 import {
   formatPickerModelMetadata,
   localPickerModelMetadata,
@@ -1238,31 +1238,9 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       || phase.kind === "modelFolderSaved"
       || phase.kind === "scopeSelector"
       || phase.kind === "targetNumberInput"
+      || phase.kind === "gate"
+      || phase.kind === "cachePrompt"
     ) return;
-    if (phase.kind === "gate") {
-      if (key.escape || input === "q" || input === "n" || input === "N") {
-        setPhase({ kind: "form" });
-        return;
-      }
-      if (phase.sufficient && (key.return || input === "y" || input === "Y" || input === " ")) {
-        advanceFromGate();
-      }
-      return;
-    }
-    if (phase.kind === "cachePrompt") {
-      if (key.escape || input === "q") { setPhase({ kind: "form" }); return; }
-      if (input === "y" || input === "Y") {
-        const r = buildArgs(false);
-        onRun(r.args, r.label, traceForRun(false));
-        return;
-      }
-      if (input === "n" || input === "N") {
-        const r = buildArgs(true);
-        onRun(r.args, r.label, traceForRun(true));
-        return;
-      }
-      return;
-    }
     if (key.upArrow || input === "k") setCursor(c => Math.max(0, c - 1));
     else if (key.downArrow || input === "j") setCursor(c => Math.min(rows.length - 1, c + 1));
     else if (key.leftArrow && rows[cursor]?.kind === "preset") stepPresetScope(-1);
@@ -1428,41 +1406,20 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   }
 
   if (phase.kind === "gate") {
-    const sufficient = phase.sufficient;
     return (
-      <Box flexDirection="column">
-        <Text bold color={sufficient ? "yellow" : "red"}>pre-flight: download space check</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text>destination: <Text color="cyan">{destination}</Text></Text>
-          <Text>catalog entries in scope: <Text color="cyan">{phase.entryCount}</Text></Text>
-          <Text>already available locally: <Text color="green">{phase.cachedCount}</Text></Text>
-          <Text>files to download: <Text color={phase.toDownload > 0 ? "yellow" : "green"}>{phase.toDownload}</Text></Text>
-          <Text>total download transfer: <Text color="cyan">{formatBytes(phase.totalDownload)}</Text></Text>
-          <Text>additional disk required by retention policy: <Text color="cyan">{formatBytes(phase.required)}</Text></Text>
-          <Text>free on destination: <Text color={sufficient ? "green" : "red"}>{formatBytes(phase.available)}</Text></Text>
-        </Box>
-        <Box marginTop={1}>
-          {sufficient ? (
-            <Text color="yellow">
-              The campaign will transfer {formatBytes(phase.totalDownload)} in total
-              {phase.cachedCount > 0 ? ` (${phase.cachedCount} already cached).` : "."}
-              {effectiveDownloadRetention === "keep-all"
-                ? ` Keeping all downloads requires ${formatBytes(phase.required)} of additional disk. Proceed?`
-                : ` Cleanup needs up to ${formatBytes(phase.required)} for the largest downloaded file. Proceed?`}
-            </Text>
-          ) : (
-            <Text color="red">
-              Not enough free space on {destination}: need {formatBytes(phase.required)},
-              have {formatBytes(phase.available)}. Free up space or change the model folder.
-            </Text>
-          )}
-        </Box>
-        <Box marginTop={1}>
-          <Text dimColor>
-            {sufficient ? "y/enter to proceed · n/esc to back out" : "esc/q to go back"}
-          </Text>
-        </Box>
-      </Box>
+      <GateView
+        destination={destination}
+        effectiveDownloadRetention={effectiveDownloadRetention}
+        entryCount={phase.entryCount}
+        cachedCount={phase.cachedCount}
+        toDownload={phase.toDownload}
+        totalDownload={phase.totalDownload}
+        required={phase.required}
+        available={phase.available}
+        sufficient={phase.sufficient}
+        onProceed={advanceFromGate}
+        onCancel={() => setPhase({ kind: "form" })}
+      />
     );
   }
 
@@ -1553,20 +1510,18 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
 
   if (phase.kind === "cachePrompt") {
     return (
-      <Box flexDirection="column">
-        <Text bold color="yellow">
-          {cachedCount} cached result{cachedCount === 1 ? "" : "s"} found in data\results\.
-        </Text>
-        <Box marginTop={1}>
-          <Text>
-            Use the cached results and only bench the new configs?{" "}
-            <Text color="cyan">[y/n]</Text>
-          </Text>
-        </Box>
-        <Box marginTop={1}>
-          <Text dimColor>y = use cache, bench only new · n = re-run every config from scratch · q/esc = back</Text>
-        </Box>
-      </Box>
+      <CachePromptView
+        cachedCount={cachedCount}
+        onUseCache={() => {
+          const r = buildArgs(false);
+          onRun(r.args, r.label, traceForRun(false));
+        }}
+        onRerunAll={() => {
+          const r = buildArgs(true);
+          onRun(r.args, r.label, traceForRun(true));
+        }}
+        onCancel={() => setPhase({ kind: "form" })}
+      />
     );
   }
 
