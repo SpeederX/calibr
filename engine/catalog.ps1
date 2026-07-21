@@ -188,22 +188,16 @@ function Get-DownloadDestination {
 }
 
 function Resolve-TsModelDownloadScript {
+    # Path resolution is now Resolve-CalibrTsDispatcher's job (shared bridge
+    # build); this function keeps its "" when disabled/unavailable, else a
+    # script path" contract so Invoke-TsModelDownload and Invoke-HFDownload
+    # need no other change.
     if ($env:CALIBR_TS_MODEL_DOWNLOAD -eq '0') { return "" }
-    if ($env:CALIBR_TS_MODEL_DOWNLOAD_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_MODEL_DOWNLOAD_SCRIPT)) {
-        return $env:CALIBR_TS_MODEL_DOWNLOAD_SCRIPT
-    }
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\catalog\modelDownloadCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\catalog\modelDownloadCli.js")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
-    }
-    return ""
+    return (Resolve-CalibrTsDispatcher)
 }
 
 function Invoke-TsModelDownload {
-    # Spawns the Node downloader (resume + integrity + atomic rename). The
+    # Spawns the shared dispatcher (resume + integrity + atomic rename). The
     # download/skip decision is made by file validity, NOT $Force - re-running
     # benchmarks must never re-download an already-valid model. Returns the
     # parsed result hashtable, or $null when Node could not run (caller then
@@ -220,12 +214,13 @@ function Invoke-TsModelDownload {
         destPath    = $DestPath
         calibrOwned = [bool](Test-DownloadedByCalibr -Path $DestPath)
     }
+    $envelope = [ordered]@{ bridge = 1; op = "catalog.download"; payload = $payload }
     $payloadPath = Join-Path $script:CALIBR_DATA_DIR ("model-download-{0}.json" -f [guid]::NewGuid().ToString('N'))
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     try {
         [System.IO.File]::WriteAllText(
             $payloadPath,
-            ($payload | ConvertTo-Json -Depth 5),
+            ($envelope | ConvertTo-Json -Depth 5),
             (New-Object System.Text.UTF8Encoding($false))
         )
         $lastJson = $null
@@ -233,13 +228,15 @@ function Invoke-TsModelDownload {
             $line = $_.ToString()
             $trimmed = $line.TrimStart()
             if ($trimmed.StartsWith('[')) {
-                Write-Host $line          # pass [phase]/[dlprog]/[dldone] through to the CLI
+                Write-Host $line          # pass [phase]/[dldone] through to the CLI
             } elseif ($trimmed.StartsWith('{')) {
                 $lastJson = $line
             }
         }
         if (-not $lastJson) { return $null }
-        $result = ConvertTo-Hashtable -obj ($lastJson | ConvertFrom-Json)
+        $resp = $lastJson | ConvertFrom-Json
+        if (-not $resp -or $resp.bridge -ne 1 -or -not $resp.ok -or $null -eq $resp.result) { return $null }
+        $result = ConvertTo-Hashtable -obj $resp.result
         switch ([string]$result.action) {
             'skip'                { Write-Host ("  [skip] already present: {0} ({1})" -f $DestPath, (Format-HumanSize ([long]$result.bytes))) -ForegroundColor DarkGray }
             'user-owned-mismatch' { Write-Host ("  [keep] {0}" -f $result.reason) -ForegroundColor Yellow }
@@ -265,38 +262,38 @@ function Get-DownloadRoot {
 }
 
 function Resolve-TsModelIntakeScript {
+    # Path resolution is now Resolve-CalibrTsDispatcher's job (shared bridge
+    # build); this function keeps its "" when disabled/unavailable, else a
+    # script path" contract so Invoke-TsCatalogPlan/Invoke-TsCatalogIntake
+    # and Invoke-CatalogWorkflow (engine/workflow.ps1) need no other change.
     if ($env:CALIBR_TS_MODEL_INTAKE -eq '0') { return "" }
-    if ($env:CALIBR_TS_MODEL_INTAKE_SCRIPT -and (Test-Path -LiteralPath $env:CALIBR_TS_MODEL_INTAKE_SCRIPT)) {
-        return $env:CALIBR_TS_MODEL_INTAKE_SCRIPT
-    }
-    $candidates = @(
-        (Join-Path $script:CALIBR_ROOT "cli\dist\engine\catalog\modelIntakeCli.js"),
-        (Join-Path (Split-Path $script:CALIBR_ROOT -Parent) "dist\engine\catalog\modelIntakeCli.js")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
-    }
-    return ""
+    return (Resolve-CalibrTsDispatcher)
 }
 
 function Invoke-TsCatalogPlan {
     # Upfront pre-pass over the scope: returns @{ items; total; toDownload;
-    # transferBytes } or $null when the Node intake could not run.
+    # transferBytes } or $null when the Node intake could not run. The old
+    # CLI's --mode plan flag is now payload.mode (single catalog.intake op,
+    # mirroring the flag exactly - see cli/src/engine/bridge/catalogOps.ts).
     param([object[]]$Entries, [string]$DestRoot, [string]$Script)
     $payload = @{
+        mode = "plan"
         entries = @($Entries | ForEach-Object {
             @{ id = $_.id; hf_repo = $_.hf_repo; hf_file = $_.hf_file; target_dir = $_.target_dir; size_bytes = $_.size_bytes }
         })
         destRoot = $DestRoot
     }
+    $envelope = [ordered]@{ bridge = 1; op = "catalog.intake"; payload = $payload }
     $payloadPath = Join-Path $script:CALIBR_DATA_DIR ("catalog-plan-{0}.json" -f [guid]::NewGuid().ToString('N'))
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     try {
-        [System.IO.File]::WriteAllText($payloadPath, ($payload | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
-        $out = & $node $Script --mode plan --json-file $payloadPath 2>&1
+        [System.IO.File]::WriteAllText($payloadPath, ($envelope | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+        $out = & $node $Script --json-file $payloadPath 2>&1
         $json = @($out | Where-Object { $_ -and $_.ToString().TrimStart().StartsWith('{') } | Select-Object -Last 1)
         if ($json.Count -eq 0) { return $null }
-        return ConvertTo-Hashtable -obj ($json[0] | ConvertFrom-Json)
+        $resp = $json[0] | ConvertFrom-Json
+        if (-not $resp -or $resp.bridge -ne 1 -or -not $resp.ok -or $null -eq $resp.result) { return $null }
+        return ConvertTo-Hashtable -obj $resp.result
     } catch {
         return $null
     } finally {
@@ -306,12 +303,15 @@ function Invoke-TsCatalogPlan {
 
 function Invoke-TsCatalogIntake {
     # Per-model intake (download-if-missing + read header + signature) for one
-    # catalog entry. Passes through [phase]/[dlprog]/[dldone]/[warn] markers and
+    # catalog entry. Passes through [phase]/[dldone]/[warn] markers and
     # returns @{ ok; metadata; downloaded; errorKind; error } or $null when the
     # Node intake could not run (caller falls back to the PowerShell path).
+    # The old CLI's --mode intake flag is now payload.mode (see
+    # Invoke-TsCatalogPlan above).
     param([object]$Entry, [string]$DestRoot, [string]$Script)
     $modelPath = Join-Path (Join-Path $DestRoot $Entry.target_dir) $Entry.hf_file
     $payload = @{
+        mode = "intake"
         entry = @{
             id = $Entry.id
             hf_repo = $Entry.hf_repo
@@ -326,18 +326,21 @@ function Invoke-TsCatalogIntake {
         calibrOwned = [bool](Test-DownloadedByCalibr -Path $modelPath)
         telemetry = $false
     }
+    $envelope = [ordered]@{ bridge = 1; op = "catalog.intake"; payload = $payload }
     $payloadPath = Join-Path $script:CALIBR_DATA_DIR ("model-intake-{0}.json" -f [guid]::NewGuid().ToString('N'))
     $node = if ($env:CALIBR_NODE) { $env:CALIBR_NODE } else { 'node' }
     try {
-        [System.IO.File]::WriteAllText($payloadPath, ($payload | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($payloadPath, ($envelope | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
         $lastJson = $null
-        & $node $Script --mode intake --json-file $payloadPath 2>&1 | ForEach-Object {
+        & $node $Script --json-file $payloadPath 2>&1 | ForEach-Object {
             $line = $_.ToString(); $trimmed = $line.TrimStart()
             if ($trimmed.StartsWith('[')) { Write-Host $line }
             elseif ($trimmed.StartsWith('{')) { $lastJson = $line }
         }
         if (-not $lastJson) { return $null }
-        return ConvertTo-Hashtable -obj ($lastJson | ConvertFrom-Json)
+        $resp = $lastJson | ConvertFrom-Json
+        if (-not $resp -or $resp.bridge -ne 1 -or -not $resp.ok -or $null -eq $resp.result) { return $null }
+        return ConvertTo-Hashtable -obj $resp.result
     } catch {
         Write-Host ("  [intake] Node error: {0}" -f $_.Exception.Message) -ForegroundColor Red
         return $null
@@ -366,7 +369,7 @@ function Invoke-HFDownload {
     # download fails, surface it (throw) instead of masking the problem.
     $tsScript = Resolve-TsModelDownloadScript
     if (-not $tsScript) {
-        throw "Node downloader build not found. Run 'npm run build' in cli/ (expected dist/engine/catalog/modelDownloadCli.js)."
+        throw "Node downloader build not found. Run 'npm run build' in cli/ (expected dist/engine/bridge/dispatcherCli.js)."
     }
     $tsResult = Invoke-TsModelDownload -Repo $Repo -File $File -DestPath $DestPath -Script $tsScript
     if ($null -eq $tsResult) { throw "Node downloader produced no result for $Repo/$File" }

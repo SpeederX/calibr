@@ -10,6 +10,7 @@ import { inspectLlamaServer } from "../bench/llamaCompatibility.js";
 import { resultOpsRegistry } from "./resultOps.js";
 import { benchOpsRegistry } from "./benchOps.js";
 import { planningOpsRegistry } from "./planningOps.js";
+import { catalogOpsRegistry } from "./catalogOps.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -63,4 +64,6 @@ export const registry: Record<string, OpHandler> = {
   ...benchOpsRegistry,
   // planning.* <- moeCalibrationCli / offloadCalibrationCli (see planningOps.ts).
   ...planningOpsRegistry,
+  // catalog.* <- modelDownloadCli / modelIntakeCli (see catalogOps.ts).
+  ...catalogOpsRegistry,
 };

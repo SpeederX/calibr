@@ -402,7 +402,7 @@ function Invoke-CatalogWorkflow {
     # missing build or a Node failure surfaces instead of being masked.
     $intakeScript = Resolve-TsModelIntakeScript
     if (-not $intakeScript) {
-        throw "Node intake build not found. Run 'npm run build' in cli/ (expected dist/engine/catalog/modelIntakeCli.js)."
+        throw "Node intake build not found. Run 'npm run build' in cli/ (expected dist/engine/bridge/dispatcherCli.js)."
     }
     $root = Get-DownloadRoot -cfg (Get-Config)
     $plan = Invoke-TsCatalogPlan -Entries $CatalogEntries -DestRoot $root -Script $intakeScript
