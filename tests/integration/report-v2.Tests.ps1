@@ -31,8 +31,11 @@ Describe "report V2 decision-first surface" {
         Assert-True ($template -match 'id="hardware-content"')
         Assert-True ($template -match 'id="report-status"')
         Assert-True ($template -match 'id="main-content"')
-        Assert-Equal 6 ([regex]::Matches($template, '<a[^>]+data-report-nav').Count)
-        foreach ($label in @('Overview','Recommendations','Validation','Compare','Measurements','Run details')) {
+        # adb66db added the "Leaderboard" section/nav entry (comparable
+        # measured leaderboard) after this test was written in 776557e, so
+        # the dashboard now has 7 real sections, not 6.
+        Assert-Equal 7 ([regex]::Matches($template, '<a[^>]+data-report-nav').Count)
+        foreach ($label in @('Overview','Leaderboard','Recommendations','Validation','Compare','Measurements','Run details')) {
             Assert-True ($template.Contains('>' + $label + '</a>')) "missing dashboard navigation label $label"
         }
         Assert-False ($template -match '>Guided run</a>|>Models</a>|>Settings</a>')
