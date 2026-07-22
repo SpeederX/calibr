@@ -20,6 +20,7 @@ const CATEGORIES = [
   "best-balanced-model",
   "best-long-context",
   "lowest-memory-usable-chat",
+  "experimental-frontier",
 ];
 const REQUIRED_FIELDS = ["objective_metric", "eligibility_constraints", "baseline_role", "claim_gate", "known_tradeoffs"];
 
@@ -104,7 +105,7 @@ function candidateWithKvType(kType, vType) {
   };
 }
 
-test("category registry is exhaustive: exactly the six categories, all five fields present", () => {
+test("category registry is exhaustive: exactly the seven categories, all five fields present", () => {
   assert.deepEqual(Object.keys(CATEGORY_DEFINITIONS).sort(), [...CATEGORIES].sort());
   for (const category of CATEGORIES) {
     const definition = describeCategory(category);
@@ -179,6 +180,18 @@ test("lowest-memory-usable-chat registry content: 3-axis memory Pareto objective
   assert.match(definition.claim_gate, /ambiguous_memory_tradeoff/);
   assert.ok(definition.claim_gate.includes("model_storage") || definition.claim_gate.includes("paging_state"));
   assert.match(definition.known_tradeoffs, /smaller model/i);
+});
+
+test("experimental-frontier registry content: diagnostic capability-maximizing objective, no winner semantics", () => {
+  const definition = describeCategory("experimental-frontier");
+  assert.match(definition.objective_metric, /total GGUF parameters/i);
+  assert.match(definition.objective_metric, /diagnostic/i);
+  assert.ok(definition.eligibility_constraints.some((c) => c.includes("gguf-tensor-shapes")));
+  assert.ok(definition.eligibility_constraints.some((c) => c.includes("target workload coverage is NOT required")));
+  assert.match(definition.claim_gate, /NEVER a launcher/);
+  assert.match(definition.claim_gate, /NEVER winner_selected/);
+  assert.match(definition.claim_gate, /frontier-observed/);
+  assert.match(definition.known_tradeoffs, /crawl decode/);
 });
 
 test("registry's capability-metadata claim matches evaluateGuidedWinnerCandidate reason codes", () => {

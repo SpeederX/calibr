@@ -3,7 +3,8 @@ export type GuidedWinnerCategory =
   | "right-sized"
   | "best-balanced-config"
   | "best-long-context"
-  | "lowest-memory-usable-chat";
+  | "lowest-memory-usable-chat"
+  | "experimental-frontier";
 
 export const GUIDED_CAPABILITY_CLASSES = [
   "micro",
@@ -252,6 +253,7 @@ export type GuidedWinnerIneligibilityReason =
   | "baseline_invalid"
   | "baseline_eval_missing"
   | "baseline_below_eval_floor"
+  | "baseline_eval_unusable"
   | "context_missing"
   | "context_mismatch"
   | "parallelism_missing"
@@ -341,7 +343,7 @@ export type GuidedConstraintError =
   | "context_floor_provenance_missing";
 
 export interface GuidedWinnerPolicyDecision<T extends WinnerPolicyResult = WinnerPolicyResult> {
-  status: "winner" | "no-winner";
+  status: "winner" | "no-winner" | "frontier-observed";
   reason:
     | "winner_selected"
     | "invalid_constraints"
@@ -350,7 +352,8 @@ export interface GuidedWinnerPolicyDecision<T extends WinnerPolicyResult = Winne
     | "incomplete_balanced_evidence"
     | "ambiguous_top_candidates"
     | "ambiguous_balanced_tradeoff"
-    | "ambiguous_memory_tradeoff";
+    | "ambiguous_memory_tradeoff"
+    | "frontier_observed";
   category: GuidedWinnerCategory;
   constraints: GuidedWinnerConstraints;
   constraintErrors: GuidedConstraintError[];
@@ -921,6 +924,12 @@ const CATEGORY_ELIGIBILITY_RULES: Readonly<Record<GuidedWinnerCategory, Category
     requiresKnownKvProfile: false,
     requiresBalancedEvidence: false,
     requiresMemoryEvidence: true,
+  },
+  "experimental-frontier": {
+    requiresCapabilityMetadata: true,
+    requiresKnownKvProfile: false,
+    requiresBalancedEvidence: false,
+    requiresMemoryEvidence: false,
   },
 };
 
@@ -1706,15 +1715,20 @@ function equivalentTopCandidates<T extends WinnerPolicyResult>(
 export function evaluateGuidedWinnerPolicy<T extends WinnerPolicyResult>(
   input: GuidedWinnerPolicyInput<T>,
 ): GuidedWinnerPolicyDecision<T> {
-  const constraintErrors = validateGuidedWinnerConstraints(input.constraints);
-  let candidates = input.candidates.map((candidate) => {
-    const decision = evaluateGuidedWinnerCandidate(candidate, input.constraints, input.category);
-    const rescue = verifiedQ4Rescue(decision, input.candidates, input.constraints);
-    if (rescue.verified) {
-      return { ...decision, rescueSourceKvIdentity: rescue.sourceKvIdentity };
-    }
-    return withIneligibilityReason(decision, "q4_requires_rescue_evidence");
-  });
+  const constraintErrors = input.category !== "experimental-frontier"
+    ? validateGuidedWinnerConstraints(input.constraints)
+    : [];
+
+  let candidates = input.category !== "experimental-frontier"
+    ? input.candidates.map((candidate) => {
+        const decision = evaluateGuidedWinnerCandidate(candidate, input.constraints, input.category);
+        const rescue = verifiedQ4Rescue(decision, input.candidates, input.constraints);
+        if (rescue.verified) {
+          return { ...decision, rescueSourceKvIdentity: rescue.sourceKvIdentity };
+        }
+        return withIneligibilityReason(decision, "q4_requires_rescue_evidence");
+      })
+    : [];
   const base = () => ({
     category: input.category,
     constraints: input.constraints,
@@ -1863,6 +1877,82 @@ export function evaluateGuidedWinnerPolicy<T extends WinnerPolicyResult>(
       status: "no-winner",
       reason: "ambiguous_memory_tradeoff",
       winner: null,
+    };
+  }
+
+  if (input.category === "experimental-frontier") {
+    const decisions: Array<GuidedWinnerCandidateDecision<T>> = [];
+    for (const candidate of input.candidates) {
+      const reasons = new Set<GuidedWinnerIneligibilityReason>();
+      const evidence: GuidedWinnerEvidence[] = [];
+      const baseline = candidate.baseline;
+      const baselineFailure = resultFailure(baseline);
+      let baselineStatus: WorkloadObservationStatus = "observed";
+
+      if (!nonEmpty(candidate.runConfigId)) reasons.add("run_config_id_missing");
+      if (!nonEmpty(candidate.model)) reasons.add("model_missing");
+
+      const capabilityTotalParams = optionalFiniteNumber(candidate.capabilityTotalParams);
+      const capabilitySource = nonEmpty(candidate.capabilitySource);
+      if (capabilityTotalParams === null || capabilityTotalParams <= 0) reasons.add("capability_total_missing");
+      if (!capabilitySource) reasons.add("capability_provenance_missing");
+      else if (capabilitySource !== "gguf-tensor-shapes") reasons.add("capability_provenance_invalid");
+
+      if (!baseline) {
+        baselineStatus = "missing";
+        reasons.add("baseline_missing");
+      } else if (baselineFailure) {
+        baselineStatus = "failed";
+        reasons.add("baseline_failed");
+      } else if (baseline.ok !== true || String(baseline.workload_kind ?? "baseline") !== "baseline"
+        || rowRole(baseline) !== "candidate") {
+        baselineStatus = "invalid";
+        reasons.add("baseline_invalid");
+      }
+
+      const baselineEvalTps = optionalFiniteNumber(baseline?.eval_tps);
+      if (baselineStatus === "observed") {
+        if (baselineEvalTps === null || baselineEvalTps <= 0) reasons.add("baseline_eval_unusable");
+      }
+
+      addResultEvidence(evidence, baseline, "baseline");
+
+      const kv = guidedKvProfile(baseline);
+
+      decisions.push({
+        candidate,
+        eligible: reasons.size === 0,
+        ineligibilityReasons: [...reasons],
+        baselineStatus,
+        baselineEvalTps,
+        workloads: [],
+        rankingEvalTps: baselineEvalTps,
+        capabilityTotalParams,
+        capabilitySource,
+        kvProfile: kv.profile,
+        kvRank: kv.rank,
+        rescueSourceKvIdentity: null,
+        evidence,
+        balancedAxes: null,
+        memoryAxes: null,
+        tradeoffs: [],
+        dominatedByRunConfigIds: [],
+      });
+    }
+
+    decisions.sort((left, right) => (right.capabilityTotalParams ?? -Infinity) - (left.capabilityTotalParams ?? -Infinity));
+
+    const eligible = decisions.filter((d) => d.eligible);
+
+    return {
+      status: eligible.length > 0 ? "frontier-observed" : "no-winner",
+      reason: eligible.length > 0 ? "frontier_observed" : "no_eligible_candidate",
+      category: input.category,
+      constraints: input.constraints,
+      constraintErrors: [],
+      winner: null,
+      candidates: decisions,
+      balancedFrontier: [],
     };
   }
 
@@ -2038,6 +2128,28 @@ export const CATEGORY_DEFINITIONS: Readonly<Record<DescribableWinnerCategory, Ca
       + "stated, not hidden.",
     known_tradeoffs: "Min-memory can pick a smaller model than the hardware could host; the "
       + "context+eval floors are what keep it honest. Deliberately adds no new disk-speed metric.",
+  },
+  "experimental-frontier": {
+    objective_metric: "Maximize exact total GGUF parameters among rows with a successful measured "
+      + "baseline run; crawl decode (>0 eval t/s) is accepted. Diagnostic claim -- demonstrates the "
+      + "largest capability that technically runs on this machine.",
+    eligibility_constraints: [
+      "candidate row role only (controls/diagnostics excluded)",
+      "baseline must be observed, ok, and not failed",
+      "baseline eval_tps must be > 0 (crawl accepted; unusable/0 t/s rejected)",
+      "capability metadata must be present with provenance exactly \"gguf-tensor-shapes\"",
+      "target workload coverage is NOT required -- anchor evidence is enough for this diagnostic claim",
+    ],
+    baseline_role: "None beyond the row's own evidence; diagnostic claim only. Not compared against "
+      + "any control.",
+    claim_gate: "NEVER a launcher and NEVER winner_selected. Returns status frontier-observed with "
+      + "reason frontier_observed and winner null. The frontier candidate (largest capability that "
+      + "runs) is visible in candidates but cannot produce a launcher. Report/CLI wording must state "
+      + "\"runs technically; not recommended for use\".",
+    known_tradeoffs: "Intentionally overlaps diagnostics; exists to give the \"does the big one even "
+      + "run?\" question a home without overclaiming. Accepts crawl decode, so a frontier candidate "
+      + "may be practically unusable for interactive work -- the diagnostic claim is only that it "
+      + "runs, not that it is useful.",
   },
   "best-balanced-model": {
     objective_metric: "Within each observed capability class, union every exact model's own "
