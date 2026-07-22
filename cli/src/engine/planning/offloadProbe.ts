@@ -52,6 +52,22 @@ export interface LoadProbeDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
+export function validateLoadProbePayload(payload: Partial<LoadProbePayload>): string | null {
+  if (!payload.executable) return "missing executable";
+  if (!Array.isArray(payload.args)) return "args must be an array";
+  if (!payload.baseUrl) return "missing baseUrl";
+  if (!Number.isFinite(payload.timeoutMs) || Number(payload.timeoutMs) <= 0) return "timeoutMs must be positive";
+  if (!Number.isFinite(payload.requestedLayers) || Number(payload.requestedLayers) < 0) return "requestedLayers must be non-negative";
+  if (!Number.isFinite(payload.vramTotalMib) || Number(payload.vramTotalMib) <= 0) return "vramTotalMib must be positive";
+  if (!Number.isFinite(payload.vramBudgetMib) || Number(payload.vramBudgetMib) <= 0) {
+    return "vramBudgetMib must be positive";
+  }
+  if (Number.isFinite(payload.vramTotalMib) && Number(payload.vramBudgetMib) > Number(payload.vramTotalMib)) {
+    return "vramBudgetMib must not exceed vramTotalMib";
+  }
+  return null;
+}
+
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const activeLoadProbeChildren = new Set<ChildProcess>();
 

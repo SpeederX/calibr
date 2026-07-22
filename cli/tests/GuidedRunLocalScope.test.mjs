@@ -72,9 +72,14 @@ test("local Compare scope applies exact files and restores them when reopened", 
     };
     assert.match(lastFrame(), /scope:\s+all local files/);
 
-    await press("\x1B[B"); // folder
-    await press("\x1B[B"); // source
-    await press("\x1B[B"); // scope
+    // Fixed-count navigation here raced under heavy concurrent load (cursor
+    // updates can lag a render behind under CPU contention): poll for the
+    // "scope" row's cursor instead of assuming a 3-press offset, matching the
+    // robust pattern already used below for the "apply selected" row.
+    for (let index = 0; index < 20 && !/^>\s+scope:/m.test(stripAnsi(lastFrame())); index += 1) {
+      await press("\x1B[B");
+    }
+    assert.match(stripAnsi(lastFrame()), /^>\s+scope:/m);
     await press("\r");
 
     let frame = lastFrame();
