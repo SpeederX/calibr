@@ -137,6 +137,23 @@ switch to `fastest-usable-eval` or experimental `right-sized`.
   that frontier. Otherwise it shows the measured model alternatives. It does
   not apply a weighted score or rank models by exact parameter count inside a
   class.
+- **best-long-context:** ranks eligible measured candidates by their validated
+  run-config context in tokens. Ties on equal context across different models
+  return `no-winner / ambiguous_top_candidates`; equal context within the same
+  model breaks on the higher measured target eval. The category rewards context
+  capacity, not speed.
+- **lowest-memory-usable-chat:** minimizes memory via an exact Pareto frontier
+  over attributable VRAM, system RAM, and shared-allocation class. Eval is a
+  constraint only. Run-config context must be at least a configurable context
+  floor (low=8192, medium=16384, high=32768 tokens; default medium). A
+  singleton frontier is the winner; multiple non-dominated alternatives return
+  `no-winner / ambiguous_memory_tradeoff` and no launcher.
+- **experimental-frontier:** diagnostic; identifies the largest-capability
+  configuration that technically runs, measured by total GGUF parameters.
+  Accepts `crawl` decode and does not require target workload coverage. Never
+  produces a launcher — returns `frontier-observed`, not `winner_selected`. The
+  claim states the configuration runs technically, not that it is recommended
+  for use.
 
 The eval floor is an explicit absolute constraint, not a category. The
 selectable usability profiles are `crawl` (>0 eval tokens/s), `slow` (>=3),
@@ -255,7 +272,8 @@ llama.cpp release, scan for existing binaries, or use a manually configured
 build. Auto-fetch can follow the latest release or a pinned `bNNNN` build tag.
 
 The `results` menu separates the model/config leaderboard from retained run
-logs. It can reopen the HTML report, inspect per-config details, preview logs,
+logs. The Report V2 leaderboard supports three display-only grouping modes:
+overall, by capability class, and by hardware fit. It can reopen the HTML report, inspect per-config details, preview logs,
 and show the effective launch profile.
 
 ## Platform support

@@ -185,8 +185,11 @@ sets can spend substantial time here before token generation begins.
      campaign view shows compact progress, elapsed time, measured telemetry, and
      an evidence-based ETA when enough completed configs exist; the full raw log
      remains available for diagnosis;
-   - expose both the benchmark leaderboard and retained run logs under the
-     CLI's `results` menu.
+- expose both the benchmark leaderboard and retained run logs under the
+  CLI's `results` menu. The Report V2 leaderboard supports three
+  display-only grouping modes: overall (flat), by capability class, and by
+  hardware fit. Grouping does not change ranking, eligibility, or the
+  recommendation.
 
 The raw vanilla control receives only the model/support assets plus unavoidable
 benchmark harness arguments for localhost networking and temporary state. It
@@ -457,6 +460,12 @@ coverage blocks the class, primary KV identities must agree, and an eligible
 f16/bf16 or q8 point suppresses Q4 rescue across that class. The optional class
 filter limits output groups but does not replace class grouping. V1 deliberately
 emits no global model winner or launcher across classes.
+
+Experimental `best-long-context` ranks target-eligible candidates by their validated run-config context in tokens. Eligibility is the same as `fastest-usable-eval`. Ties on equal context across different models return `ambiguous_top_candidates`; equal context within the same model breaks on the higher measured target eval.
+
+Experimental `lowest-memory-usable-chat` minimizes memory via an exact Pareto frontier over three axes: attributable VRAM, `ram_used_peak_mib`, and shared-allocation class. Eval is a constraint only, not an objective or tie-break. Run-config context must be at least the resolved context floor, configurable via `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768). A singleton frontier wins; multiple non-dominated alternatives return `no-winner / ambiguous_memory_tradeoff`.
+
+`experimental-frontier` is a diagnostic category that identifies the largest-capability configuration that technically runs. It accepts `crawl` decode, does not require target workload coverage, and returns `frontier-observed` — never `winner_selected` or a launcher. The claim states the configuration runs technically, not that it is recommended.
 
 VRAM headroom remains evidence and never vetoes a candidate by itself.
 Baseline shared-memory growth is allocation evidence; a dense baseline at or
