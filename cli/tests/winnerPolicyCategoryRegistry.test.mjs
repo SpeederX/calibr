@@ -13,7 +13,13 @@ import {
 // the runtime reason codes the registry's prose claims to describe; it does
 // not duplicate cli/tests/winnerPolicy.test.mjs, which must stay unchanged.
 
-const CATEGORIES = ["fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model"];
+const CATEGORIES = [
+  "fastest-usable-eval",
+  "right-sized",
+  "best-balanced-config",
+  "best-balanced-model",
+  "best-long-context",
+];
 const REQUIRED_FIELDS = ["objective_metric", "eligibility_constraints", "baseline_role", "claim_gate", "known_tradeoffs"];
 
 function guidedConstraints(overrides = {}) {
@@ -97,7 +103,7 @@ function candidateWithKvType(kType, vType) {
   };
 }
 
-test("category registry is exhaustive: exactly the four categories, all five fields present", () => {
+test("category registry is exhaustive: exactly the five categories, all five fields present", () => {
   assert.deepEqual(Object.keys(CATEGORY_DEFINITIONS).sort(), [...CATEGORIES].sort());
   for (const category of CATEGORIES) {
     const definition = describeCategory(category);
@@ -151,6 +157,14 @@ test("best-balanced-model registry content: cross-model class aggregation", () =
   assert.match(definition.objective_metric, /capability class/i);
   assert.match(definition.claim_gate, /ambiguous_model_tradeoff/);
   assert.ok(definition.eligibility_constraints.some((c) => c.includes("target_identity_mismatch")));
+});
+
+test("best-long-context registry content: context-only objective, fastest-usable-eval eligibility", () => {
+  const definition = describeCategory("best-long-context");
+  assert.match(definition.objective_metric, /validated run-config context/i);
+  assert.ok(definition.eligibility_constraints.some((c) => c.includes("fastest-usable-eval requires")));
+  assert.match(definition.claim_gate, /ambiguous_top_candidates/);
+  assert.match(definition.known_tradeoffs, /not speed/);
 });
 
 test("registry's capability-metadata claim matches evaluateGuidedWinnerCandidate reason codes", () => {
