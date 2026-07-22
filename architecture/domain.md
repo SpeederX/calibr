@@ -230,6 +230,9 @@ Recommendation categories are:
 - `fastest-usable-eval`;
 - `right-sized` (experimental);
 - `best-balanced-config` (experimental and conservative);
+- `best-long-context`;
+- `lowest-memory-usable-chat`;
+- `experimental-frontier` (diagnostic, never a launcher);
 - `best-balanced-model` (experimental, capability-class grouped).
 
 New Guided `optimize-model` sessions preselect `best-balanced-config`; users
@@ -243,6 +246,10 @@ corresponding decode-usability lower boundaries: `crawl` requires
 tokens/s respectively. `unusable` is not an eligible floor. Guided Run
 preselects `chat` for new targeted sessions and records that explicit choice
 in the policy input.
+
+### Context floor
+
+A configurable minimum context-token threshold for `lowest-memory-usable-chat` eligibility. Configured via `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768) and `context_floor_default` in `config.default.json`. The resolved value and its provenance (`preset:<name>` or `manual`) travel in the policy input. A run config with context below the resolved floor is ineligible (`context_below_floor`).
 
 For capability ordering, `total_params_b` is derived from GGUF tensor
 shapes and must carry `total_params_source`. MoE
@@ -279,6 +286,12 @@ winner. Multiple non-dominated members are measured alternatives and return
 `no-winner / ambiguous_balanced_tradeoff`, with no launcher. Missing axes or a
 baseline/target identity mismatch return
 `no-winner / incomplete_balanced_evidence`.
+
+For `best-long-context`, eligible candidates are ranked by their validated run-config context in tokens. The ranking axis is context capacity, not speed or capability. Ties on exact equal context across different models return `ambiguous_top_candidates`; equal context within the same model breaks on the higher measured target eval. The category ignores capability class and every balanced-resource axis.
+
+For `lowest-memory-usable-chat`, eligible candidates form an exact Pareto frontier over three memory axes: attributable VRAM, `ram_used_peak_mib`, and shared-allocation class. No weights or epsilon. Measured eval is not an objective axis and not a tie-break — speed is a constraint only via the eval floor. A singleton frontier is the winner; multiple non-dominated members return `no-winner / ambiguous_memory_tradeoff`. Run-config context must be at least the resolved context floor. The claim annotates `model_storage` and `paging_state` so disk-backed winners are stated, not hidden.
+
+For `experimental-frontier`, the policy identifies the largest-capability configuration that technically runs, measured by exact total GGUF parameters among successful baseline rows. Target workload coverage is not required — anchor evidence is enough. `crawl` decode (>0 eval t/s) is accepted; `unusable` (0 t/s) is ineligible. The category returns `frontier-observed`, not `winner` or `no-winner`, and never emits a launcher. The frontier candidate is visible in the decision but cannot produce `winner_selected`. The claim is diagnostic: it states the configuration runs technically, not that it is recommended for use.
 
 A lower-quality KV rescue is winner-eligible only when
 `conditional_source_id` resolves globally to one higher-quality primary

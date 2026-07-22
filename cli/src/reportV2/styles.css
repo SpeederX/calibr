@@ -130,7 +130,7 @@
   .direction-worse { color:var(--warn); }
   .direction-equal { color:var(--muted); }
   .display-note { margin-top:12px; color:var(--muted); font-size:12px; }
-  .leaderboard-tools { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin:16px 0 10px; }
+  .leaderboard-tools { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; margin:16px 0 10px; }
   .leaderboard-filter { min-width:0; }
   .leaderboard-filter label { display:block; margin-bottom:5px; color:var(--muted); font-size:12px; font-weight:700; }
   .leaderboard-context { display:flex; align-items:center; justify-content:space-between; gap:12px; color:var(--muted); font-size:12px; }

@@ -139,7 +139,7 @@
   .direction-worse { color:var(--warn); }
   .direction-equal { color:var(--muted); }
   .display-note { margin-top:12px; color:var(--muted); font-size:12px; }
-  .leaderboard-tools { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin:16px 0 10px; }
+  .leaderboard-tools { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; margin:16px 0 10px; }
   .leaderboard-filter { min-width:0; }
   .leaderboard-filter label { display:block; margin-bottom:5px; color:var(--muted); font-size:12px; font-weight:700; }
   .leaderboard-context { display:flex; align-items:center; justify-content:space-between; gap:12px; color:var(--muted); font-size:12px; }
@@ -301,7 +301,7 @@
     <p id="report-subtitle">Decision first, measured evidence second.</p>
   </div>
   <section id="summary"><h2 id="summary-heading">Run summary</h2><div id="summary-content"></div></section>
-  <section id="leaderboard"><h2>Measured leaderboard</h2><p class="lede">Explore absolute benchmark results in comparable workload slices within each capability class. Classes, target depths, contexts, parallelism, and KV profiles are never ranked across one another, and this view does not change the recommendation.</p><div id="leaderboard-content"></div></section>
+  <section id="leaderboard"><h2>Measured leaderboard</h2><p class="lede">Explore absolute benchmark results in comparable workload slices. Group by overall, capability class, or hardware fit — the view stays observational and does not change the recommendation.</p><div id="leaderboard-content"></div></section>
   <section id="decision"><h2>Decision</h2><div id="decision-content"></div></section>
   <section id="coverage"><h2>Target coverage</h2><p class="lede">Baseline and required target workloads recorded for recommendation evaluation, when requested.</p><div id="coverage-content"></div></section>
   <section id="comparison"><h2>Compare measured options</h2><p class="lede">Select two measured model configurations. Absolute values are authoritative; the radar is a display-only view and does not change the recommendation.</p><div id="comparison-content"></div></section>
@@ -1182,6 +1182,10 @@ const GENERATED_AT = "%%NOW%%";
     const linked = LINKED_CAPABILITY_CLASSES.get(rowReference(row)?.key);
     return measured || linked || "unknown";
   }
+  function leaderboardHardwareFit(row) {
+    const fit = String(row?.resource_fit || "").trim().toLowerCase();
+    return fit || "unclassified";
+  }
   function leaderboardModelLabel(row) {
     return modelIdentityLabel({
       model: row?.model || "Unknown model",
@@ -1200,6 +1204,7 @@ const GENERATED_AT = "%%NOW%%";
     { key: "shared", label: "Shared", numeric: true, defaultDirection: "asc", explanation: "Absolute observed WDDM shared allocation in MiB. Lower values sort first by default." }
   ]);
   var leaderboardState = {
+    grouping: "overall",
     capability: "all",
     model: "all",
     workload: "all",
@@ -1269,6 +1274,14 @@ const GENERATED_AT = "%%NOW%%";
     const normalizedRight = rightIndex < 0 ? CAPABILITY_CLASS_ORDER.length - 1 : rightIndex;
     return normalizedLeft - normalizedRight || left.localeCompare(right);
   }
+  var HARDWARE_FIT_ORDER = Object.freeze(["light-fit", "comfortable", "loaded", "max-usage", "stretch", "unknown", "unclassified"]);
+  function hardwareFitSort(left, right) {
+    const leftIndex = HARDWARE_FIT_ORDER.indexOf(left);
+    const rightIndex = HARDWARE_FIT_ORDER.indexOf(right);
+    const normalizedLeft = leftIndex < 0 ? HARDWARE_FIT_ORDER.length : leftIndex;
+    const normalizedRight = rightIndex < 0 ? HARDWARE_FIT_ORDER.length : rightIndex;
+    return normalizedLeft - normalizedRight || left.localeCompare(right);
+  }
   function positiveRecordedNumber(value) {
     const number = finite(value);
     return number !== null && number > 0 ? number : null;
@@ -1333,31 +1346,42 @@ const GENERATED_AT = "%%NOW%%";
     const rightKind = kindOrder[right.workloadKind] ?? 3;
     return leftKind - rightKind || (left.targetTokens ?? Number.MAX_SAFE_INTEGER) - (right.targetTokens ?? Number.MAX_SAFE_INTEGER) || left.title.localeCompare(right.title, void 0, { numeric: true, sensitivity: "base" }) || left.details.localeCompare(right.details, void 0, { numeric: true, sensitivity: "base" });
   }
-  function leaderboardGroupsHtml(rows) {
+  function leaderboardSlicesHtml(rows, groupLabel) {
+    const slices = /* @__PURE__ */ new Map();
+    for (const row of rows) {
+      const descriptor = leaderboardWorkloadSlice(row);
+      const slice = slices.get(descriptor.key) || { descriptor, rows: [] };
+      slice.rows.push(row);
+      slices.set(descriptor.key, slice);
+    }
+    return [...slices.values()].sort((left, right) => leaderboardSliceSort(left.descriptor, right.descriptor)).map((slice) => {
+      const sliceRows = sortLeaderboardRows(slice.rows);
+      const body = sliceRows.map((row, index) => leaderboardRowHtml(row, index + 1)).join("");
+      const captionPrefix = groupLabel ? escapeHtml(groupLabel) + ", " : "";
+      return '<div class="leaderboard-slice"><div class="leaderboard-slice-heading"><h4>' + escapeHtml(slice.descriptor.title) + "</h4><span>" + escapeHtml(slice.descriptor.details) + '</span></div><div class="table-wrap"><table class="leaderboard-table"><caption class="visually-hidden">' + captionPrefix + escapeHtml(slice.descriptor.title) + ", ordered by " + escapeHtml(leaderboardState.sortKey) + " " + escapeHtml(leaderboardState.sortDirection) + '</caption><thead><tr><th scope="col" class="num leaderboard-position">Order</th>' + LEADERBOARD_COLUMNS.map(leaderboardHeaderHtml).join("") + "</tr></thead><tbody>" + body + "</tbody></table></div></div>";
+    }).join("");
+  }
+  function leaderboardGroupingHtml(rows) {
+    if (!rows.length) return '<div class="empty">No measured row matches these leaderboard filters.</div>';
+    const grouping = leaderboardState.grouping;
+    if (grouping === "overall") {
+      return leaderboardSlicesHtml(rows, null);
+    }
+    const groupKey = grouping === "by-capability" ? leaderboardCapabilityClass : leaderboardHardwareFit;
     const groups = /* @__PURE__ */ new Map();
     for (const row of rows) {
-      const capabilityClass = leaderboardCapabilityClass(row);
-      const group = groups.get(capabilityClass) || [];
+      const key = groupKey(row);
+      const group = groups.get(key) || [];
       group.push(row);
-      groups.set(capabilityClass, group);
+      groups.set(key, group);
     }
-    if (!groups.size) return '<div class="empty">No measured row matches these leaderboard filters.</div>';
-    return [...groups.keys()].sort(capabilityClassSort).map((capabilityClass) => {
-      const groupRows = groups.get(capabilityClass);
-      const groupLabel = humanClass(capabilityClass);
-      const slices = /* @__PURE__ */ new Map();
-      for (const row of groupRows) {
-        const descriptor = leaderboardWorkloadSlice(row);
-        const slice = slices.get(descriptor.key) || { descriptor, rows: [] };
-        slice.rows.push(row);
-        slices.set(descriptor.key, slice);
-      }
-      const sliceHtml = [...slices.values()].sort((left, right) => leaderboardSliceSort(left.descriptor, right.descriptor)).map((slice) => {
-        const sliceRows = sortLeaderboardRows(slice.rows);
-        const body = sliceRows.map((row, index) => leaderboardRowHtml(row, index + 1)).join("");
-        return '<div class="leaderboard-slice"><div class="leaderboard-slice-heading"><h4>' + escapeHtml(slice.descriptor.title) + "</h4><span>" + escapeHtml(slice.descriptor.details) + '</span></div><div class="table-wrap"><table class="leaderboard-table"><caption class="visually-hidden">' + escapeHtml(groupLabel) + " capability, " + escapeHtml(slice.descriptor.title) + ", ordered by " + escapeHtml(leaderboardState.sortKey) + " " + escapeHtml(leaderboardState.sortDirection) + '</caption><thead><tr><th scope="col" class="num leaderboard-position">Order</th>' + LEADERBOARD_COLUMNS.map(leaderboardHeaderHtml).join("") + "</tr></thead><tbody>" + body + "</tbody></table></div></div>";
-      }).join("");
-      return '<div class="leaderboard-group"><div class="leaderboard-group-heading"><h3>' + escapeHtml(groupLabel) + " capability</h3><span>" + groupRows.length + " measured " + (groupRows.length === 1 ? "row" : "rows") + "</span></div>" + sliceHtml + "</div>";
+    const sortedKeys = grouping === "by-capability" ? [...groups.keys()].sort(capabilityClassSort) : [...groups.keys()].sort(hardwareFitSort);
+    return sortedKeys.map((key) => {
+      const groupRows = groups.get(key);
+      const groupLabel = humanClass(key);
+      const groupSuffix = grouping === "by-capability" ? " capability" : "";
+      const fullGroupLabel = groupLabel + groupSuffix;
+      return '<div class="leaderboard-group"><div class="leaderboard-group-heading"><h3>' + escapeHtml(fullGroupLabel) + "</h3><span>" + groupRows.length + " measured " + (groupRows.length === 1 ? "row" : "rows") + "</span></div>" + leaderboardSlicesHtml(groupRows, fullGroupLabel) + "</div>";
     }).join("");
   }
   function renderLeaderboardContent(root) {
@@ -1367,7 +1391,8 @@ const GENERATED_AT = "%%NOW%%";
     const statusOptions = leaderboardFilterOptions(VIEW, measuredStatusText);
     const rows = leaderboardFilteredRows();
     const sortColumn = LEADERBOARD_COLUMNS.find((column) => column.key === leaderboardState.sortKey);
-    root.innerHTML = '<div class="leaderboard-tools">' + leaderboardSelectHtml("leaderboard-capability", "Capability class", "All capability classes", capabilityOptions, leaderboardState.capability, humanClass) + leaderboardSelectHtml("leaderboard-model", "Model", "All models", modelOptions, leaderboardState.model) + leaderboardSelectHtml("leaderboard-workload", "Workload", "All workloads", workloadOptions, leaderboardState.workload) + leaderboardSelectHtml("leaderboard-status", "Status", "All statuses", statusOptions, leaderboardState.status) + '</div><div class="leaderboard-context"><p id="leaderboard-count" role="status" aria-live="polite">' + rows.length + " of " + VIEW.length + " measured rows shown; ordered by " + escapeHtml(sortColumn?.label || leaderboardState.sortKey) + " " + escapeHtml(leaderboardState.sortDirection === "asc" ? "ascending" : "descending") + ' within each comparable workload slice.</p></div><div class="notice info leaderboard-disclaimer" role="note"><b>Observational view only.</b> No score is calculated. Position reflects the current table order inside one capability class and one matching workload, target depth, context, parallelism, and KV profile; filters and sorting do not recalculate eligibility, dominance, or the recommendation.</div>' + leaderboardGroupsHtml(rows);
+    const groupingHtml = '<div class="leaderboard-filter"><label for="leaderboard-grouping">Grouping</label><select id="leaderboard-grouping" data-leaderboard-filter="grouping"><option value="overall"' + (leaderboardState.grouping === "overall" ? " selected" : "") + '>Overall</option><option value="by-capability"' + (leaderboardState.grouping === "by-capability" ? " selected" : "") + '>By capability class</option><option value="by-hardware-fit"' + (leaderboardState.grouping === "by-hardware-fit" ? " selected" : "") + ">By hardware fit</option></select></div>";
+    root.innerHTML = '<div class="leaderboard-tools">' + groupingHtml + leaderboardSelectHtml("leaderboard-capability", "Capability class", "All capability classes", capabilityOptions, leaderboardState.capability, humanClass) + leaderboardSelectHtml("leaderboard-model", "Model", "All models", modelOptions, leaderboardState.model) + leaderboardSelectHtml("leaderboard-workload", "Workload", "All workloads", workloadOptions, leaderboardState.workload) + leaderboardSelectHtml("leaderboard-status", "Status", "All statuses", statusOptions, leaderboardState.status) + '</div><div class="leaderboard-context"><p id="leaderboard-count" role="status" aria-live="polite">' + rows.length + " of " + VIEW.length + " measured rows shown; ordered by " + escapeHtml(sortColumn?.label || leaderboardState.sortKey) + " " + escapeHtml(leaderboardState.sortDirection === "asc" ? "ascending" : "descending") + ' within each comparable workload slice.</p></div><div class="notice info leaderboard-disclaimer" role="note"><b>Observational view only.</b> No score is calculated. Position reflects the current table order inside one capability class and one matching workload, target depth, context, parallelism, and KV profile; filters and sorting do not recalculate eligibility, dominance, or the recommendation.</div>' + leaderboardGroupingHtml(rows);
   }
   function bindLeaderboardControls(root) {
     if (!root || typeof root.addEventListener !== "function" || root.__calibrLeaderboardBound) return;

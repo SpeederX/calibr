@@ -124,6 +124,12 @@
   "max_context_cap": 262144,
   "_comment_cap": "Global sanity ceiling for the context sweep. Any context_candidates entry with ctx above this value is silently dropped at plan time. Set to 0 to disable. Today's highest sample-set model (Qwen3.5/3.6) caps at 262144, so this is a no-op for the curated samples but guards against accidentally pushing huge ctx values that no current GGUF supports.",
 
+  "recommendation": {
+    "context_floor_presets": { "low": 8192, "medium": 16384, "high": 32768 },
+    "context_floor_default": "medium",
+    "_comment": "Configurable context floor for the lowest-memory-usable-chat recommendation category: a run config is eligible only when its context is >= the resolved floor (a preset value, or an explicit manual override token count). A usable chat window needs room for role/persona instructions, conversation memory/synthesis, and relevant retrieved facts: 8192 (low) suits a short/no-memory chat, 16384 (medium) is the general-purpose default, 32768 (high) covers longer working context. The resolved value and its provenance ('preset:<name>' or 'manual') travel with the policy input and the decision."
+  },
+
   "wddm_detection": {
     "enable_shared_mem_counter": true,
     "shared_delta_confirm_mib": 500,
