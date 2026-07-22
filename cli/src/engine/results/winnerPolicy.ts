@@ -2,7 +2,8 @@ export type GuidedWinnerCategory =
   | "fastest-usable-eval"
   | "right-sized"
   | "best-balanced-config"
-  | "best-long-context";
+  | "best-long-context"
+  | "lowest-memory-usable-chat";
 
 export const GUIDED_CAPABILITY_CLASSES = [
   "micro",
@@ -176,6 +177,8 @@ export interface GuidedWinnerConstraints {
   requiredWorkloads: GuidedRequiredWorkload[];
   rankingWorkloadId: string | null;
   resourceConstraints?: GuidedAbsoluteResourceConstraint[];
+  contextFloorTokens?: number | null;
+  contextFloorProvenance?: string | null;
 }
 
 export interface GuidedWinnerCandidate<T extends WinnerPolicyResult = WinnerPolicyResult> {
@@ -222,6 +225,14 @@ export interface GuidedBalancedAxes {
   sharedClass: GuidedBalancedSharedClass;
 }
 
+export interface MemoryAxes {
+  attributableVramMib: number;
+  attributableVramSource: GuidedBalancedAxes["attributableVramSource"];
+  ramUsedPeakMib: number;
+  sharedPeakMib: number;
+  sharedClass: GuidedBalancedSharedClass;
+}
+
 export interface GuidedBalancedTradeoff {
   againstRunConfigId: string;
   betterOn: GuidedBalancedAxisId[];
@@ -258,8 +269,10 @@ export type GuidedWinnerIneligibilityReason =
   | "balanced_model_mismatch"
   | "balanced_target_identity_mismatch"
   | `balanced_metric_missing:${GuidedBalancedAxisId}`
+  | `memory_metric_missing:${GuidedBalancedAxisId}`
   | `resource_constraint_missing:${string}`
-  | `resource_constraint_failed:${string}`;
+  | `resource_constraint_failed:${string}`
+  | "context_below_floor";
 
 export interface GuidedWinnerEvidence {
   code:
@@ -293,6 +306,7 @@ export interface GuidedWinnerCandidateDecision<T extends WinnerPolicyResult = Wi
   rescueSourceKvIdentity: string | null;
   evidence: GuidedWinnerEvidence[];
   balancedAxes: GuidedBalancedAxes | null;
+  memoryAxes: MemoryAxes | null;
   tradeoffs: GuidedBalancedTradeoff[];
   dominatedByRunConfigIds: string[];
 }
@@ -322,7 +336,9 @@ export type GuidedConstraintError =
   | "resource_constraint_invalid"
   | "resource_constraint_provenance_missing"
   | "resource_constraint_percentage_not_supported"
-  | "resource_constraint_relative_not_supported";
+  | "resource_constraint_relative_not_supported"
+  | "context_floor_invalid"
+  | "context_floor_provenance_missing";
 
 export interface GuidedWinnerPolicyDecision<T extends WinnerPolicyResult = WinnerPolicyResult> {
   status: "winner" | "no-winner";
@@ -333,7 +349,8 @@ export interface GuidedWinnerPolicyDecision<T extends WinnerPolicyResult = Winne
     | "incomplete_candidate_coverage"
     | "incomplete_balanced_evidence"
     | "ambiguous_top_candidates"
-    | "ambiguous_balanced_tradeoff";
+    | "ambiguous_balanced_tradeoff"
+    | "ambiguous_memory_tradeoff";
   category: GuidedWinnerCategory;
   constraints: GuidedWinnerConstraints;
   constraintErrors: GuidedConstraintError[];
@@ -503,6 +520,17 @@ export function validateGuidedWinnerConstraints(constraints: GuidedWinnerConstra
       errors.add("resource_constraint_relative_not_supported");
     }
   }
+
+  const contextFloorTokens = optionalFiniteNumber(constraints.contextFloorTokens);
+  if (contextFloorTokens !== null) {
+    if (contextFloorTokens <= 0 || !Number.isInteger(contextFloorTokens)) {
+      errors.add("context_floor_invalid");
+    }
+    if (!nonEmpty(constraints.contextFloorProvenance)) {
+      errors.add("context_floor_provenance_missing");
+    }
+  }
+
   return [...errors];
 }
 
@@ -640,6 +668,12 @@ const BALANCED_AXIS_IDS: readonly GuidedBalancedAxisId[] = [
   "sharedClass",
 ];
 
+const MEMORY_AXIS_IDS: readonly GuidedBalancedAxisId[] = [
+  "attributableVramMib",
+  "ramUsedPeakMib",
+  "sharedClass",
+];
+
 function sharedClassForPeak(sharedPeakMib: number): GuidedBalancedSharedClass {
   if (sharedPeakMib < SHARED_ALLOCATION_EVIDENCE_MIB) return "below-material-shared";
   if (sharedPeakMib < SHARED_PRESSURE_EVIDENCE_MIB) return "shared-allocated";
@@ -698,6 +732,49 @@ function balancedAxesForWorkload<T extends WinnerPolicyResult>(
       targetEvalTps,
       targetPreparationMs,
       targetPreparationSource,
+      attributableVramMib,
+      attributableVramSource,
+      ramUsedPeakMib,
+      sharedPeakMib,
+      sharedClass: sharedClassForPeak(sharedPeakMib),
+    },
+    missing: [],
+  };
+}
+
+function memoryAxesForWorkload<T extends WinnerPolicyResult>(
+  workload: GuidedWorkloadDecision<T> | null,
+): { axes: MemoryAxes | null; missing: GuidedBalancedAxisId[] } {
+  const row = workload?.status === "observed" ? workload.result : null;
+  if (!row || !workload) return { axes: null, missing: [...MEMORY_AXIS_IDS] };
+
+  const missing: GuidedBalancedAxisId[] = [];
+  const processVram = optionalFiniteNumber(row.vram_process_peak_mib);
+  const totalVram = optionalFiniteNumber(row.vram_total_peak_mib);
+  const baselineVram = optionalFiniteNumber(row.vram_baseline_mib);
+  let attributableVramMib: number | null = null;
+  let attributableVramSource: GuidedBalancedAxes["attributableVramSource"] | null = null;
+  if (processVram !== null && processVram >= 0) {
+    attributableVramMib = processVram;
+    attributableVramSource = "vram_process_peak_mib";
+  } else if (totalVram !== null && totalVram >= 0 && baselineVram !== null && baselineVram >= 0) {
+    attributableVramMib = Math.max(0, totalVram - baselineVram);
+    attributableVramSource = "vram_total_peak_mib_minus_baseline";
+  } else {
+    missing.push("attributableVramMib");
+  }
+
+  const ramUsedPeakMib = optionalFiniteNumber(row.ram_used_peak_mib);
+  if (ramUsedPeakMib === null || ramUsedPeakMib < 0) missing.push("ramUsedPeakMib");
+  const sharedPeakMib = optionalFiniteNumber(row.shared_peak_mib);
+  if (sharedPeakMib === null || sharedPeakMib < 0) missing.push("sharedClass");
+
+  if (missing.length > 0 || attributableVramMib === null || attributableVramSource === null
+    || ramUsedPeakMib === null || sharedPeakMib === null) {
+    return { axes: null, missing };
+  }
+  return {
+    axes: {
       attributableVramMib,
       attributableVramSource,
       ramUsedPeakMib,
@@ -808,6 +885,7 @@ interface CategoryEligibilityRules {
   requiresCapabilityMetadata: boolean;
   requiresKnownKvProfile: boolean;
   requiresBalancedEvidence: boolean;
+  requiresMemoryEvidence: boolean;
 }
 
 const CATEGORY_ELIGIBILITY_RULES: Readonly<Record<GuidedWinnerCategory, CategoryEligibilityRules>> = {
@@ -815,16 +893,19 @@ const CATEGORY_ELIGIBILITY_RULES: Readonly<Record<GuidedWinnerCategory, Category
     requiresCapabilityMetadata: false,
     requiresKnownKvProfile: false,
     requiresBalancedEvidence: false,
+    requiresMemoryEvidence: false,
   },
   "right-sized": {
     requiresCapabilityMetadata: true,
     requiresKnownKvProfile: true,
     requiresBalancedEvidence: false,
+    requiresMemoryEvidence: false,
   },
   "best-balanced-config": {
     requiresCapabilityMetadata: false,
     requiresKnownKvProfile: true,
     requiresBalancedEvidence: true,
+    requiresMemoryEvidence: false,
   },
   "best-long-context": {
     // Everything fastest-usable-eval requires today, unchanged: candidate
@@ -833,6 +914,13 @@ const CATEGORY_ELIGIBILITY_RULES: Readonly<Record<GuidedWinnerCategory, Category
     requiresCapabilityMetadata: false,
     requiresKnownKvProfile: false,
     requiresBalancedEvidence: false,
+    requiresMemoryEvidence: false,
+  },
+  "lowest-memory-usable-chat": {
+    requiresCapabilityMetadata: false,
+    requiresKnownKvProfile: false,
+    requiresBalancedEvidence: false,
+    requiresMemoryEvidence: true,
   },
 };
 
@@ -914,6 +1002,18 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
     else if (expectedParallelism !== null && observedParallelism !== expectedParallelism) reasons.add("parallelism_mismatch");
   }
 
+  const contextFloor = optionalFiniteNumber(constraints.contextFloorTokens);
+  if (contextFloor !== null && contextFloor > 0) {
+    for (const { result } of rows) {
+      if (!result) continue;
+      const observedContext = resultContext(result);
+      if (observedContext !== null && observedContext < contextFloor) {
+        reasons.add("context_below_floor");
+        break;
+      }
+    }
+  }
+
   const rankingWorkloadId = nonEmpty(constraints.rankingWorkloadId);
   const rankingWorkload = workloadDecisions.find((workload) => workload.definition.id === rankingWorkloadId) ?? null;
   const rankingEvalTps = rankingWorkload?.status === "observed" ? rankingWorkload.evalTps : null;
@@ -959,6 +1059,13 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
     }
   }
 
+  const memoryObservation = CATEGORY_ELIGIBILITY_RULES[category].requiresMemoryEvidence
+    ? memoryAxesForWorkload(rankingWorkload)
+    : { axes: null as MemoryAxes | null, missing: [] as GuidedBalancedAxisId[] };
+  if (CATEGORY_ELIGIBILITY_RULES[category].requiresMemoryEvidence && reasons.size === 0) {
+    for (const axis of memoryObservation.missing) reasons.add(`memory_metric_missing:${axis}`);
+  }
+
   return {
     candidate,
     eligible: reasons.size === 0,
@@ -974,6 +1081,7 @@ export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
     rescueSourceKvIdentity: null,
     evidence,
     balancedAxes: balancedObservation.axes,
+    memoryAxes: memoryObservation.axes,
     tradeoffs: [],
     dominatedByRunConfigIds: [],
   };
@@ -1071,27 +1179,45 @@ function withIneligibilityReason<T extends WinnerPolicyResult>(
   };
 }
 
+function comparisonAxes<T extends WinnerPolicyResult>(
+  decision: GuidedWinnerCandidateDecision<T>,
+): GuidedBalancedAxes | MemoryAxes | null {
+  return decision.balancedAxes ?? decision.memoryAxes;
+}
+
+function axisNumberValue(axes: GuidedBalancedAxes | MemoryAxes, axis: GuidedBalancedAxisId): number {
+  if (axis === "sharedClass") return balancedSharedClassRank(axes.sharedClass);
+  if (axis === "targetEvalTps") return (axes as GuidedBalancedAxes).targetEvalTps;
+  if (axis === "targetPreparationMs") return (axes as GuidedBalancedAxes).targetPreparationMs;
+  if (axis === "attributableVramMib") return axes.attributableVramMib;
+  if (axis === "ramUsedPeakMib") return axes.ramUsedPeakMib;
+  return 0;
+}
+
 function balancedAxisComparison(
-  left: GuidedBalancedAxes,
-  right: GuidedBalancedAxes,
+  left: GuidedBalancedAxes | MemoryAxes,
+  right: GuidedBalancedAxes | MemoryAxes,
   axis: GuidedBalancedAxisId,
 ): number {
-  const leftValue = axis === "sharedClass" ? balancedSharedClassRank(left.sharedClass) : left[axis];
-  const rightValue = axis === "sharedClass" ? balancedSharedClassRank(right.sharedClass) : right[axis];
+  const leftValue = axisNumberValue(left, axis);
+  const rightValue = axisNumberValue(right, axis);
   if (leftValue === rightValue) return 0;
   if (axis === "targetEvalTps") return leftValue > rightValue ? 1 : -1;
   return leftValue < rightValue ? 1 : -1;
 }
 
-function balancedTradeoff(
-  left: GuidedWinnerCandidateDecision,
-  right: GuidedWinnerCandidateDecision,
+function balancedTradeoff<T extends WinnerPolicyResult>(
+  left: GuidedWinnerCandidateDecision<T>,
+  right: GuidedWinnerCandidateDecision<T>,
+  axisIds: readonly GuidedBalancedAxisId[] = BALANCED_AXIS_IDS,
 ): GuidedBalancedTradeoff {
+  const leftAxes = comparisonAxes(left)!;
+  const rightAxes = comparisonAxes(right)!;
   const betterOn: GuidedBalancedAxisId[] = [];
   const worseOn: GuidedBalancedAxisId[] = [];
   const equalOn: GuidedBalancedAxisId[] = [];
-  for (const axis of BALANCED_AXIS_IDS) {
-    const comparison = balancedAxisComparison(left.balancedAxes!, right.balancedAxes!, axis);
+  for (const axis of axisIds) {
+    const comparison = balancedAxisComparison(leftAxes, rightAxes, axis);
     if (comparison > 0) betterOn.push(axis);
     else if (comparison < 0) worseOn.push(axis);
     else equalOn.push(axis);
@@ -1104,13 +1230,16 @@ function balancedTradeoff(
   };
 }
 
-function balancedDominates(
-  left: GuidedWinnerCandidateDecision,
-  right: GuidedWinnerCandidateDecision,
+function balancedDominates<T extends WinnerPolicyResult>(
+  left: GuidedWinnerCandidateDecision<T>,
+  right: GuidedWinnerCandidateDecision<T>,
+  axisIds: readonly GuidedBalancedAxisId[] = BALANCED_AXIS_IDS,
 ): boolean {
-  if (!left.balancedAxes || !right.balancedAxes) return false;
-  const comparisons = BALANCED_AXIS_IDS.map((axis) =>
-    balancedAxisComparison(left.balancedAxes!, right.balancedAxes!, axis));
+  const leftAxes = comparisonAxes(left);
+  const rightAxes = comparisonAxes(right);
+  if (!leftAxes || !rightAxes) return false;
+  const comparisons = axisIds.map((axis) =>
+    balancedAxisComparison(leftAxes, rightAxes, axis));
   return comparisons.every((comparison) => comparison >= 0)
     && comparisons.some((comparison) => comparison > 0);
 }
@@ -1137,15 +1266,17 @@ function balancedScopeMismatch<T extends WinnerPolicyResult>(
 
 function decorateBalancedCandidates<T extends WinnerPolicyResult>(
   candidates: Array<GuidedWinnerCandidateDecision<T>>,
+  axisIds: readonly GuidedBalancedAxisId[] = BALANCED_AXIS_IDS,
 ): Array<GuidedWinnerCandidateDecision<T>> {
   return candidates.map((candidate) => {
-    if (!candidate.eligible || !candidate.balancedAxes) return candidate;
-    const peers = candidates.filter((other) => other !== candidate && other.eligible && other.balancedAxes);
+    const candidateAxes = comparisonAxes(candidate);
+    if (!candidate.eligible || !candidateAxes) return candidate;
+    const peers = candidates.filter((other) => other !== candidate && other.eligible && comparisonAxes(other));
     return {
       ...candidate,
-      tradeoffs: peers.map((other) => balancedTradeoff(candidate, other)),
+      tradeoffs: peers.map((other) => balancedTradeoff(candidate, other, axisIds)),
       dominatedByRunConfigIds: peers
-        .filter((other) => balancedDominates(other, candidate))
+        .filter((other) => balancedDominates(other, candidate, axisIds))
         .map((other) => other.candidate.runConfigId),
     };
   });
@@ -1669,6 +1800,72 @@ export function evaluateGuidedWinnerPolicy<T extends WinnerPolicyResult>(
     };
   }
 
+  if (input.category === "lowest-memory-usable-chat") {
+    const isMemoryEvidenceReason = (reason: GuidedWinnerIneligibilityReason): boolean =>
+      reason.startsWith("memory_metric_missing:");
+    const incompleteMemoryEvidence = candidates.some((candidate) => {
+      const hasIncompleteEvidence = candidate.ineligibilityReasons.some(isMemoryEvidenceReason);
+      return hasIncompleteEvidence && candidate.ineligibilityReasons.every(isMemoryEvidenceReason);
+    });
+    if (incompleteMemoryEvidence) {
+      return { ...base(), status: "no-winner", reason: "incomplete_balanced_evidence", winner: null };
+    }
+
+    const primaryAvailable = candidates.some((candidate) =>
+      candidate.eligible && candidate.kvProfile !== "q4-rescue");
+    if (primaryAvailable) {
+      candidates = candidates.map((candidate) =>
+        candidate.eligible && candidate.kvProfile === "q4-rescue"
+          ? withIneligibilityReason(candidate, "q4_primary_available")
+          : candidate);
+    }
+
+    const eligibleBeforeScope = candidates.filter((candidate) => candidate.eligible);
+    if (eligibleBeforeScope.length === 0) {
+      return { ...base(), status: "no-winner", reason: "no_eligible_candidate", winner: null };
+    }
+
+    const rankingWorkloadId = nonEmpty(input.constraints.rankingWorkloadId)!;
+    const scopeMismatch = balancedScopeMismatch(eligibleBeforeScope, rankingWorkloadId);
+    if (scopeMismatch.model || scopeMismatch.target) {
+      candidates = candidates.map((candidate) => {
+        if (!candidate.eligible) return candidate;
+        return withIneligibilityReason(
+          candidate,
+          scopeMismatch.model ? "balanced_model_mismatch" : "balanced_target_identity_mismatch",
+        );
+      });
+      return { ...base(), status: "no-winner", reason: "incomplete_balanced_evidence", winner: null };
+    }
+
+    candidates = decorateBalancedCandidates(candidates, MEMORY_AXIS_IDS);
+    const memoryFrontier = candidates.filter((candidate) =>
+      candidate.eligible && candidate.memoryAxes && candidate.dominatedByRunConfigIds.length === 0);
+    const memoryBase = { ...base(), balancedFrontier: memoryFrontier };
+    if (memoryFrontier.length === 1) {
+      return {
+        ...memoryBase,
+        status: "winner",
+        reason: "winner_selected",
+        winner: memoryFrontier[0],
+      };
+    }
+    if (memoryFrontier.length === 0) {
+      return {
+        ...memoryBase,
+        status: "no-winner",
+        reason: "no_eligible_candidate",
+        winner: null,
+      };
+    }
+    return {
+      ...memoryBase,
+      status: "no-winner",
+      reason: "ambiguous_memory_tradeoff",
+      winner: null,
+    };
+  }
+
   const order = CATEGORY_ORDER[input.category];
   const eligible = candidates.filter((candidate) => candidate.eligible).sort(order);
   if (eligible.length === 0) {
@@ -1814,6 +2011,33 @@ export const CATEGORY_DEFINITIONS: Readonly<Record<DescribableWinnerCategory, Ca
     known_tradeoffs: "Rewards context capacity, not speed: a slower high-context configuration "
       + "outranks a faster low-context one by design. Ignores capability class and every "
       + "balanced-resource axis (VRAM/RAM/shared) entirely.",
+  },
+  "lowest-memory-usable-chat": {
+    objective_metric: "Minimize memory via an exact Pareto frontier over three observed target-row "
+      + "axes: attributable VRAM (attributableVramMib), ram_used_peak_mib, and the shared-allocation "
+      + "class (sharedClass). No weights, no epsilon. Measured eval is NOT an objective axis and NOT a "
+      + "tie-break -- speed is a constraint only (the eval-floor gate).",
+    eligibility_constraints: [
+      "everything fastest-usable-eval requires today, unchanged (row role, workload/baseline "
+        + "observation and eval floor, context/parallelism match, verified q4 rescue, kv_pressure "
+        + "blocking values: paging-correlated, expected-oom, allocation-failed ineligible, failures "
+        + "excluded)",
+      "run-config context must be >= the resolved context floor (context_below_floor otherwise)",
+      "all three memory axes must be observed on the ranking workload row "
+        + "(memory_metric_missing:<axis> otherwise)",
+      "the compared set must be a single model and a single target scope (balanced_model_mismatch / "
+        + "balanced_target_identity_mismatch at the policy level)",
+    ],
+    baseline_role: "Same as fastest-usable-eval: baseline is the candidate's own recorded baseline "
+      + "row (rowRole === \"candidate\"); it is never compared against an untargeted raw or fair "
+      + "control.",
+    claim_gate: "Exactly one non-dominated candidate produces winner_selected. Two or more "
+      + "non-dominated alternatives return no-winner / ambiguous_memory_tradeoff and stay visible "
+      + "with their pairwise tradeoffs. The claim must annotate model_storage / paging_state (e.g. "
+      + "\"file-backed, no paging-correlated degradation observed\") so disk-backed winners are "
+      + "stated, not hidden.",
+    known_tradeoffs: "Min-memory can pick a smaller model than the hardware could host; the "
+      + "context+eval floors are what keep it honest. Deliberately adds no new disk-speed metric.",
   },
   "best-balanced-model": {
     objective_metric: "Within each observed capability class, union every exact model's own "

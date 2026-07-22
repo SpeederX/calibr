@@ -19,6 +19,7 @@ const CATEGORIES = [
   "best-balanced-config",
   "best-balanced-model",
   "best-long-context",
+  "lowest-memory-usable-chat",
 ];
 const REQUIRED_FIELDS = ["objective_metric", "eligibility_constraints", "baseline_role", "claim_gate", "known_tradeoffs"];
 
@@ -103,7 +104,7 @@ function candidateWithKvType(kType, vType) {
   };
 }
 
-test("category registry is exhaustive: exactly the five categories, all five fields present", () => {
+test("category registry is exhaustive: exactly the six categories, all five fields present", () => {
   assert.deepEqual(Object.keys(CATEGORY_DEFINITIONS).sort(), [...CATEGORIES].sort());
   for (const category of CATEGORIES) {
     const definition = describeCategory(category);
@@ -167,6 +168,19 @@ test("best-long-context registry content: context-only objective, fastest-usable
   assert.match(definition.known_tradeoffs, /not speed/);
 });
 
+test("lowest-memory-usable-chat registry content: 3-axis memory Pareto objective, memory evidence required", () => {
+  const definition = describeCategory("lowest-memory-usable-chat");
+  assert.match(definition.objective_metric, /Pareto frontier/i);
+  assert.ok(definition.objective_metric.includes("attributableVramMib"));
+  assert.ok(definition.objective_metric.includes("ram_used_peak_mib"));
+  assert.ok(definition.objective_metric.includes("sharedClass"));
+  assert.ok(definition.eligibility_constraints.some((c) => c.includes("context_below_floor")));
+  assert.ok(definition.eligibility_constraints.some((c) => c.includes("memory_metric_missing")));
+  assert.match(definition.claim_gate, /ambiguous_memory_tradeoff/);
+  assert.ok(definition.claim_gate.includes("model_storage") || definition.claim_gate.includes("paging_state"));
+  assert.match(definition.known_tradeoffs, /smaller model/i);
+});
+
 test("registry's capability-metadata claim matches evaluateGuidedWinnerCandidate reason codes", () => {
   const constraints = guidedConstraints();
   const missingCapability = guidedCandidate({ capabilityTotalParams: null, capabilitySource: null });
@@ -220,6 +234,25 @@ test("registry's balanced-evidence claim matches evaluateGuidedWinnerCandidate r
   const balanced = evaluateGuidedWinnerCandidate(missingRamAxis, constraints, "best-balanced-config");
   assert.ok(balanced.ineligibilityReasons.some((reason) => reason.startsWith("balanced_metric_missing")),
     "best-balanced-config must require every balanced axis, per its registry entry");
+});
+
+test("registry's memory-evidence claim matches evaluateGuidedWinnerCandidate reason codes", () => {
+  const constraints = guidedConstraints();
+  const base = guidedCandidate();
+  const missingRamAxis = {
+    ...base,
+    workloads: {
+      "target-fill": { ...base.workloads["target-fill"], ram_used_peak_mib: undefined },
+    },
+  };
+
+  const fastest = evaluateGuidedWinnerCandidate(missingRamAxis, constraints, "fastest-usable-eval");
+  assert.ok(!fastest.ineligibilityReasons.some((reason) => reason.startsWith("memory_metric_missing")),
+    "fastest-usable-eval must not evaluate memory axes, per its registry entry");
+
+  const memory = evaluateGuidedWinnerCandidate(missingRamAxis, constraints, "lowest-memory-usable-chat");
+  assert.ok(memory.ineligibilityReasons.some((reason) => reason.startsWith("memory_metric_missing")),
+    "lowest-memory-usable-chat must require every memory axis, per its registry entry");
 });
 
 test("best-balanced-model happy path reaches the literal reason its registry claim_gate names", () => {
