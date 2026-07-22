@@ -65,6 +65,12 @@ test('Report V2 leaderboard stays observational and capability-scoped', () => {
   assert.match(app, /within each comparable workload slice/);
   assert.match(app, /filters and sorting do not recalculate eligibility, dominance, or the recommendation/);
   assert.doesNotMatch(app, /leaderboardScore|compositeScore/);
+  assert.ok(app.includes('"leaderboard-grouping"'), 'grouping select present');
+  assert.ok(app.includes('"overall"'), 'grouping option overall');
+  assert.ok(app.includes('"by-capability"'), 'grouping option by-capability');
+  assert.ok(app.includes('"by-hardware-fit"'), 'grouping option by-hardware-fit');
+  assert.ok(app.includes('function leaderboardHardwareFit'), 'leaderboardHardwareFit function present');
+  assert.ok(app.indexOf('"overall"') < app.indexOf('"by-capability"'), 'overall is default (appears first)');
 });
 
 test('Report V2 leaderboard positions are scoped to recorded workload slices', () => {

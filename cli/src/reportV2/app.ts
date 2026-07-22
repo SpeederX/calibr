@@ -1040,6 +1040,11 @@ function leaderboardCapabilityClass(row) {
   return measured || linked || "unknown";
 }
 
+function leaderboardHardwareFit(row) {
+  const fit = String(row?.resource_fit || "").trim().toLowerCase();
+  return fit || "unclassified";
+}
+
 function leaderboardModelLabel(row) {
   return modelIdentityLabel({
     model:row?.model || "Unknown model",
@@ -1060,6 +1065,7 @@ const LEADERBOARD_COLUMNS = Object.freeze([
 ]);
 
 const leaderboardState = {
+  grouping:"overall",
   capability:"all",
   model:"all",
   workload:"all",
@@ -1156,6 +1162,16 @@ function capabilityClassSort(left, right) {
   return normalizedLeft - normalizedRight || left.localeCompare(right);
 }
 
+const HARDWARE_FIT_ORDER = Object.freeze(["light-fit", "comfortable", "loaded", "max-usage", "stretch", "unknown", "unclassified"]);
+
+function hardwareFitSort(left, right) {
+  const leftIndex = HARDWARE_FIT_ORDER.indexOf(left);
+  const rightIndex = HARDWARE_FIT_ORDER.indexOf(right);
+  const normalizedLeft = leftIndex < 0 ? HARDWARE_FIT_ORDER.length : leftIndex;
+  const normalizedRight = rightIndex < 0 ? HARDWARE_FIT_ORDER.length : rightIndex;
+  return normalizedLeft - normalizedRight || left.localeCompare(right);
+}
+
 function positiveRecordedNumber(value) {
   const number = finite(value);
   return number !== null && number > 0 ? number : null;
@@ -1243,40 +1259,54 @@ function leaderboardSliceSort(left, right) {
     || left.details.localeCompare(right.details, undefined, { numeric:true, sensitivity:"base" });
 }
 
-function leaderboardGroupsHtml(rows) {
+function leaderboardSlicesHtml(rows, groupLabel) {
+  const slices = new Map();
+  for (const row of rows) {
+    const descriptor = leaderboardWorkloadSlice(row);
+    const slice = slices.get(descriptor.key) || { descriptor, rows:[] };
+    slice.rows.push(row);
+    slices.set(descriptor.key, slice);
+  }
+  return [...slices.values()].sort((left, right) => leaderboardSliceSort(left.descriptor, right.descriptor))
+    .map(slice => {
+      const sliceRows = sortLeaderboardRows(slice.rows);
+      const body = sliceRows.map((row, index) => leaderboardRowHtml(row, index + 1)).join("");
+      const captionPrefix = groupLabel ? esc(groupLabel) + ', ' : '';
+      return '<div class="leaderboard-slice"><div class="leaderboard-slice-heading"><h4>' + esc(slice.descriptor.title)
+        + '</h4><span>' + esc(slice.descriptor.details) + '</span></div>'
+        + '<div class="table-wrap"><table class="leaderboard-table"><caption class="visually-hidden">'
+        + captionPrefix + esc(slice.descriptor.title) + ', ordered by '
+        + esc(leaderboardState.sortKey) + ' ' + esc(leaderboardState.sortDirection) + '</caption>'
+        + '<thead><tr><th scope="col" class="num leaderboard-position">Order</th>'
+        + LEADERBOARD_COLUMNS.map(leaderboardHeaderHtml).join("") + '</tr></thead><tbody>' + body + '</tbody></table></div></div>';
+    }).join("");
+}
+
+function leaderboardGroupingHtml(rows) {
+  if (!rows.length) return '<div class="empty">No measured row matches these leaderboard filters.</div>';
+  const grouping = leaderboardState.grouping;
+  if (grouping === "overall") {
+    return leaderboardSlicesHtml(rows, null);
+  }
+  const groupKey = grouping === "by-capability" ? leaderboardCapabilityClass : leaderboardHardwareFit;
   const groups = new Map();
   for (const row of rows) {
-    const capabilityClass = leaderboardCapabilityClass(row);
-    const group = groups.get(capabilityClass) || [];
+    const key = groupKey(row);
+    const group = groups.get(key) || [];
     group.push(row);
-    groups.set(capabilityClass, group);
+    groups.set(key, group);
   }
-  if (!groups.size) return '<div class="empty">No measured row matches these leaderboard filters.</div>';
-  return [...groups.keys()].sort(capabilityClassSort).map(capabilityClass => {
-    const groupRows = groups.get(capabilityClass);
-    const groupLabel = humanClass(capabilityClass);
-    const slices = new Map();
-    for (const row of groupRows) {
-      const descriptor = leaderboardWorkloadSlice(row);
-      const slice = slices.get(descriptor.key) || { descriptor, rows:[] };
-      slice.rows.push(row);
-      slices.set(descriptor.key, slice);
-    }
-    const sliceHtml = [...slices.values()].sort((left, right) => leaderboardSliceSort(left.descriptor, right.descriptor))
-      .map(slice => {
-        const sliceRows = sortLeaderboardRows(slice.rows);
-        const body = sliceRows.map((row, index) => leaderboardRowHtml(row, index + 1)).join("");
-        return '<div class="leaderboard-slice"><div class="leaderboard-slice-heading"><h4>' + esc(slice.descriptor.title)
-          + '</h4><span>' + esc(slice.descriptor.details) + '</span></div>'
-          + '<div class="table-wrap"><table class="leaderboard-table"><caption class="visually-hidden">'
-          + esc(groupLabel) + ' capability, ' + esc(slice.descriptor.title) + ', ordered by '
-          + esc(leaderboardState.sortKey) + ' ' + esc(leaderboardState.sortDirection) + '</caption>'
-          + '<thead><tr><th scope="col" class="num leaderboard-position">Order</th>'
-          + LEADERBOARD_COLUMNS.map(leaderboardHeaderHtml).join("") + '</tr></thead><tbody>' + body + '</tbody></table></div></div>';
-      }).join("");
-    return '<div class="leaderboard-group"><div class="leaderboard-group-heading"><h3>' + esc(groupLabel)
-      + ' capability</h3><span>' + groupRows.length + ' measured ' + (groupRows.length === 1 ? "row" : "rows") + '</span></div>'
-      + sliceHtml + '</div>';
+  const sortedKeys = grouping === "by-capability"
+    ? [...groups.keys()].sort(capabilityClassSort)
+    : [...groups.keys()].sort(hardwareFitSort);
+  return sortedKeys.map(key => {
+    const groupRows = groups.get(key);
+    const groupLabel = humanClass(key);
+    const groupSuffix = grouping === "by-capability" ? ' capability' : '';
+    const fullGroupLabel = groupLabel + groupSuffix;
+    return '<div class="leaderboard-group"><div class="leaderboard-group-heading"><h3>' + esc(fullGroupLabel)
+      + '</h3><span>' + groupRows.length + ' measured ' + (groupRows.length === 1 ? "row" : "rows") + '</span></div>'
+      + leaderboardSlicesHtml(groupRows, fullGroupLabel) + '</div>';
   }).join("");
 }
 
@@ -1287,7 +1317,14 @@ function renderLeaderboardContent(root) {
   const statusOptions = leaderboardFilterOptions(VIEW, measuredStatusText);
   const rows = leaderboardFilteredRows();
   const sortColumn = LEADERBOARD_COLUMNS.find(column => column.key === leaderboardState.sortKey);
+  const groupingHtml = '<div class="leaderboard-filter"><label for="leaderboard-grouping">Grouping</label>'
+    + '<select id="leaderboard-grouping" data-leaderboard-filter="grouping">'
+    + '<option value="overall"' + (leaderboardState.grouping === "overall" ? " selected" : "") + '>Overall</option>'
+    + '<option value="by-capability"' + (leaderboardState.grouping === "by-capability" ? " selected" : "") + '>By capability class</option>'
+    + '<option value="by-hardware-fit"' + (leaderboardState.grouping === "by-hardware-fit" ? " selected" : "") + '>By hardware fit</option>'
+    + '</select></div>';
   root.innerHTML = '<div class="leaderboard-tools">'
+    + groupingHtml
     + leaderboardSelectHtml("leaderboard-capability", "Capability class", "All capability classes", capabilityOptions, leaderboardState.capability, humanClass)
     + leaderboardSelectHtml("leaderboard-model", "Model", "All models", modelOptions, leaderboardState.model)
     + leaderboardSelectHtml("leaderboard-workload", "Workload", "All workloads", workloadOptions, leaderboardState.workload)
@@ -1296,7 +1333,7 @@ function renderLeaderboardContent(root) {
     + rows.length + ' of ' + VIEW.length + ' measured rows shown; ordered by ' + esc(sortColumn?.label || leaderboardState.sortKey)
     + ' ' + esc(leaderboardState.sortDirection === "asc" ? "ascending" : "descending") + ' within each comparable workload slice.</p></div>'
     + '<div class="notice info leaderboard-disclaimer" role="note"><b>Observational view only.</b> No score is calculated. Position reflects the current table order inside one capability class and one matching workload, target depth, context, parallelism, and KV profile; filters and sorting do not recalculate eligibility, dominance, or the recommendation.</div>'
-    + leaderboardGroupsHtml(rows);
+    + leaderboardGroupingHtml(rows);
 }
 
 function bindLeaderboardControls(root) {
