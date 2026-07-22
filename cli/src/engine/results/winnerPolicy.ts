@@ -1,7 +1,8 @@
 export type GuidedWinnerCategory =
   | "fastest-usable-eval"
   | "right-sized"
-  | "best-balanced-config";
+  | "best-balanced-config"
+  | "best-long-context";
 
 export const GUIDED_CAPABILITY_CLASSES = [
   "micro",
@@ -825,6 +826,14 @@ const CATEGORY_ELIGIBILITY_RULES: Readonly<Record<GuidedWinnerCategory, Category
     requiresKnownKvProfile: true,
     requiresBalancedEvidence: true,
   },
+  "best-long-context": {
+    // Everything fastest-usable-eval requires today, unchanged: candidate
+    // role, baseline+target coverage, eval floor, and q4 rescue rules. The
+    // ranking axis is validated context, not capability or KV profile.
+    requiresCapabilityMetadata: false,
+    requiresKnownKvProfile: false,
+    requiresBalancedEvidence: false,
+  },
 };
 
 export function evaluateGuidedWinnerCandidate<T extends WinnerPolicyResult>(
@@ -1508,6 +1517,28 @@ function rightSizedOrder<T extends WinnerPolicyResult>(
   return 0;
 }
 
+// The candidate's validated context (baseline and every required workload
+// row are already constraint-checked to match, so baseline is a safe,
+// always-present read for any eligible candidate).
+function validatedContextTokens<T extends WinnerPolicyResult>(
+  decision: GuidedWinnerCandidateDecision<T>,
+): number | null {
+  return resultContext(decision.candidate.baseline);
+}
+
+function bestLongContextOrder<T extends WinnerPolicyResult>(
+  left: GuidedWinnerCandidateDecision<T>,
+  right: GuidedWinnerCandidateDecision<T>,
+): number {
+  const leftContext = validatedContextTokens(left) ?? -Infinity;
+  const rightContext = validatedContextTokens(right) ?? -Infinity;
+  if (leftContext !== rightContext) return rightContext - leftContext;
+  if (left.candidate.model === right.candidate.model) {
+    return (right.rankingEvalTps ?? -Infinity) - (left.rankingEvalTps ?? -Infinity);
+  }
+  return 0;
+}
+
 // Table-driven: both arms are a single comparator swap. equivalentTopCandidates
 // (below) stays branched on purpose -- its two arms are different tie-break
 // algorithms (single-axis equality vs. capability+model+kv+eval), not just a
@@ -1519,9 +1550,10 @@ interface CategoryOrderFn {
   ): number;
 }
 
-const CATEGORY_ORDER: Readonly<Record<"fastest-usable-eval" | "right-sized", CategoryOrderFn>> = {
+const CATEGORY_ORDER: Readonly<Record<"fastest-usable-eval" | "right-sized" | "best-long-context", CategoryOrderFn>> = {
   "fastest-usable-eval": fastestUsableOrder,
   "right-sized": rightSizedOrder,
+  "best-long-context": bestLongContextOrder,
 };
 
 function equivalentTopCandidates<T extends WinnerPolicyResult>(
@@ -1530,6 +1562,11 @@ function equivalentTopCandidates<T extends WinnerPolicyResult>(
   right: GuidedWinnerCandidateDecision<T>,
 ): boolean {
   if (category === "fastest-usable-eval") return left.rankingEvalTps === right.rankingEvalTps;
+  if (category === "best-long-context") {
+    if (validatedContextTokens(left) !== validatedContextTokens(right)) return false;
+    if (left.candidate.model !== right.candidate.model) return true;
+    return left.rankingEvalTps === right.rankingEvalTps;
+  }
   if (left.capabilityTotalParams !== right.capabilityTotalParams) return false;
   if (left.candidate.model !== right.candidate.model) return true;
   return left.kvRank === right.kvRank && left.rankingEvalTps === right.rankingEvalTps;
@@ -1758,6 +1795,25 @@ export const CATEGORY_DEFINITIONS: Readonly<Record<DescribableWinnerCategory, Ca
     known_tradeoffs: "Conservative by design: any pair that trades one axis for another (faster but "
       + "more VRAM, say) stays an unresolved tie rather than being collapsed by a hidden weighting, "
       + "at the cost of fewer single-winner recommendations.",
+  },
+  "best-long-context": {
+    objective_metric: "Maximize the candidate's validated run-config context in tokens (the "
+      + "baseline's constraint-checked context, matched across baseline and every required "
+      + "workload row); capability class and every balanced-resource axis are ignored.",
+    eligibility_constraints: [
+      "everything fastest-usable-eval requires today, unchanged (row role, workload/baseline "
+        + "observation and eval floor, context/parallelism match, verified q4 rescue)",
+    ],
+    baseline_role: "Same as fastest-usable-eval: baseline is the candidate's own recorded baseline "
+      + "row (rowRole === \"candidate\"); it is never compared against an untargeted raw or fair "
+      + "control.",
+    claim_gate: "Ties break only on exact equality of validated context (ambiguous_top_candidates "
+      + "when two different-model candidates match exactly). Equal top context within the same "
+      + "model then breaks on the higher measured target eval tokens/s, itself an exact-equality "
+      + "tie back to ambiguous_top_candidates.",
+    known_tradeoffs: "Rewards context capacity, not speed: a slower high-context configuration "
+      + "outranks a faster low-context one by design. Ignores capability class and every "
+      + "balanced-resource axis (VRAM/RAM/shared) entirely.",
   },
   "best-balanced-model": {
     objective_metric: "Within each observed capability class, union every exact model's own "
