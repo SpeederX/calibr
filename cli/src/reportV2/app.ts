@@ -1065,7 +1065,11 @@ const LEADERBOARD_COLUMNS = Object.freeze([
 ]);
 
 const leaderboardState = {
-  grouping:"overall",
+  // by-capability is the default so classes are never ranked across one
+  // another unless the viewer explicitly opts into "overall" or
+  // "by-hardware-fit" (both of which can share one table across capability
+  // classes - see leaderboardDisclaimerText below).
+  grouping:"by-capability",
   capability:"all",
   model:"all",
   workload:"all",
@@ -1310,6 +1314,22 @@ function leaderboardGroupingHtml(rows) {
   }).join("");
 }
 
+function leaderboardDisclaimerText() {
+  // by-capability is the only grouping that guarantees every rendered table
+  // stays inside one capability class; overall and by-hardware-fit slice by
+  // workload fingerprint (or hardware fit) only; a 3B and a 35B model can
+  // share a workload/context/parallelism/KV slice and land in one table in
+  // those modes. The claim must stay accurate for whichever grouping is
+  // actually active, not just the default.
+  const scopedToCapability = leaderboardState.grouping === "by-capability";
+  const scopeClause = scopedToCapability
+    ? "Position reflects the current table order inside one capability class and one matching workload, target depth, context, parallelism, and KV profile"
+    : "Position reflects the current table order inside one matching workload, target depth, context, parallelism, and KV profile only; rows from different capability classes can share one table in this grouping, and their order is a display order, not a cross-class ranking";
+  return '<div class="notice info leaderboard-disclaimer" role="note"><b>Observational view only.</b> No score is calculated. '
+    + scopeClause
+    + '; filters and sorting do not recalculate eligibility, dominance, or the recommendation.</div>';
+}
+
 function renderLeaderboardContent(root) {
   const capabilityOptions = leaderboardFilterOptions(VIEW, leaderboardCapabilityClass).sort(capabilityClassSort);
   const modelOptions = leaderboardFilterOptions(VIEW, leaderboardModelLabel);
@@ -1332,7 +1352,7 @@ function renderLeaderboardContent(root) {
     + '</div><div class="leaderboard-context"><p id="leaderboard-count" role="status" aria-live="polite">'
     + rows.length + ' of ' + VIEW.length + ' measured rows shown; ordered by ' + esc(sortColumn?.label || leaderboardState.sortKey)
     + ' ' + esc(leaderboardState.sortDirection === "asc" ? "ascending" : "descending") + ' within each comparable workload slice.</p></div>'
-    + '<div class="notice info leaderboard-disclaimer" role="note"><b>Observational view only.</b> No score is calculated. Position reflects the current table order inside one capability class and one matching workload, target depth, context, parallelism, and KV profile; filters and sorting do not recalculate eligibility, dominance, or the recommendation.</div>'
+    + leaderboardDisclaimerText()
     + leaderboardGroupingHtml(rows);
 }
 

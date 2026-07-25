@@ -301,7 +301,7 @@
     <p id="report-subtitle">Decision first, measured evidence second.</p>
   </div>
   <section id="summary"><h2 id="summary-heading">Run summary</h2><div id="summary-content"></div></section>
-  <section id="leaderboard"><h2>Measured leaderboard</h2><p class="lede">Explore absolute benchmark results in comparable workload slices. Group by overall, capability class, or hardware fit — the view stays observational and does not change the recommendation.</p><div id="leaderboard-content"></div></section>
+  <section id="leaderboard"><h2>Measured leaderboard</h2><p class="lede">Explore absolute benchmark results in comparable workload slices, grouped by capability class by default so classes, target depths, contexts, parallelism, and KV profiles are never ranked across one another. Overall and by-hardware-fit are opt-in groupings that can mix capability classes in one table; this view never changes the recommendation.</p><div id="leaderboard-content"></div></section>
   <section id="decision"><h2>Decision</h2><div id="decision-content"></div></section>
   <section id="coverage"><h2>Target coverage</h2><p class="lede">Baseline and required target workloads recorded for recommendation evaluation, when requested.</p><div id="coverage-content"></div></section>
   <section id="comparison"><h2>Compare measured options</h2><p class="lede">Select two measured model configurations. Absolute values are authoritative; the radar is a display-only view and does not change the recommendation.</p><div id="comparison-content"></div></section>
@@ -1204,7 +1204,11 @@ const GENERATED_AT = "%%NOW%%";
     { key: "shared", label: "Shared", numeric: true, defaultDirection: "asc", explanation: "Absolute observed WDDM shared allocation in MiB. Lower values sort first by default." }
   ]);
   var leaderboardState = {
-    grouping: "overall",
+    // by-capability is the default so classes are never ranked across one
+    // another unless the viewer explicitly opts into "overall" or
+    // "by-hardware-fit" (both of which can share one table across capability
+    // classes - see leaderboardDisclaimerText below).
+    grouping: "by-capability",
     capability: "all",
     model: "all",
     workload: "all",
@@ -1384,6 +1388,11 @@ const GENERATED_AT = "%%NOW%%";
       return '<div class="leaderboard-group"><div class="leaderboard-group-heading"><h3>' + escapeHtml(fullGroupLabel) + "</h3><span>" + groupRows.length + " measured " + (groupRows.length === 1 ? "row" : "rows") + "</span></div>" + leaderboardSlicesHtml(groupRows, fullGroupLabel) + "</div>";
     }).join("");
   }
+  function leaderboardDisclaimerText() {
+    const scopedToCapability = leaderboardState.grouping === "by-capability";
+    const scopeClause = scopedToCapability ? "Position reflects the current table order inside one capability class and one matching workload, target depth, context, parallelism, and KV profile" : "Position reflects the current table order inside one matching workload, target depth, context, parallelism, and KV profile only; rows from different capability classes can share one table in this grouping, and their order is a display order, not a cross-class ranking";
+    return '<div class="notice info leaderboard-disclaimer" role="note"><b>Observational view only.</b> No score is calculated. ' + scopeClause + "; filters and sorting do not recalculate eligibility, dominance, or the recommendation.</div>";
+  }
   function renderLeaderboardContent(root) {
     const capabilityOptions = leaderboardFilterOptions(VIEW, leaderboardCapabilityClass).sort(capabilityClassSort);
     const modelOptions = leaderboardFilterOptions(VIEW, leaderboardModelLabel);
@@ -1392,7 +1401,7 @@ const GENERATED_AT = "%%NOW%%";
     const rows = leaderboardFilteredRows();
     const sortColumn = LEADERBOARD_COLUMNS.find((column) => column.key === leaderboardState.sortKey);
     const groupingHtml = '<div class="leaderboard-filter"><label for="leaderboard-grouping">Grouping</label><select id="leaderboard-grouping" data-leaderboard-filter="grouping"><option value="overall"' + (leaderboardState.grouping === "overall" ? " selected" : "") + '>Overall</option><option value="by-capability"' + (leaderboardState.grouping === "by-capability" ? " selected" : "") + '>By capability class</option><option value="by-hardware-fit"' + (leaderboardState.grouping === "by-hardware-fit" ? " selected" : "") + ">By hardware fit</option></select></div>";
-    root.innerHTML = '<div class="leaderboard-tools">' + groupingHtml + leaderboardSelectHtml("leaderboard-capability", "Capability class", "All capability classes", capabilityOptions, leaderboardState.capability, humanClass) + leaderboardSelectHtml("leaderboard-model", "Model", "All models", modelOptions, leaderboardState.model) + leaderboardSelectHtml("leaderboard-workload", "Workload", "All workloads", workloadOptions, leaderboardState.workload) + leaderboardSelectHtml("leaderboard-status", "Status", "All statuses", statusOptions, leaderboardState.status) + '</div><div class="leaderboard-context"><p id="leaderboard-count" role="status" aria-live="polite">' + rows.length + " of " + VIEW.length + " measured rows shown; ordered by " + escapeHtml(sortColumn?.label || leaderboardState.sortKey) + " " + escapeHtml(leaderboardState.sortDirection === "asc" ? "ascending" : "descending") + ' within each comparable workload slice.</p></div><div class="notice info leaderboard-disclaimer" role="note"><b>Observational view only.</b> No score is calculated. Position reflects the current table order inside one capability class and one matching workload, target depth, context, parallelism, and KV profile; filters and sorting do not recalculate eligibility, dominance, or the recommendation.</div>' + leaderboardGroupingHtml(rows);
+    root.innerHTML = '<div class="leaderboard-tools">' + groupingHtml + leaderboardSelectHtml("leaderboard-capability", "Capability class", "All capability classes", capabilityOptions, leaderboardState.capability, humanClass) + leaderboardSelectHtml("leaderboard-model", "Model", "All models", modelOptions, leaderboardState.model) + leaderboardSelectHtml("leaderboard-workload", "Workload", "All workloads", workloadOptions, leaderboardState.workload) + leaderboardSelectHtml("leaderboard-status", "Status", "All statuses", statusOptions, leaderboardState.status) + '</div><div class="leaderboard-context"><p id="leaderboard-count" role="status" aria-live="polite">' + rows.length + " of " + VIEW.length + " measured rows shown; ordered by " + escapeHtml(sortColumn?.label || leaderboardState.sortKey) + " " + escapeHtml(leaderboardState.sortDirection === "asc" ? "ascending" : "descending") + " within each comparable workload slice.</p></div>" + leaderboardDisclaimerText() + leaderboardGroupingHtml(rows);
   }
   function bindLeaderboardControls(root) {
     if (!root || typeof root.addEventListener !== "function" || root.__calibrLeaderboardBound) return;
