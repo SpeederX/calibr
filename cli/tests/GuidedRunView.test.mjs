@@ -431,6 +431,112 @@ test("recommendationCategoryForScope keeps forcing/defaulting exactly as before 
   assert.equal(recommendationCategoryForScope("baseline", "best-balanced-model"), null);
 });
 
+// --- context floor: buildAllArgs wiring (Part 2) -------------------------
+// lowest-memory-usable-chat's context floor: buildAllArgs must emit
+// -ContextFloor for a preset selection or -ContextFloorTokens for a manual
+// one, NEVER both, and neither flag for any other category.
+
+const floorTarget = {
+  contextTokens: 65536,
+  parallelism: 1,
+  workloadKind: "kv-fill",
+  targetTokens: 60000,
+  minimumObservedTokens: 59000,
+  primaryKvProfile: "f16",
+};
+
+test("context floor: a preset selection emits -ContextFloor <name>, never -ContextFloorTokens", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+    contextFloorSelection: { kind: "preset", preset: "medium" },
+  }).args;
+  assert.equal(args[args.indexOf("-ContextFloor") + 1], "medium");
+  assert.equal(args.includes("-ContextFloorTokens"), false);
+});
+
+test("context floor: a manual selection emits -ContextFloorTokens <N>, never -ContextFloor", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+    contextFloorSelection: { kind: "manual", tokens: 24576 },
+  }).args;
+  assert.equal(args[args.indexOf("-ContextFloorTokens") + 1], "24576");
+  assert.equal(args.includes("-ContextFloor"), false);
+});
+
+test("context floor: a manual selection with no entered value yet (tokens: null) emits neither flag", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+    contextFloorSelection: { kind: "manual", tokens: null },
+  }).args;
+  assert.equal(args.includes("-ContextFloor"), false);
+  assert.equal(args.includes("-ContextFloorTokens"), false);
+});
+
+test("context floor: a JS-constructed selection carrying both a preset and a stray tokens key still emits exactly one flag (kind alone drives the branch)", () => {
+  // TypeScript's discriminated union makes "both set" unconstructible from
+  // guidedRunReducer.ts/GuidedRunView.tsx, but this plain .mjs test isn't
+  // type-checked -- assert the runtime branch is exclusive on `kind`
+  // regardless, as defense in depth alongside the type-level guarantee.
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+    contextFloorSelection: { kind: "preset", preset: "high", tokens: 999 },
+  }).args;
+  assert.equal(args[args.indexOf("-ContextFloor") + 1], "high");
+  assert.equal(args.includes("-ContextFloorTokens"), false);
+});
+
+test("context floor: no selection at all emits neither flag (an absent floor is a valid, floor-free run)", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+  }).args;
+  assert.equal(args.includes("-ContextFloor"), false);
+  assert.equal(args.includes("-ContextFloorTokens"), false);
+});
+
+test("context floor: any category other than lowest-memory-usable-chat emits neither flag, even when a selection is supplied", () => {
+  // experimental-frontier is excluded from the wizard entirely (see
+  // guidedRunReducer.ts); the categories below are exactly the wizard's
+  // remaining optimize-model-reachable, non-floor categories.
+  for (const category of ["fastest-usable-eval", "right-sized", "best-balanced-config", "best-long-context"]) {
+    const args = buildAllArgs({
+      ...base,
+      benchmarkScope: "optimize-model",
+      model: "catalog:qwen35-4b-q4km",
+      recommendationCategory: category,
+      evalFloorProfile: "chat",
+      optimizeTarget: floorTarget,
+      contextFloorSelection: { kind: "preset", preset: "medium" },
+    }).args;
+    assert.equal(args.includes("-ContextFloor"), false, category);
+    assert.equal(args.includes("-ContextFloorTokens"), false, category);
+  }
+});
+
 test("model folder scan returns 0 for empty or missing paths", () => {
   assert.equal(countGgufModels(""), 0);
   assert.deepEqual(scanLocalModelNames(""), []);

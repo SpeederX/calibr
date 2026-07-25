@@ -6,12 +6,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  CONTEXT_FLOOR_MANUAL_OPTION,
   GUIDED_RECOMMENDED_TARGET_PROVENANCE,
   GUIDED_TARGET_PROVENANCE,
+  computeContextFloorStepPatch,
   computePresetStepPatch,
   computeScopeSelectionPatch,
   computeTargetContextPatch,
   computeTargetSetupTogglePatch,
+  contextFloorSelectionLabel,
 } from "../dist/guidedRun/guidedRunReducer.js";
 
 const catalog = [
@@ -171,4 +174,46 @@ test("custom-selection persistence: an explicit validation-depth override keeps 
   assert.equal(GUIDED_TARGET_PROVENANCE, "guided-run-explicit");
   assert.equal(GUIDED_RECOMMENDED_TARGET_PROVENANCE, "guided-run-recommended");
   assert.notEqual(GUIDED_TARGET_PROVENANCE, GUIDED_RECOMMENDED_TARGET_PROVENANCE);
+});
+
+// --- context floor: computeContextFloorStepPatch / contextFloorSelectionLabel ---
+// Mirrors the GuidedRunView "contextFloor" activate() case: a single flat
+// cycle over [...presetNames, "manual"], where landing on "manual" always
+// returns a fresh (tokens: null) selection -- GuidedRunView is the one that
+// turns that into an open numeric editor; this function never opens UI.
+
+const floorPresets = ["low", "medium", "high"];
+
+test("context floor step: cycles preset -> preset -> ... -> manual -> wraps to the first preset", () => {
+  assert.deepEqual(computeContextFloorStepPatch(null, floorPresets), { kind: "preset", preset: "low" });
+  assert.deepEqual(computeContextFloorStepPatch({ kind: "preset", preset: "low" }, floorPresets), { kind: "preset", preset: "medium" });
+  assert.deepEqual(computeContextFloorStepPatch({ kind: "preset", preset: "medium" }, floorPresets), { kind: "preset", preset: "high" });
+  assert.deepEqual(computeContextFloorStepPatch({ kind: "preset", preset: "high" }, floorPresets), { kind: "manual", tokens: null });
+  assert.deepEqual(computeContextFloorStepPatch({ kind: "manual", tokens: 24576 }, floorPresets), { kind: "preset", preset: "low" });
+});
+
+test("context floor step: an unconfigured preset name in the current selection recovers to the first cycle position", () => {
+  assert.deepEqual(computeContextFloorStepPatch({ kind: "preset", preset: "deleted-preset" }, floorPresets), { kind: "preset", preset: "low" });
+});
+
+test("context floor step: the cycle domain is whatever presetNames names, not a hardcoded low|medium|high", () => {
+  assert.deepEqual(computeContextFloorStepPatch(null, ["tiny", "huge"]), { kind: "preset", preset: "tiny" });
+  assert.deepEqual(computeContextFloorStepPatch({ kind: "preset", preset: "tiny" }, ["tiny", "huge"]), { kind: "preset", preset: "huge" });
+  assert.deepEqual(computeContextFloorStepPatch({ kind: "preset", preset: "huge" }, ["tiny", "huge"]), { kind: "manual", tokens: null });
+});
+
+test("context floor step: zero configured presets still offers manual on every activation", () => {
+  assert.deepEqual(computeContextFloorStepPatch(null, []), { kind: "manual", tokens: null });
+  assert.deepEqual(computeContextFloorStepPatch({ kind: "manual", tokens: 8192 }, []), { kind: "manual", tokens: null });
+});
+
+test("context floor label: <choose>, a bare preset name, and a manual token count or pending state", () => {
+  assert.equal(contextFloorSelectionLabel(null), "<choose>");
+  assert.equal(contextFloorSelectionLabel({ kind: "preset", preset: "medium" }), "medium");
+  assert.equal(contextFloorSelectionLabel({ kind: "manual", tokens: null }), "manual (<choose>)");
+  assert.equal(contextFloorSelectionLabel({ kind: "manual", tokens: 24576 }), "manual (24576 tokens)");
+});
+
+test("CONTEXT_FLOOR_MANUAL_OPTION is the reserved cycle sentinel", () => {
+  assert.equal(CONTEXT_FLOOR_MANUAL_OPTION, "manual");
 });

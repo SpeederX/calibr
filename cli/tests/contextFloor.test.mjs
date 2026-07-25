@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resolveContextFloor } from "../dist/engine/results/contextFloor.js";
+import { contextFloorDefaultPresetName, contextFloorPresetNames, resolveContextFloor } from "../dist/engine/results/contextFloor.js";
 
 // Mirrors the shipped config.default.json recommendation block.
 function cfg(overrides = {}) {
@@ -83,4 +83,40 @@ test("a preset table entry that is not a positive integer resolves to null", () 
 test("explicit tokens are still honored even when the config itself is entirely malformed", () => {
   assert.deepEqual(resolveContextFloor({}, null, 24576), { tokens: 24576, provenance: "manual" });
   assert.deepEqual(resolveContextFloor(undefined, null, 24576), { tokens: 24576, provenance: "manual" });
+});
+
+// --- contextFloorPresetNames / contextFloorDefaultPresetName -------------
+// Display-only helpers added for the Guided Run wizard's context-floor row
+// (2026-07-25-guided-run-category-and-floor-selection.md): the wizard needs
+// preset NAMES to render/cycle, but must not gain a second reader of
+// recommendation.context_floor_presets / context_floor_default, so these
+// live right next to resolveContextFloor() and reuse its own parsing.
+
+test("contextFloorPresetNames lists the configured preset names in declaration order", () => {
+  assert.deepEqual(contextFloorPresetNames(cfg()), ["low", "medium", "high"]);
+});
+
+test("contextFloorPresetNames reflects whatever the config declares, not a hardcoded low|medium|high", () => {
+  assert.deepEqual(
+    contextFloorPresetNames(cfg({ context_floor_presets: { tiny: 4096, huge: 65536 } })),
+    ["tiny", "huge"],
+  );
+});
+
+test("contextFloorPresetNames returns an empty list for a missing/malformed config rather than throwing", () => {
+  assert.deepEqual(contextFloorPresetNames(undefined), []);
+  assert.deepEqual(contextFloorPresetNames({}), []);
+  assert.deepEqual(contextFloorPresetNames({ recommendation: { context_floor_presets: "nope" } }), []);
+});
+
+test("contextFloorDefaultPresetName returns the configured default when it names a real preset", () => {
+  assert.equal(contextFloorDefaultPresetName(cfg()), "medium");
+  assert.equal(contextFloorDefaultPresetName(cfg({ context_floor_default: "high" })), "high");
+});
+
+test("contextFloorDefaultPresetName returns null when the default does not resolve to a real preset, or the config is malformed", () => {
+  assert.equal(contextFloorDefaultPresetName(cfg({ context_floor_default: "ultra" })), null);
+  assert.equal(contextFloorDefaultPresetName(cfg({ context_floor_default: "" })), null);
+  assert.equal(contextFloorDefaultPresetName(undefined), null);
+  assert.equal(contextFloorDefaultPresetName({}), null);
 });
