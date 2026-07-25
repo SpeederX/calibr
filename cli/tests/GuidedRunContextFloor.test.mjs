@@ -247,4 +247,59 @@ test("context floor: manual entry reaches the real buildAllArgs path as -Context
   }
 });
 
+test("context floor selection round-trips through session persistence", async () => {
+  // Write leg: interacting with the row reports the new selection through
+  // onSessionChange, the same way recommendationCategory/evalFloorProfile do.
+  const patches = [];
+  const write = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        benchmarkScope: "optimize-model",
+        currentPreset: "all",
+        targetContextTokens: 65536,
+        recommendationCategory: "lowest-memory-usable-chat",
+        evalFloorProfile: "chat",
+      },
+      onSessionChange: patch => patches.push(patch),
+      onRun: () => { throw new Error("unexpected run"); },
+      onCancel: () => {},
+    }),
+  );
+  try {
+    await tick();
+    await pressUntil(write.stdin, write.lastFrame, "\x1B[B", /^>\s+context floor:/m);
+    write.stdin.write("\r"); // medium -> high
+    await tick(20);
+    const applied = patches.find(p => p.contextFloorSelection?.kind === "preset");
+    assert.deepEqual(applied?.contextFloorSelection, { kind: "preset", preset: "high" });
+  } finally {
+    write.unmount();
+  }
+
+  // Read leg: a session that already carries a manual selection (as if
+  // restored from a prior run) is honored immediately on mount, not reset
+  // to the configured default.
+  const read = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        benchmarkScope: "optimize-model",
+        currentPreset: "all",
+        targetContextTokens: 65536,
+        recommendationCategory: "lowest-memory-usable-chat",
+        evalFloorProfile: "chat",
+        contextFloorSelection: { kind: "manual", tokens: 98304 },
+      },
+      onRun: () => { throw new Error("unexpected run"); },
+      onCancel: () => {},
+    }),
+  );
+  try {
+    await tick();
+    await pressUntil(read.stdin, read.lastFrame, "\x1B[B", /^>\s+context floor:/m);
+    assert.match(stripAnsi(read.lastFrame()), /context floor:\s+manual \(98304 tokens\)/);
+  } finally {
+    read.unmount();
+  }
+});
+
 test.after(() => rmSync(dataDir, { recursive: true, force: true }));

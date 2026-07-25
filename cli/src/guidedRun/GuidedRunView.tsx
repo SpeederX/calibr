@@ -201,6 +201,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   // recommendation.context_floor_* key path).
   const floorPresetNames = useMemo<string[]>(() => contextFloorPresetNames(cfg), [cfg]);
   const [contextFloorSelection, setContextFloorSelection] = useState<ContextFloorSelection>(() => {
+    if (session?.contextFloorSelection !== undefined) return session.contextFloorSelection;
     const defaultPreset = contextFloorDefaultPresetName(cfg) ?? floorPresetNames[0] ?? null;
     return defaultPreset ? { kind: "preset", preset: defaultPreset } : null;
   });
@@ -592,6 +593,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         recommendationCategory,
         evalFloorProfile,
         evalFloorTps: evalFloorProfile ? evalFloorTps(evalFloorProfile) : null,
+        contextFloorSelection: recommendationCategory === "lowest-memory-usable-chat" ? contextFloorSelection : null,
         optimizeTarget: targetedScope && optimizeTarget ? {
           contextTokens: optimizeTarget.contextTokens,
           contextProvenance: GUIDED_TARGET_PROVENANCE,
@@ -859,6 +861,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     }
     const selection: ContextFloorSelection = { kind: "manual", tokens: value };
     setContextFloorSelection(selection);
+    onSessionChange?.({ contextFloorSelection: selection });
     setSelectionError(null);
     setPhase({ kind: "form" });
   };
@@ -1143,6 +1146,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
           setPhase({ kind: "contextFloorInput" });
         } else {
           setContextFloorSelection(nextSelection);
+          onSessionChange?.({ contextFloorSelection: nextSelection });
         }
         break;
       }

@@ -671,6 +671,7 @@ export interface GuidedRunSession {
   benchmarkScope?: BenchmarkScope;
   recommendationCategory?: RecommendationCategory | null;
   evalFloorProfile?: EvalFloorProfile;
+  contextFloorSelection?: ContextFloorSelection;
   targetContextTokens?: number | null;
   targetParallelism?: number | null;
   targetWorkloadKind?: TargetWorkloadKind | null;
