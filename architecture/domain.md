@@ -251,6 +251,8 @@ in the policy input.
 
 A configurable minimum context-token threshold for `lowest-memory-usable-chat` eligibility. Configured via `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768) and `context_floor_default` in `config.default.json`. The resolved value and its provenance (`preset:<name>` or `manual`) travel in the policy input. A run config with context below the resolved floor is ineligible (`context_below_floor`).
 
+Resolution rule, in order: an explicit token count (`-ContextFloorTokens`, provenance `manual`) beats a named preset (`-ContextFloor <low|medium|high>`, provenance `preset:<name>`) beats the configured `context_floor_default` resolved against the same presets beats no floor at all. `cli/src/engine/results/contextFloor.ts` is the single reader of `context_floor_presets` / `context_floor_default` in the codebase; PowerShell (`engine/bench.ps1`) reaches it through the TS bridge instead of reimplementing the preset table. An unresolved floor is a valid, floor-free run, not an error, unless the caller explicitly requested a preset or token count that failed to resolve.
+
 For capability ordering, `total_params_b` is derived from GGUF tensor
 shapes and must carry `total_params_source`. MoE
 `active_params_b` is a separate architecture-adapter estimate with its own
