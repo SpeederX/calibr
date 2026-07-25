@@ -113,6 +113,9 @@
   },
 
   "context_candidates": [
+    { "ctx": 2048,   "kv": "q8_0" },
+    { "ctx": 4096,   "kv": "q8_0" },
+    { "ctx": 8192,   "kv": "q8_0" },
     { "ctx": 16384,  "kv": "q8_0" },
     { "ctx": 32768,  "kv": "q8_0" },
     { "ctx": 65536,  "kv": "q8_0" },
@@ -120,6 +123,7 @@
     { "ctx": 262144, "kv": "q8_0" }
   ],
   "_comment_candidates": "Quality-first primary context policy. Every context target is attempted with q8_0/q8_0 first so context growth does not silently lower cache quality or introduce model/backend-specific Flash Attention requirements. q4_0/q4_0 is generated separately as a conditional same-context rescue and is never a default primary profile.",
+  "_comment_candidates_low": "The 2048/4096/8192 rungs exist for frontier-scale models that cannot be held in RAM+VRAM and are served from a disk mapping. There, a KV-fill at the old 16384 floor costs hours before producing any signal, so the sweep had no reachable low end and those models were effectively untestable. They are ordinary rungs, not a frontier-only mode: they also give small models a cheap short-context anchor. Adding them widens the default sweep from five contexts to eight, which lengthens ordinary runs -- drop the rungs you do not want rather than leaving a gap below 16384.",
 
   "max_context_cap": 262144,
   "_comment_cap": "Global sanity ceiling for the context sweep. Any context_candidates entry with ctx above this value is silently dropped at plan time. Set to 0 to disable. Today's highest sample-set model (Qwen3.5/3.6) caps at 262144, so this is a no-op for the curated samples but guards against accidentally pushing huge ctx values that no current GGUF supports.",
