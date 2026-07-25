@@ -236,8 +236,14 @@ Recommendation categories are:
 - `best-balanced-model` (experimental, capability-class grouped).
 
 New Guided `optimize-model` sessions preselect `best-balanced-config`; users
-may switch to `fastest-usable-eval` or `right-sized`. Guided
-`compare-models` uses `best-balanced-model`.
+may switch to `fastest-usable-eval`, `right-sized`, `best-long-context`, or
+`lowest-memory-usable-chat`. Guided `compare-models` uses
+`best-balanced-model`. `experimental-frontier` is not offered by the wizard:
+`optimize-model` sessions are constrained to exactly one `model_path`/variant
+(see `Initialize-OptimizeModelInventory` in `engine/bench.ps1`), so its
+cross-candidate capability ranking would be a no-op there; it remains
+selectable via `-RecommendationCategory experimental-frontier` on the raw
+CLI against a multi-model scope.
 
 `crawl`, `slow`, `chat`, `fast-chat`, `coding-agent`, and
 `ultra-fast` are eval-floor profiles, not categories. They reuse the
