@@ -20,6 +20,7 @@ import {
   evaluateGuidedLayer2Policy,
   evaluateGuidedWinnerPolicy,
   isEvalFloorProfile,
+  isGuidedWinnerCategory,
   type GuidedLayer2PolicyInput,
   type GuidedWinnerCandidate,
   type GuidedWinnerCategory,
@@ -59,12 +60,6 @@ function failure(error: string): Record<string, unknown> {
 
 function positiveNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-}
-
-function isGuidedWinnerCategory(value: unknown): value is GuidedWinnerCategory {
-  return value === "fastest-usable-eval"
-    || value === "right-sized"
-    || value === "best-balanced-config";
 }
 
 function recommendationSession(payload: ResultCorePayload): Record<string, string | null> {

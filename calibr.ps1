@@ -111,7 +111,7 @@ param(
 
     # Recommendation category and its explicit absolute decode floor. Empty
     # means measured rows remain visible but no launcher winner is selected.
-    [ValidateSet("", "fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model")]
+    [ValidateSet("", "fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model", "best-long-context", "lowest-memory-usable-chat", "experimental-frontier")]
     [string]$RecommendationCategory = "",
     [ValidateSet("", "crawl", "slow", "chat", "fast-chat", "coding-agent", "ultra-fast")]
     [string]$EvalFloorProfile = "",
