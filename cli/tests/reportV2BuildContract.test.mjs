@@ -70,7 +70,22 @@ test('Report V2 leaderboard stays observational and capability-scoped', () => {
   assert.ok(app.includes('"by-capability"'), 'grouping option by-capability');
   assert.ok(app.includes('"by-hardware-fit"'), 'grouping option by-hardware-fit');
   assert.ok(app.includes('function leaderboardHardwareFit'), 'leaderboardHardwareFit function present');
-  assert.ok(app.indexOf('"overall"') < app.indexOf('"by-capability"'), 'overall is default (appears first)');
+  assert.ok(app.includes('grouping:"by-capability"'), 'by-capability is the default leaderboard grouping');
+});
+
+test('Report V2 leaderboard disclaimer is mode-aware: only claims the capability-class guarantee when the active grouping actually holds it', () => {
+  assert.match(app, /function leaderboardDisclaimerText/);
+  // The capability-scoped claim (true only for by-capability) and the
+  // mixed-capability warning (true for overall / by-hardware-fit) must both
+  // exist as distinct branches, not just one fixed string.
+  assert.match(app, /Position reflects the current table order inside one capability class and one matching workload/);
+  assert.match(app, /rows from different capability classes can share one table in this grouping/);
+  assert.match(app, /not a cross-class ranking/);
+  // shell.html's lede must state the same guarantee/opt-in structure that
+  // 78282b5 removed and made stale by changing the default without updating
+  // this sentence.
+  assert.match(shell, /never ranked across one another/);
+  assert.match(shell, /opt-in groupings that can mix capability classes/);
 });
 
 test('Report V2 leaderboard positions are scoped to recorded workload slices', () => {

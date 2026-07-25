@@ -187,9 +187,13 @@ sets can spend substantial time here before token generation begins.
      remains available for diagnosis;
 - expose both the benchmark leaderboard and retained run logs under the
   CLI's `results` menu. The Report V2 leaderboard supports three
-  display-only grouping modes: overall (flat), by capability class, and by
-  hardware fit. Grouping does not change ranking, eligibility, or the
-  recommendation.
+  display-only grouping modes: by capability class (the default), overall
+  (flat), and by hardware fit. Only the default guarantees every table stays
+  inside one capability class; overall and by hardware fit are explicit
+  opt-ins that can place different capability classes, target depths,
+  contexts, parallelism, or KV profiles in one table, where position is a
+  display order, not a cross-class ranking. Grouping does not change
+  ranking, eligibility, or the recommendation.
 
 The raw vanilla control receives only the model/support assets plus unavoidable
 benchmark harness arguments for localhost networking and temporary state. It
@@ -425,7 +429,12 @@ eval-floor profiles reuse the decode-usability boundaries: `crawl > 0`,
 and `ultra-fast >= 100` eval tokens/s. `unusable` is not an eligible floor.
 Guided Run preselects `chat` for a new targeted session and records it
 explicitly. New `optimize-model` sessions also preselect experimental
-`best-balanced-config`; users can switch the category before launch.
+`best-balanced-config`; users can switch the category before launch. All
+seven categories are selectable from the raw `calibr` command line via
+`-RecommendationCategory`; Guided Run's wizard currently offers only a
+subset per scope (wiring the remaining three -- `best-long-context`,
+`lowest-memory-usable-chat`, `experimental-frontier` -- into the wizard is
+a follow-up).
 `fastest-usable-eval` ranks target-eligible candidates by
 measured target eval. Experimental
 `right-sized` first maximizes capability using total GGUF parameters, then
@@ -463,7 +472,7 @@ emits no global model winner or launcher across classes.
 
 Experimental `best-long-context` ranks target-eligible candidates by their validated run-config context in tokens. Eligibility is the same as `fastest-usable-eval`. Ties on equal context across different models return `ambiguous_top_candidates`; equal context within the same model breaks on the higher measured target eval.
 
-Experimental `lowest-memory-usable-chat` minimizes memory via an exact Pareto frontier over three axes: attributable VRAM, `ram_used_peak_mib`, and shared-allocation class. Eval is a constraint only, not an objective or tie-break. Run-config context must be at least the resolved context floor, configurable via `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768). A singleton frontier wins; multiple non-dominated alternatives return `no-winner / ambiguous_memory_tradeoff`.
+Experimental `lowest-memory-usable-chat` minimizes memory via an exact Pareto frontier over three axes: attributable VRAM, `ram_used_peak_mib`, and shared-allocation class. Eval is a constraint only, not an objective or tie-break. Run-config context must be at least the resolved context floor: an explicit `-ContextFloorTokens` value, else a named `-ContextFloor <low|medium|high>` preset, else the configured `recommendation.context_floor_default` resolved against `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768), else no floor at all. `cli/src/engine/results/contextFloor.ts` is the single reader of those two config keys in the codebase; `engine/bench.ps1` reaches it through the TS bridge (`result.context-floor`) rather than reimplementing the preset table in PowerShell. An unresolved floor is a valid, floor-free run -- it is never invented. A singleton frontier wins; multiple non-dominated alternatives return `no-winner / ambiguous_memory_tradeoff`.
 
 `experimental-frontier` is a diagnostic category that identifies the largest-capability configuration that technically runs. It accepts `crawl` decode, does not require target workload coverage, and returns `frontier-observed` — never `winner_selected` or a launcher. The claim states the configuration runs technically, not that it is recommended.
 

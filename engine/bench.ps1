@@ -2408,6 +2408,37 @@ function Get-EvalFloorProfileTps {
     }
 }
 
+function Resolve-OptimizeModelContextFloor {
+    # Resolves the configurable context floor (lowest-memory-usable-chat
+    # eligibility) through the TypeScript bridge. cli/src/engine/results/
+    # contextFloor.ts is the single reader of config.recommendation.
+    # context_floor_presets / context_floor_default; this function must not
+    # reimplement that preset table in PowerShell. A null resolution is a
+    # valid, floor-free outcome UNLESS the caller explicitly asked for a
+    # specific preset or token count, in which case a null result means the
+    # explicit request could not be honored and is surfaced as an error
+    # instead of silently proceeding without the floor the caller asked for.
+    param(
+        [string]$Preset = '',
+        [int]$Tokens = 0
+    )
+    $payload = [ordered]@{ cfg = (Get-Config) }
+    if ($Tokens -gt 0) { $payload.contextFloorTokens = $Tokens }
+    if ($Preset) { $payload.contextFloorPreset = $Preset }
+    # Invoke-TsBridge returns the op handler's own {ok, result} envelope (see
+    # handleResultCorePayload in resultOps.ts) - it is not pre-unwrapped, the
+    # same two-step shape Invoke-TsReportPayload unwraps for report-payload.
+    $response = Invoke-TsBridge -Op 'result.context-floor' -Payload $payload -Depth 20
+    $resolved = if ($response -and $response.ok) { $response.result } else { $null }
+    if ($resolved -and $resolved.tokens -and $resolved.provenance) {
+        return [ordered]@{ tokens = [int]$resolved.tokens; provenance = [string]$resolved.provenance }
+    }
+    if ($Preset -or $Tokens -gt 0) {
+        throw ("Unable to resolve a context floor for -ContextFloor '{0}' / -ContextFloorTokens {1}. Check config.recommendation.context_floor_presets / context_floor_default in config.default.json (or config.json), or that the TypeScript bridge is built (npm run build in cli/)." -f $Preset, $Tokens)
+    }
+    return [ordered]@{ tokens = $null; provenance = $null }
+}
+
 function Write-OptimizeModelInventory {
     param($Inventory = $script:OPTIMIZE_MODEL_INVENTORY)
     if (-not $Inventory) { return }
@@ -2445,6 +2476,9 @@ function Initialize-OptimizeModelInventory {
     if (-not $RecommendationCategory -or -not $EvalFloorProfile) {
         throw 'optimize-model requires an explicit recommendation category and eval floor profile'
     }
+    if ($ContextFloor -and $ContextFloorTokens -gt 0) {
+        throw 'Specify either -ContextFloor or -ContextFloorTokens, not both.'
+    }
     $first = $rows[0]
     $fingerprint = Get-OptimizeModelTargetFingerprint -Item $first -Category $RecommendationCategory -EvalFloorProfile $EvalFloorProfile
     foreach ($row in $rows) {
@@ -2461,6 +2495,7 @@ function Initialize-OptimizeModelInventory {
         }
     }
     $floor = Get-EvalFloorProfileTps -Profile $EvalFloorProfile
+    $contextFloor = Resolve-OptimizeModelContextFloor -Preset $ContextFloor -Tokens $ContextFloorTokens
     $entries = @($rows | ForEach-Object {
         [ordered]@{
             id = [string]$_.id
@@ -2513,6 +2548,8 @@ function Initialize-OptimizeModelInventory {
                 })
                 rankingWorkloadId = $targetWorkloadId
                 resourceConstraints = @()
+                contextFloorTokens = $contextFloor.tokens
+                contextFloorProvenance = $contextFloor.provenance
             }
         }
         entries = $entries

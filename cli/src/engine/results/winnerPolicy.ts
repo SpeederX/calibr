@@ -1,10 +1,23 @@
-export type GuidedWinnerCategory =
-  | "fastest-usable-eval"
-  | "right-sized"
-  | "best-balanced-config"
-  | "best-long-context"
-  | "lowest-memory-usable-chat"
-  | "experimental-frontier";
+// Single source of truth for every Layer 1 guided-winner category. Derive
+// GuidedWinnerCategory from this array (instead of hand-listing the same
+// literals twice) so a bridge/CLI-boundary guard can check membership
+// without re-declaring the set. "best-balanced-model" (Layer 2) is
+// deliberately excluded -- see evaluateGuidedLayer2Policy.
+export const GUIDED_WINNER_CATEGORY_VALUES = [
+  "fastest-usable-eval",
+  "right-sized",
+  "best-balanced-config",
+  "best-long-context",
+  "lowest-memory-usable-chat",
+  "experimental-frontier",
+] as const;
+
+export type GuidedWinnerCategory = typeof GUIDED_WINNER_CATEGORY_VALUES[number];
+
+export function isGuidedWinnerCategory(value: unknown): value is GuidedWinnerCategory {
+  return typeof value === "string"
+    && GUIDED_WINNER_CATEGORY_VALUES.includes(value as GuidedWinnerCategory);
+}
 
 export const GUIDED_CAPABILITY_CLASSES = [
   "micro",

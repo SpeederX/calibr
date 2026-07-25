@@ -714,6 +714,30 @@ test("dispatcher returns bulk report fields for existing result JSONs via result
   assert.equal(out.result.result[0].first_eval_tps, 45);
 });
 
+test("dispatcher resolves the context floor via result.context-floor (the bridge PowerShell calls)", () => {
+  const recommendationCfg = {
+    recommendation: {
+      context_floor_presets: { low: 8192, medium: 16384, high: 32768 },
+      context_floor_default: "medium",
+    },
+  };
+  const byDefault = runDispatcher("result.context-floor", { cfg: recommendationCfg });
+  assert.equal(byDefault.ok, true);
+  assert.equal(byDefault.result.ok, true);
+  assert.deepEqual(byDefault.result.result, { tokens: 16384, provenance: "preset:medium" });
+
+  const byPreset = runDispatcher("result.context-floor", { cfg: recommendationCfg, contextFloorPreset: "high" });
+  assert.deepEqual(byPreset.result.result, { tokens: 32768, provenance: "preset:high" });
+
+  const byTokens = runDispatcher("result.context-floor", { cfg: recommendationCfg, contextFloorTokens: 24576 });
+  assert.deepEqual(byTokens.result.result, { tokens: 24576, provenance: "manual" });
+
+  const noFloor = runDispatcher("result.context-floor", { cfg: {} });
+  assert.equal(noFloor.ok, true);
+  assert.equal(noFloor.result.ok, true);
+  assert.equal(noFloor.result.result, null);
+});
+
 test("diagnostic report payload marks recommendation as not evaluated", () => {
   const out = handleResultCorePayload({
     action: "report-payload",
@@ -765,6 +789,78 @@ test("explicit recommendation category without policy input remains invalid", ()
   assert.equal(out.result.policyDecision.status, "no-winner");
   assert.equal(out.result.policyDecision.reason, "invalid_constraints");
   assert.ok(out.result.policyDecision.constraintErrors.length > 0);
+});
+
+// Reachability proof (dev@e97b8ff shipped best-long-context,
+// lowest-memory-usable-chat, and experimental-frontier, but
+// isGuidedWinnerCategory() still only recognized the three pre-existing
+// categories, so incompleteGuidedPolicyInput() returned null for any of
+// the three new ones and the decision silently fell back to
+// status "not-evaluated" / reason "recommendation_not_requested" /
+// category null -- exactly as if no category had ever been requested).
+// These mirror the "explicit recommendation category without policy
+// input remains invalid" case above, one category at a time, and assert
+// the bridge now actually reaches evaluateGuidedWinnerPolicy for them.
+test("newly reachable categories are accepted by the bridge guard instead of falling back to not-evaluated", () => {
+  for (const category of ["best-long-context", "lowest-memory-usable-chat"]) {
+    const out = handleResultCorePayload({
+      action: "report-payload",
+      cfg: cfg(),
+      results: [],
+      recommendationCategory: category,
+      evalFloorProfile: "fast-chat",
+    });
+    assert.equal(out.ok, true, category);
+    assert.notEqual(out.result.policyDecision.status, "not-evaluated", category);
+    assert.notEqual(out.result.policyDecision.reason, "recommendation_not_requested", category);
+    assert.equal(out.result.policyDecision.category, category);
+    // Constraint-incomplete requests (no target context/parallelism/required
+    // workloads supplied through this fallback path) still correctly land on
+    // no-winner/invalid_constraints, exactly like the pre-existing categories
+    // above -- this is real policy evaluation, not a change in outcome class.
+    assert.equal(out.result.policyDecision.status, "no-winner", category);
+    assert.equal(out.result.policyDecision.reason, "invalid_constraints", category);
+    assert.ok(out.result.policyDecision.constraintErrors.length > 0, category);
+  }
+});
+
+test("dispatcher accepts experimental-frontier end-to-end and reaches a real frontier decision", () => {
+  // experimental-frontier does not require target context/parallelism/
+  // workload constraints (see CATEGORY_DEFINITIONS), so this fallback path
+  // can reach a genuine winner-policy decision -- not just invalid_constraints
+  // -- once the bridge accepts the category. Exercised through the compiled
+  // dispatcher CLI (subprocess boundary), the same path PowerShell's
+  // Invoke-TsBridge uses.
+  const session = { bench_session_id: "session-frontier", bench_session_started_at: "2026-07-20T10:00:00.000Z" };
+  const out = runDispatcher("result.report-payload", {
+    cfg: cfg(),
+    results: [{
+      id: "big-baseline",
+      run_config_id: "big-cfg",
+      workload_id: "baseline",
+      workload_kind: "baseline",
+      model: "Big-Model",
+      variant: "Q8_0",
+      ok: true,
+      eval_tps: 3,
+      gguf_total_parameter_count: 70_000_000_000,
+      gguf_total_parameter_count_source: "gguf-tensor-shapes",
+      extra_args: "--ctx-size 16384 --gpu-layers 99",
+      ...session,
+    }],
+    recommendationCategory: "experimental-frontier",
+    evalFloorProfile: "chat",
+    recommendationSession: session,
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.result.ok, true);
+  const decision = out.result.result.policyDecision;
+  assert.equal(decision.category, "experimental-frontier");
+  assert.equal(decision.status, "frontier-observed");
+  assert.equal(decision.reason, "frontier_observed");
+  assert.equal(decision.winner, null);
+  assert.equal(decision.candidates.length, 1);
+  assert.equal(decision.candidates[0].eligible, true);
 });
 
 test("dispatcher links latest-session report candidates only by explicit IDs via result.report-payload", () => {

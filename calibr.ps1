@@ -111,10 +111,20 @@ param(
 
     # Recommendation category and its explicit absolute decode floor. Empty
     # means measured rows remain visible but no launcher winner is selected.
-    [ValidateSet("", "fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model")]
+    [ValidateSet("", "fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model", "best-long-context", "lowest-memory-usable-chat", "experimental-frontier")]
     [string]$RecommendationCategory = "",
     [ValidateSet("", "crawl", "slow", "chat", "fast-chat", "coding-agent", "ultra-fast")]
     [string]$EvalFloorProfile = "",
+
+    # Configurable context floor for optimize-model (lowest-memory-usable-chat
+    # eligibility: a run config's context must be >= the resolved floor).
+    # -ContextFloor names a config.recommendation.context_floor_presets entry
+    # (e.g. low|medium|high); -ContextFloorTokens is an explicit absolute
+    # override. Supplying both is an error. Neither flag resolves
+    # config.recommendation.context_floor_default against the same presets.
+    # An unresolved floor is a valid, floor-free run -- it is never invented.
+    [string]$ContextFloor = "",
+    [int]$ContextFloorTokens = 0,
 
     # Report-only handoff for the explicit multi-session Layer 2 campaign.
     # Guided Run writes this JSON after every surviving model has completed its

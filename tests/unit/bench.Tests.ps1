@@ -174,6 +174,13 @@ Describe "Optimize-model session inventory" {
             Assert-Equal 2 $saved.summary.observed
             Assert-Equal 'kv-fill:60000' $saved.policy_contract.constraints.rankingWorkloadId
             Assert-Equal 59000 $saved.policy_contract.constraints.requiredWorkloads[0].minimumObservedTokens
+            # Neither -ContextFloor nor -ContextFloorTokens was set (both
+            # default to "unset" in calibr.ps1), so this resolves
+            # config.recommendation.context_floor_default ("medium" ->
+            # 16384 in the shipped config.default.json) through the real TS
+            # bridge -- an end-to-end proof, not a mock.
+            Assert-Equal 16384 $saved.policy_contract.constraints.contextFloorTokens
+            Assert-Equal 'preset:medium' $saved.policy_contract.constraints.contextFloorProvenance
             $input = Get-OptimizeModelGuidedWinnerPolicyInput -ExpectedBenchSessionId 'session-1'
             Assert-Equal 1 $input.candidates.Count
             Assert-Equal 'cfg' $input.candidates[0].runConfigId
@@ -211,6 +218,59 @@ Describe "Optimize-model session inventory" {
             $script:BENCH_SESSION_ID = $oldSession
             $script:BENCH_SESSION_STARTED_AT = $oldStarted
             $script:LLAMA_SERVER_VERSION = $oldLlamaVersion
+            $script:OPTIMIZE_MODEL_INVENTORY = $null
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "resolves an explicit -ContextFloor preset or -ContextFloorTokens override, and rejects supplying both" {
+        $oldData = $script:CALIBR_DATA_DIR
+        $oldInventory = $script:CALIBR_OPTIMIZE_MODEL_INVENTORY
+        $oldCategory = $script:RecommendationCategory
+        $oldFloor = $script:EvalFloorProfile
+        $oldSession = $script:BENCH_SESSION_ID
+        $oldStarted = $script:BENCH_SESSION_STARTED_AT
+        $oldContextFloor = $script:ContextFloor
+        $oldContextFloorTokens = $script:ContextFloorTokens
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) "calibr-optimize-inventory-floor-$([Guid]::NewGuid().ToString('N'))"
+        try {
+            $script:CALIBR_DATA_DIR = $tmp
+            $script:CALIBR_OPTIMIZE_MODEL_INVENTORY = Join-Path $tmp 'optimize-model-inventory.json'
+            New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+            $script:RecommendationCategory = 'lowest-memory-usable-chat'
+            $script:EvalFloorProfile = 'chat'
+            $script:BENCH_SESSION_ID = 'session-floor'
+            $script:BENCH_SESSION_STARTED_AT = '2026-07-25T10:00:00.000Z'
+            $rows = ConvertTo-Hashtable -obj ((@(_inventoryRows) | ConvertTo-Json -Depth 10) | ConvertFrom-Json)
+
+            $script:ContextFloor = 'high'
+            $script:ContextFloorTokens = 0
+            Initialize-OptimizeModelInventory -Items $rows | Out-Null
+            $saved = Get-Content $script:CALIBR_OPTIMIZE_MODEL_INVENTORY -Raw | ConvertFrom-Json
+            Assert-Equal 32768 $saved.policy_contract.constraints.contextFloorTokens
+            Assert-Equal 'preset:high' $saved.policy_contract.constraints.contextFloorProvenance
+
+            $script:ContextFloor = ''
+            $script:ContextFloorTokens = 24576
+            Initialize-OptimizeModelInventory -Items $rows | Out-Null
+            $saved = Get-Content $script:CALIBR_OPTIMIZE_MODEL_INVENTORY -Raw | ConvertFrom-Json
+            Assert-Equal 24576 $saved.policy_contract.constraints.contextFloorTokens
+            Assert-Equal 'manual' $saved.policy_contract.constraints.contextFloorProvenance
+
+            $script:ContextFloor = 'high'
+            $script:ContextFloorTokens = 24576
+            Assert-Throws {
+                Initialize-OptimizeModelInventory -Items $rows | Out-Null
+            } 'not both'
+        } finally {
+            $script:CALIBR_DATA_DIR = $oldData
+            $script:CALIBR_OPTIMIZE_MODEL_INVENTORY = $oldInventory
+            $script:RecommendationCategory = $oldCategory
+            $script:EvalFloorProfile = $oldFloor
+            $script:BENCH_SESSION_ID = $oldSession
+            $script:BENCH_SESSION_STARTED_AT = $oldStarted
+            $script:ContextFloor = $oldContextFloor
+            $script:ContextFloorTokens = $oldContextFloorTokens
             $script:OPTIMIZE_MODEL_INVENTORY = $null
             Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
         }

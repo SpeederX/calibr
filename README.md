@@ -155,6 +155,21 @@ switch to `fastest-usable-eval` or experimental `right-sized`.
   claim states the configuration runs technically, not that it is recommended
   for use.
 
+All seven categories are selectable from the raw `calibr` command line, e.g.
+`calibr all -BenchmarkScope optimize-model -RecommendationCategory
+lowest-memory-usable-chat -EvalFloorProfile chat ...` (`calibr help all`
+lists every flag). Guided Run's wizard currently preselects/offers a subset
+per scope (`best-balanced-config`, `fastest-usable-eval`, or `right-sized`
+for `optimize-model`; `best-balanced-model` for `compare-models`); wiring
+the wizard to `best-long-context`, `lowest-memory-usable-chat`, and
+`experimental-frontier` is a follow-up. The `lowest-memory-usable-chat`
+context floor resolves from `-ContextFloor <low|medium|high>` (a named
+`config.recommendation.context_floor_presets` entry), `-ContextFloorTokens
+<N>` (an explicit absolute override, mutually exclusive with
+`-ContextFloor`), or, when neither flag is given, the configured
+`context_floor_default` resolved against those same presets. An unresolved
+floor is a valid, floor-free run — it is never invented.
+
 The eval floor is an explicit absolute constraint, not a category. The
 selectable usability profiles are `crawl` (>0 eval tokens/s), `slow` (>=3),
 `chat` (>=7), `fast-chat` (>=15), `coding-agent` (>=40), and
@@ -273,8 +288,12 @@ build. Auto-fetch can follow the latest release or a pinned `bNNNN` build tag.
 
 The `results` menu separates the model/config leaderboard from retained run
 logs. The Report V2 leaderboard supports three display-only grouping modes:
-overall, by capability class, and by hardware fit. It can reopen the HTML report, inspect per-config details, preview logs,
-and show the effective launch profile.
+by capability class (the default -- classes, target depths, contexts,
+parallelism, and KV profiles are never ranked across one another), overall,
+and by hardware fit. The latter two are explicit opt-ins that can place
+different capability classes in one table; position there is a display
+order, not a cross-class ranking. It can reopen the HTML report, inspect
+per-config details, preview logs, and show the effective launch profile.
 
 ## Platform support
 
