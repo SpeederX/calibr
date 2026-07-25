@@ -82,3 +82,28 @@ export function resolveContextFloor(
   const tokens = positiveInteger(presets[name]);
   return tokens === null ? null : { tokens, provenance: `preset:${name}` };
 }
+
+/**
+ * The preset names declared in `recommendation.context_floor_presets`, in
+ * declaration order (empty when the config is missing/malformed). Display
+ * only -- callers must still resolve tokens through resolveContextFloor()
+ * rather than reading `config.recommendation.context_floor_presets[name]`
+ * directly, so this stays the single reader of the key path.
+ */
+export function contextFloorPresetNames(config: unknown): string[] {
+  const presets = presetTable(config);
+  return presets ? Object.keys(presets) : [];
+}
+
+/**
+ * `recommendation.context_floor_default`, when it names a preset that
+ * actually exists in the table (null otherwise: missing config, malformed
+ * table, or a default that does not resolve). Display/preselection only --
+ * mirrors the fallback resolveContextFloor() itself applies when no preset
+ * name is explicitly requested.
+ */
+export function contextFloorDefaultPresetName(config: unknown): string | null {
+  const presets = presetTable(config);
+  const name = defaultPresetName(config);
+  return name && presets && Object.hasOwn(presets, name) ? name : null;
+}

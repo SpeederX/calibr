@@ -51,6 +51,7 @@ import {
   type MultiModelCampaignSpec,
 } from "./multiModelCampaign.js";
 import { EVAL_FLOOR_PROFILE_VALUES } from "../engine/results/winnerPolicy.js";
+import { contextFloorDefaultPresetName, contextFloorPresetNames } from "../engine/results/contextFloor.js";
 import {
   ALL_RUNS_VALUES,
   BENCHMARK_SCOPE_VALUES,
@@ -73,10 +74,12 @@ import {
   catalogModelNamesForScope,
   clampVramWarningPct,
   compactPath,
+  computeContextFloorStepPatch,
   computePresetStepPatch,
   computeScopeSelectionPatch,
   computeTargetContextPatch,
   computeTargetSetupTogglePatch,
+  contextFloorSelectionLabel,
   countGgufModels,
   decodeExactModelSelection,
   evalFloorProfileLabel,
@@ -94,6 +97,7 @@ import {
   scanLocalModelChoices,
   targetContextFromSelection,
   type BenchmarkScope,
+  type ContextFloorSelection,
   type DownloadRetention,
   type EvalFloorProfile,
   type GuidedModelChoice,
@@ -148,6 +152,7 @@ type Phase =
   | { kind: "modelFolderSaved"; path: string; count: number; created: boolean }
   | { kind: "targetContextChoice" }
   | { kind: "targetNumberInput"; field: TargetNumberField; error?: string }
+  | { kind: "contextFloorInput"; error?: string }
   | {
       kind: "gate";
       required: number;
@@ -191,6 +196,16 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   const [evalFloorProfile, setEvalFloorProfile] = useState<EvalFloorProfile>(
     session?.evalFloorProfile ?? DEFAULT_EVAL_FLOOR_PROFILE,
   );
+  // Preset names come from config, never hardcoded, so an added preset shows
+  // up in the wizard for free (contextFloor.ts is the single reader of the
+  // recommendation.context_floor_* key path).
+  const floorPresetNames = useMemo<string[]>(() => contextFloorPresetNames(cfg), [cfg]);
+  const [contextFloorSelection, setContextFloorSelection] = useState<ContextFloorSelection>(() => {
+    if (session?.contextFloorSelection !== undefined) return session.contextFloorSelection;
+    const defaultPreset = contextFloorDefaultPresetName(cfg) ?? floorPresetNames[0] ?? null;
+    return defaultPreset ? { kind: "preset", preset: defaultPreset } : null;
+  });
+  const [contextFloorDraft, setContextFloorDraft] = useState<string>("");
   const targetContextReserveTokens = finiteInteger(
     cfg?.planning?.workload_sweeps?.context_reserve_tokens,
     DEFAULT_CONTEXT_RESERVE_TOKENS,
@@ -521,6 +536,9 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     ...(targetedScope ? [
       { kind: "category" as const, label: "recommendation:  " + recommendationCategoryLabel(recommendationCategory), indent: 2, disabled: scopePolicy.compareModels },
       { kind: "floor"    as const, label: "eval floor:      " + evalFloorProfileLabel(evalFloorProfile), indent: 2 },
+      ...(recommendationCategory === "lowest-memory-usable-chat" ? [
+        { kind: "contextFloor" as const, label: "context floor:   " + contextFloorSelectionLabel(contextFloorSelection), indent: 2 },
+      ] : []),
     ] : []),
     { kind: "runs"     as const, label: `runs per config: ${runs === 0 ? `default (${runsDefault} from config)` : String(runs)}` },
     { kind: "rotate"   as const, label: `auto-cleanup:    ${targetedScope && fetchCatalog ? targetedRetentionLabel : retentionLabel(effectiveDownloadRetention)}`, disabled: targetedScope && fetchCatalog },
@@ -536,7 +554,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     ? [optimizeTarget.contextTokens]
     : customIds && customCtxSizes && customCtxSizes.length > 0 ? customCtxSizes : null;
   const buildArgs = (rerunAll: boolean, decision: LlamaDecision | null = llamaDecision) =>
-    buildAllArgs({ decision, modelFolder: destination, fetchCatalog, model, modelPaths: customModelPaths, customIds, currentPreset, runs, downloadRetention: effectiveDownloadRetention, recommendationCategory, evalFloorProfile, minimalPolling, vramUsageWarningPct, rerunAll, contextSizes: contextSizesForRun, workloadSweep: scopePolicy.workloadSweep, fullSpeedCurve: scopePolicy.fullSpeedCurve, benchmarkScope, optimizeTarget });
+    buildAllArgs({ decision, modelFolder: destination, fetchCatalog, model, modelPaths: customModelPaths, customIds, currentPreset, runs, downloadRetention: effectiveDownloadRetention, recommendationCategory, evalFloorProfile, contextFloorSelection, minimalPolling, vramUsageWarningPct, rerunAll, contextSizes: contextSizesForRun, workloadSweep: scopePolicy.workloadSweep, fullSpeedCurve: scopePolicy.fullSpeedCurve, benchmarkScope, optimizeTarget });
 
   const traceForRun = (rerunAll: boolean, decision: LlamaDecision | null = llamaDecision): TraceContext => {
     const setup = llamaConfigured
@@ -575,6 +593,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         recommendationCategory,
         evalFloorProfile,
         evalFloorTps: evalFloorProfile ? evalFloorTps(evalFloorProfile) : null,
+        contextFloorSelection: recommendationCategory === "lowest-memory-usable-chat" ? contextFloorSelection : null,
         optimizeTarget: targetedScope && optimizeTarget ? {
           contextTokens: optimizeTarget.contextTokens,
           contextProvenance: GUIDED_TARGET_PROVENANCE,
@@ -831,6 +850,18 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         targetMinimumObservedTokensProvenance: GUIDED_TARGET_PROVENANCE,
       } : {}),
     });
+    setSelectionError(null);
+    setPhase({ kind: "form" });
+  };
+  const submitContextFloorInput = () => {
+    const value = Number(contextFloorDraft);
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      setPhase({ kind: "contextFloorInput", error: "Enter a positive whole number." });
+      return;
+    }
+    const selection: ContextFloorSelection = { kind: "manual", tokens: value };
+    setContextFloorSelection(selection);
+    onSessionChange?.({ contextFloorSelection: selection });
     setSelectionError(null);
     setPhase({ kind: "form" });
   };
@@ -1103,6 +1134,22 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         onSessionChange?.({ evalFloorProfile: nextProfile });
         break;
       }
+      case "contextFloor": {
+        const nextSelection = computeContextFloorStepPatch(contextFloorSelection, floorPresetNames);
+        setSelectionError(null);
+        if (nextSelection.kind === "manual") {
+          // Land on "manual" without committing yet -- opening the numeric
+          // editor is the only way to turn this into a real selection, same
+          // as targetContext's "choose a number" sub-view. esc from there
+          // leaves contextFloorSelection at its prior (complete) value.
+          setContextFloorDraft("");
+          setPhase({ kind: "contextFloorInput" });
+        } else {
+          setContextFloorSelection(nextSelection);
+          onSessionChange?.({ contextFloorSelection: nextSelection });
+        }
+        break;
+      }
       case "runs": {
         const nextRuns = next(ALL_RUNS_VALUES, runs);
         setRuns(nextRuns);
@@ -1238,6 +1285,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       || phase.kind === "modelFolderSaved"
       || phase.kind === "scopeSelector"
       || phase.kind === "targetNumberInput"
+      || phase.kind === "contextFloorInput"
       || phase.kind === "gate"
       || phase.kind === "cachePrompt"
     ) return;
@@ -1280,6 +1328,18 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
           }
           saveTargetNumber(phase.field, value);
         }}
+        onCancel={() => setPhase({ kind: "form" })}
+      />
+    );
+  }
+  if (phase.kind === "contextFloorInput") {
+    return (
+      <TargetNumberInputView
+        label="context floor tokens (manual)"
+        value={contextFloorDraft}
+        error={phase.error}
+        onChange={(next) => { setContextFloorDraft(next); setPhase({ kind: "contextFloorInput" }); }}
+        onSubmit={submitContextFloorInput}
         onCancel={() => setPhase({ kind: "form" })}
       />
     );

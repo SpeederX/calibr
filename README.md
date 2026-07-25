@@ -114,7 +114,8 @@ Targeted `optimize-model` and `compare-models` keep the recommendation category
 separate from its constraints:
 
 `optimize-model` preselects experimental `best-balanced-config`; the user can
-switch to `fastest-usable-eval` or experimental `right-sized`.
+switch to `fastest-usable-eval`, experimental `right-sized`, `best-long-context`,
+or `lowest-memory-usable-chat`.
 `compare-models` uses experimental `best-balanced-model`.
 
 - **fastest-usable-eval:** ranks eligible measured candidates by the selected
@@ -158,17 +159,36 @@ switch to `fastest-usable-eval` or experimental `right-sized`.
 All seven categories are selectable from the raw `calibr` command line, e.g.
 `calibr all -BenchmarkScope optimize-model -RecommendationCategory
 lowest-memory-usable-chat -EvalFloorProfile chat ...` (`calibr help all`
-lists every flag). Guided Run's wizard currently preselects/offers a subset
-per scope (`best-balanced-config`, `fastest-usable-eval`, or `right-sized`
-for `optimize-model`; `best-balanced-model` for `compare-models`); wiring
-the wizard to `best-long-context`, `lowest-memory-usable-chat`, and
-`experimental-frontier` is a follow-up. The `lowest-memory-usable-chat`
-context floor resolves from `-ContextFloor <low|medium|high>` (a named
-`config.recommendation.context_floor_presets` entry), `-ContextFloorTokens
-<N>` (an explicit absolute override, mutually exclusive with
-`-ContextFloor`), or, when neither flag is given, the configured
-`context_floor_default` resolved against those same presets. An unresolved
-floor is a valid, floor-free run — it is never invented.
+lists every flag). Guided Run's wizard offers six of the seven: `optimize-model`
+cycles `best-balanced-config` (its default), `fastest-usable-eval`,
+`right-sized`, `best-long-context`, and `lowest-memory-usable-chat`;
+`compare-models` uses `best-balanced-model`.
+
+`experimental-frontier` is deliberately CLI-only. It ranks candidates by total
+GGUF parameters to find the largest capability that still runs, but every
+`optimize-model` session is constrained to exactly one `model_path`/variant --
+so within the wizard's only category-selecting single-model flow, every
+candidate would share the same capability value and the ranking would be a
+no-op. It stays fully reachable via `-RecommendationCategory
+experimental-frontier` against a multi-model catalog/preset scope on the raw
+CLI, where the ranking is real.
+
+When the wizard's recommendation category is `lowest-memory-usable-chat`, a
+"context floor" row appears (indented under the category/eval-floor rows).
+It cycles the preset names read from `config.recommendation.context_floor_presets`
+(never a hardcoded `low`/`medium`/`high` -- an added preset appears in the
+wizard for free) plus a `manual` option that opens a numeric entry for an
+explicit absolute token count. The row starts on the configured
+`context_floor_default`. Selecting a preset emits `-ContextFloor <name>`;
+entering a manual value emits `-ContextFloorTokens <N>`; the two are never
+emitted together. The selection persists across Guided Run sessions the same
+way the recommendation category and eval floor do. On the raw CLI, the same
+`lowest-memory-usable-chat` context floor resolves from `-ContextFloor
+<low|medium|high>` (a named `config.recommendation.context_floor_presets`
+entry), `-ContextFloorTokens <N>` (an explicit absolute override, mutually
+exclusive with `-ContextFloor`), or, when neither flag is given, the
+configured `context_floor_default` resolved against those same presets. An
+unresolved floor is a valid, floor-free run — it is never invented.
 
 The eval floor is an explicit absolute constraint, not a category. The
 selectable usability profiles are `crawl` (>0 eval tokens/s), `slow` (>=3),

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_EVAL_FLOOR_PROFILE, DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, GUIDED_SELECTABLE_CAPABILITY_CLASSES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, catalogModelValuesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, maximumValidValidationDepthTokens, modelNameFromGgufFileName, policyForBenchmarkScope, recommendationCategoryForScope, recommendedMinimumObservedTokens, recommendedValidationDepthTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
+import { DEFAULT_EVAL_FLOOR_PROFILE, DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, GUIDED_SELECTABLE_CAPABILITY_CLASSES, RECOMMENDATION_CATEGORY_VALUES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, catalogModelValuesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, maximumValidValidationDepthTokens, modelNameFromGgufFileName, policyForBenchmarkScope, recommendationCategoryForScope, recommendationCategoryLabel, recommendedMinimumObservedTokens, recommendedValidationDepthTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
 
 const base = {
   decision: null, modelFolder: "", fetchCatalog: true, model: null, customIds: "",
@@ -384,6 +384,157 @@ test("targeted scopes require and emit recommendation arguments", () => {
     evalFloorProfile: null,
     optimizeTarget: target,
   }), /require a recommendation category and eval floor profile/);
+});
+
+// --- best-long-context and lowest-memory-usable-chat, landed by
+// 2026-07-25-reachable-categories-and-context-floor.md, now wired into the
+// wizard's own selectable set. experimental-frontier (also landed by that
+// branch) is deliberately NOT part of RECOMMENDATION_CATEGORY_VALUES -- see
+// the comment on that constant and the final report for this branch:
+// engine/bench.ps1's Initialize-OptimizeModelInventory hard-requires exactly
+// one model_path/variant per optimize-model session, so the category's only
+// axis (maximize total GGUF parameters across candidates) is structurally a
+// no-op in the only wizard flow that could host it. It remains reachable
+// via -RecommendationCategory experimental-frontier against a real
+// multi-model catalog/preset scope on the raw CLI. ----------------------
+
+test("the wizard's recommendation category set includes both new optimize-model categories, grouped ahead of the compare-models-only value; experimental-frontier is excluded", () => {
+  assert.deepEqual(RECOMMENDATION_CATEGORY_VALUES, [
+    "fastest-usable-eval",
+    "right-sized",
+    "best-balanced-config",
+    "best-long-context",
+    "lowest-memory-usable-chat",
+    "best-balanced-model",
+  ]);
+  assert.equal(RECOMMENDATION_CATEGORY_VALUES.includes("experimental-frontier"), false);
+});
+
+test("recommendationCategoryLabel: the two new categories read bare, matching README's un-tagged description", () => {
+  assert.equal(recommendationCategoryLabel("fastest-usable-eval"), "fastest-usable-eval");
+  assert.equal(recommendationCategoryLabel("best-long-context"), "best-long-context");
+  assert.equal(recommendationCategoryLabel("lowest-memory-usable-chat"), "lowest-memory-usable-chat");
+});
+
+test("recommendationCategoryForScope keeps forcing/defaulting exactly as before with the widened category set", () => {
+  assert.equal(recommendationCategoryForScope("compare-models", "lowest-memory-usable-chat"), "best-balanced-model");
+  assert.equal(recommendationCategoryForScope("optimize-model", null), "best-balanced-config");
+  assert.equal(recommendationCategoryForScope("optimize-model", "best-long-context"), "best-long-context");
+  assert.equal(recommendationCategoryForScope("optimize-model", "lowest-memory-usable-chat"), "lowest-memory-usable-chat");
+  // Non-targeted scopes only null out the compare-models-only value; every
+  // other current selection -- including the two new categories -- passes
+  // through unchanged. Pre-existing behavior (the third branch keys only on
+  // "=== best-balanced-model"), unmodified by this branch; asserted here so
+  // the widened set is proven not to have disturbed it.
+  assert.equal(recommendationCategoryForScope("baseline", "lowest-memory-usable-chat"), "lowest-memory-usable-chat");
+  assert.equal(recommendationCategoryForScope("baseline", "best-long-context"), "best-long-context");
+  assert.equal(recommendationCategoryForScope("baseline", "best-balanced-model"), null);
+});
+
+// --- context floor: buildAllArgs wiring (Part 2) -------------------------
+// lowest-memory-usable-chat's context floor: buildAllArgs must emit
+// -ContextFloor for a preset selection or -ContextFloorTokens for a manual
+// one, NEVER both, and neither flag for any other category.
+
+const floorTarget = {
+  contextTokens: 65536,
+  parallelism: 1,
+  workloadKind: "kv-fill",
+  targetTokens: 60000,
+  minimumObservedTokens: 59000,
+  primaryKvProfile: "f16",
+};
+
+test("context floor: a preset selection emits -ContextFloor <name>, never -ContextFloorTokens", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+    contextFloorSelection: { kind: "preset", preset: "medium" },
+  }).args;
+  assert.equal(args[args.indexOf("-ContextFloor") + 1], "medium");
+  assert.equal(args.includes("-ContextFloorTokens"), false);
+});
+
+test("context floor: a manual selection emits -ContextFloorTokens <N>, never -ContextFloor", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+    contextFloorSelection: { kind: "manual", tokens: 24576 },
+  }).args;
+  assert.equal(args[args.indexOf("-ContextFloorTokens") + 1], "24576");
+  assert.equal(args.includes("-ContextFloor"), false);
+});
+
+test("context floor: a manual selection with no entered value yet (tokens: null) emits neither flag", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+    contextFloorSelection: { kind: "manual", tokens: null },
+  }).args;
+  assert.equal(args.includes("-ContextFloor"), false);
+  assert.equal(args.includes("-ContextFloorTokens"), false);
+});
+
+test("context floor: a JS-constructed selection carrying both a preset and a stray tokens key still emits exactly one flag (kind alone drives the branch)", () => {
+  // TypeScript's discriminated union makes "both set" unconstructible from
+  // guidedRunReducer.ts/GuidedRunView.tsx, but this plain .mjs test isn't
+  // type-checked -- assert the runtime branch is exclusive on `kind`
+  // regardless, as defense in depth alongside the type-level guarantee.
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+    contextFloorSelection: { kind: "preset", preset: "high", tokens: 999 },
+  }).args;
+  assert.equal(args[args.indexOf("-ContextFloor") + 1], "high");
+  assert.equal(args.includes("-ContextFloorTokens"), false);
+});
+
+test("context floor: no selection at all emits neither flag (an absent floor is a valid, floor-free run)", () => {
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "optimize-model",
+    model: "catalog:qwen35-4b-q4km",
+    recommendationCategory: "lowest-memory-usable-chat",
+    evalFloorProfile: "chat",
+    optimizeTarget: floorTarget,
+  }).args;
+  assert.equal(args.includes("-ContextFloor"), false);
+  assert.equal(args.includes("-ContextFloorTokens"), false);
+});
+
+test("context floor: any category other than lowest-memory-usable-chat emits neither flag, even when a selection is supplied", () => {
+  // experimental-frontier is excluded from the wizard entirely (see
+  // guidedRunReducer.ts); the categories below are exactly the wizard's
+  // remaining optimize-model-reachable, non-floor categories.
+  for (const category of ["fastest-usable-eval", "right-sized", "best-balanced-config", "best-long-context"]) {
+    const args = buildAllArgs({
+      ...base,
+      benchmarkScope: "optimize-model",
+      model: "catalog:qwen35-4b-q4km",
+      recommendationCategory: category,
+      evalFloorProfile: "chat",
+      optimizeTarget: floorTarget,
+      contextFloorSelection: { kind: "preset", preset: "medium" },
+    }).args;
+    assert.equal(args.includes("-ContextFloor"), false, category);
+    assert.equal(args.includes("-ContextFloorTokens"), false, category);
+  }
 });
 
 test("model folder scan returns 0 for empty or missing paths", () => {

@@ -33,7 +33,33 @@ export const PRIMARY_KV_PROFILE_VALUES = ["f16", "q8_0"] as const;
 export type PrimaryKvProfile = (typeof PRIMARY_KV_PROFILE_VALUES)[number];
 export const GUIDED_TARGET_PROVENANCE = "guided-run-explicit";
 export const GUIDED_RECOMMENDED_TARGET_PROVENANCE = "guided-run-recommended";
-export const RECOMMENDATION_CATEGORY_VALUES = ["fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model"] as const;
+// Order mirrors CATEGORY_DEFINITIONS in winnerPolicy.ts: the optimize-model
+// options first (fastest-usable-eval, right-sized, best-balanced-config,
+// then best-long-context and lowest-memory-usable-chat, landed by
+// 2026-07-25-reachable-categories-and-context-floor.md), then the
+// compare-models-only best-balanced-model last.
+//
+// experimental-frontier (also landed by that branch) is deliberately NOT
+// included here -- see recommendationCategoryLabel's neighboring note and
+// the final report for 2026-07-25-guided-run-category-and-floor-selection.md
+// for the full reasoning. In short: its only possible wizard host is
+// optimize-model, and engine/bench.ps1's Initialize-OptimizeModelInventory
+// hard-throws unless the session resolves to exactly one model_path/variant
+// -- so every candidate the category would ever rank shares one capability
+// value. Its objective (maximize total GGUF parameters across candidates)
+// is structurally a no-op there, and unlike right-sized it has no secondary
+// tie-break axis to fall back on (it also never sets `winner` to anything
+// but null, by design). It stays fully CLI-reachable via
+// -RecommendationCategory experimental-frontier against a multi-model
+// catalog/preset scope, where the ranking is real.
+export const RECOMMENDATION_CATEGORY_VALUES = [
+  "fastest-usable-eval",
+  "right-sized",
+  "best-balanced-config",
+  "best-long-context",
+  "lowest-memory-usable-chat",
+  "best-balanced-model",
+] as const;
 export type RecommendationCategory = (typeof RECOMMENDATION_CATEGORY_VALUES)[number];
 export type EvalFloorProfile = WinnerEvalFloorProfile;
 export const DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY: RecommendationCategory = "best-balanced-config";
@@ -132,7 +158,14 @@ export function targetContextFromSelection(
 export function recommendationCategoryLabel(category: RecommendationCategory | null): string {
   if (!category) return "<choose>";
   if (category === "best-balanced-model") return "Best-balanced model (experimental)";
-  return category === "fastest-usable-eval" ? category : category + " (experimental)";
+  // fastest-usable-eval, best-long-context, and lowest-memory-usable-chat are
+  // not tagged "experimental" in README.md; right-sized and
+  // best-balanced-config are. Mirror that distinction here instead of
+  // blanket-labelling every non-default category as experimental.
+  if (category === "fastest-usable-eval" || category === "best-long-context" || category === "lowest-memory-usable-chat") {
+    return category;
+  }
+  return category + " (experimental)";
 }
 
 export function evalFloorProfileLabel(profile: EvalFloorProfile | null): string {
@@ -423,6 +456,50 @@ export type LlamaDecisionLike =
   | { kind: "local"; path: string }
   | null;
 
+// Context floor for lowest-memory-usable-chat: a preset name (read from
+// config.recommendation.context_floor_presets, never hardcoded here) or an
+// explicit manual token count. The two are structurally exclusive -- a
+// selection is EITHER a preset OR a manual count, never both at once -- so
+// "both set" is unrepresentable rather than merely unvalidated (the PS side
+// still throws if it ever receives both flags, but buildAllArgs below can
+// only ever emit one of them from this shape). `tokens: null` in the manual
+// arm means "manual chosen, no value entered/submitted yet" and never
+// reaches buildAllArgs as an emitted flag.
+export const CONTEXT_FLOOR_MANUAL_OPTION = "manual";
+export type ContextFloorSelectionValue =
+  | { kind: "preset"; preset: string }
+  | { kind: "manual"; tokens: number | null };
+export type ContextFloorSelection = ContextFloorSelectionValue | null;
+
+export function contextFloorSelectionLabel(selection: ContextFloorSelection): string {
+  if (!selection) return "<choose>";
+  if (selection.kind === "manual") {
+    return selection.tokens === null ? "manual (<choose>)" : `manual (${selection.tokens} tokens)`;
+  }
+  return selection.preset;
+}
+
+// Mirrors the "category"/"floor" in-place cycling rows: advances one step
+// through [...presetNames, "manual"]. Landing on a preset commits it
+// directly; landing on "manual" returns a fresh (unentered) manual
+// selection -- GuidedRunView opens TargetNumberInputView for it and only
+// commits a concrete token count on submit, so an abandoned (esc) entry
+// leaves the prior committed selection untouched rather than resting in an
+// incomplete state.
+export function computeContextFloorStepPatch(
+  current: ContextFloorSelection,
+  presetNames: readonly string[],
+): ContextFloorSelectionValue {
+  const cycle: string[] = [...presetNames, CONTEXT_FLOOR_MANUAL_OPTION];
+  const currentToken = current?.kind === "manual"
+    ? CONTEXT_FLOOR_MANUAL_OPTION
+    : current?.preset ?? CONTEXT_FLOOR_MANUAL_OPTION;
+  const nextToken = next(cycle, currentToken);
+  return nextToken === CONTEXT_FLOOR_MANUAL_OPTION
+    ? { kind: "manual", tokens: null }
+    : { kind: "preset", preset: nextToken };
+}
+
 export interface AllArgsOpts {
   decision: LlamaDecisionLike;
   modelFolder: string;
@@ -435,6 +512,7 @@ export interface AllArgsOpts {
   downloadRetention: DownloadRetention;
   recommendationCategory?: RecommendationCategory | null;
   evalFloorProfile?: EvalFloorProfile | null;
+  contextFloorSelection?: ContextFloorSelection;
   minimalPolling: boolean;
   vramUsageWarningPct?: number | null;
   rerunAll: boolean;
@@ -556,6 +634,19 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
     parts.push("-RecommendationCategory " + o.recommendationCategory);
     args.push("-EvalFloorProfile", o.evalFloorProfile!);
     parts.push("-EvalFloorProfile " + o.evalFloorProfile);
+    // Only lowest-memory-usable-chat reads a context floor; every other
+    // category emits neither flag. The selection's own shape (preset XOR
+    // manual, see ContextFloorSelection) makes emitting both structurally
+    // impossible here -- exactly one branch below can ever push an arg.
+    if (o.recommendationCategory === "lowest-memory-usable-chat" && o.contextFloorSelection) {
+      if (o.contextFloorSelection.kind === "preset") {
+        args.push("-ContextFloor", o.contextFloorSelection.preset);
+        parts.push(`-ContextFloor ${o.contextFloorSelection.preset}`);
+      } else if (o.contextFloorSelection.tokens !== null) {
+        args.push("-ContextFloorTokens", String(o.contextFloorSelection.tokens));
+        parts.push(`-ContextFloorTokens ${o.contextFloorSelection.tokens}`);
+      }
+    }
   }
   if (o.rerunAll || targetedScope) { args.push("-Force"); parts.push("-Force"); }
   if (o.minimalPolling)  { args.push("-MinimalPolling"); parts.push("-MinimalPolling"); }
@@ -580,6 +671,7 @@ export interface GuidedRunSession {
   benchmarkScope?: BenchmarkScope;
   recommendationCategory?: RecommendationCategory | null;
   evalFloorProfile?: EvalFloorProfile;
+  contextFloorSelection?: ContextFloorSelection;
   targetContextTokens?: number | null;
   targetParallelism?: number | null;
   targetWorkloadKind?: TargetWorkloadKind | null;

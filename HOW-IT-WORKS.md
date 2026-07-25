@@ -431,10 +431,22 @@ Guided Run preselects `chat` for a new targeted session and records it
 explicitly. New `optimize-model` sessions also preselect experimental
 `best-balanced-config`; users can switch the category before launch. All
 seven categories are selectable from the raw `calibr` command line via
-`-RecommendationCategory`; Guided Run's wizard currently offers only a
-subset per scope (wiring the remaining three -- `best-long-context`,
-`lowest-memory-usable-chat`, `experimental-frontier` -- into the wizard is
-a follow-up).
+`-RecommendationCategory`; Guided Run's wizard offers six of them --
+`optimize-model` cycles `best-balanced-config`, `fastest-usable-eval`,
+`right-sized`, `best-long-context`, and `lowest-memory-usable-chat`;
+`compare-models` uses `best-balanced-model`. `experimental-frontier` is
+deliberately excluded from the wizard's cycle:
+`engine/bench.ps1`'s `Initialize-OptimizeModelInventory` hard-throws unless
+an `optimize-model` session resolves to exactly one `model_path`/variant, so
+within the wizard's only Layer-1 category-selecting flow every candidate the
+category would rank shares one capability value -- its "maximize total GGUF
+parameters" objective is structurally a no-op there, and unlike
+`right-sized` it has no secondary tie-break axis to fall back on (`winner`
+is always `null` by policy design; see `winnerPolicy.ts`'s
+`CATEGORY_DEFINITIONS.experimental-frontier.claim_gate`). It remains fully
+reachable via `-RecommendationCategory experimental-frontier` against a real
+multi-model catalog/preset scope on the raw CLI, where the ranking is
+meaningful.
 `fastest-usable-eval` ranks target-eligible candidates by
 measured target eval. Experimental
 `right-sized` first maximizes capability using total GGUF parameters, then
@@ -473,6 +485,8 @@ emits no global model winner or launcher across classes.
 Experimental `best-long-context` ranks target-eligible candidates by their validated run-config context in tokens. Eligibility is the same as `fastest-usable-eval`. Ties on equal context across different models return `ambiguous_top_candidates`; equal context within the same model breaks on the higher measured target eval.
 
 Experimental `lowest-memory-usable-chat` minimizes memory via an exact Pareto frontier over three axes: attributable VRAM, `ram_used_peak_mib`, and shared-allocation class. Eval is a constraint only, not an objective or tie-break. Run-config context must be at least the resolved context floor: an explicit `-ContextFloorTokens` value, else a named `-ContextFloor <low|medium|high>` preset, else the configured `recommendation.context_floor_default` resolved against `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768), else no floor at all. `cli/src/engine/results/contextFloor.ts` is the single reader of those two config keys in the codebase; `engine/bench.ps1` reaches it through the TS bridge (`result.context-floor`) rather than reimplementing the preset table in PowerShell. An unresolved floor is a valid, floor-free run -- it is never invented. A singleton frontier wins; multiple non-dominated alternatives return `no-winner / ambiguous_memory_tradeoff`.
+
+Guided Run's wizard surfaces this as a "context floor" row, visible only when the selected category is `lowest-memory-usable-chat` (`GuidedRunView.tsx`, indented under the recommendation/eval-floor rows). It cycles the preset names returned by `contextFloor.ts`'s `contextFloorPresetNames()` (never a hardcoded `low`/`medium`/`high`) plus a `manual` option; landing on `manual` opens the shared `TargetNumberInputView` for an explicit token count rather than a second numeric editor. The row starts on `contextFloorDefaultPresetName()`'s result. `guidedRunReducer.ts`'s `ContextFloorSelection` is a preset-XOR-manual discriminated union (mirroring `LlamaDecisionLike`), so `buildAllArgs()` can only ever emit one of `-ContextFloor <name>` / `-ContextFloorTokens <N>` from it -- the "both set" state the PS side rejects is unrepresentable in the wizard, not merely unvalidated. The selection persists as `session.contextFloorSelection`, the same `onSessionChange` path every sibling wizard field uses.
 
 `experimental-frontier` is a diagnostic category that identifies the largest-capability configuration that technically runs. It accepts `crawl` decode, does not require target workload coverage, and returns `frontier-observed` — never `winner_selected` or a launcher. The claim states the configuration runs technically, not that it is recommended.
 
