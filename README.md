@@ -182,7 +182,7 @@ explicit absolute token count. The row starts on the configured
 `context_floor_default`. Selecting a preset emits `-ContextFloor <name>`;
 entering a manual value emits `-ContextFloorTokens <N>`; the two are never
 emitted together. The selection persists across Guided Run sessions the same
-way the recommendation category and eval floor do. Outside the raw CLI, the
+way the recommendation category and eval floor do. On the raw CLI, the same
 `lowest-memory-usable-chat` context floor resolves from `-ContextFloor
 <low|medium|high>` (a named `config.recommendation.context_floor_presets`
 entry), `-ContextFloorTokens <N>` (an explicit absolute override, mutually
