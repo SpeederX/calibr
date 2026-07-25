@@ -15,6 +15,7 @@ import {
   runStats,
   validateGuidedLayer2PolicyInputAgainstRows,
 } from "../results/resultCore.js";
+import { resolveContextFloor } from "../results/contextFloor.js";
 import {
   EVAL_FLOOR_PROFILES,
   evaluateGuidedLayer2Policy,
@@ -30,7 +31,7 @@ import {
 import { BridgePayloadError, type OpHandler } from "./contract.js";
 
 export type ResultCoreAction = "aggregate" | "finalize-run" | "derive" | "failure" | "run-stats"
-  | "report-fields" | "report-payload" | "guided-winner-policy" | "guided-layer2-policy";
+  | "report-fields" | "report-payload" | "guided-winner-policy" | "guided-layer2-policy" | "context-floor";
 
 export interface ResultCorePayload {
   action: ResultCoreAction;
@@ -52,6 +53,8 @@ export interface ResultCorePayload {
   guidedWinnerPolicyInput?: GuidedWinnerPolicyInput | null;
   guidedLayer2PolicyInput?: GuidedLayer2PolicyInput | null;
   recommendationSession?: unknown;
+  contextFloorPreset?: string | null;
+  contextFloorTokens?: number | null;
 }
 
 function failure(error: string): Record<string, unknown> {
@@ -379,6 +382,16 @@ export function handleResultCorePayload(payload: ResultCorePayload): Record<stri
       result: evaluateGuidedLayer2Policy(payload.guidedLayer2PolicyInput),
     };
   }
+  if (payload.action === "context-floor") {
+    // Always ok:true - resolveContextFloor never throws and a null
+    // resolution (no floor) is a valid, floor-free outcome, not a bridge
+    // failure. The caller (PowerShell) decides whether a null result is an
+    // error, based on whether it explicitly requested a preset/token count.
+    return {
+      ok: true,
+      result: resolveContextFloor(payload.cfg, payload.contextFloorPreset, payload.contextFloorTokens),
+    };
+  }
   if (payload.action === "report-payload") {
     if (!Array.isArray(payload.results) || !payload.cfg || typeof payload.cfg !== "object") {
       return failure("report-payload requires results[] and cfg");
@@ -447,4 +460,5 @@ export const resultOpsRegistry: Record<string, OpHandler> = {
   "result.report-payload": resultOp("report-payload"),
   "result.guided-winner-policy": resultOp("guided-winner-policy"),
   "result.guided-layer2-policy": resultOp("guided-layer2-policy"),
+  "result.context-floor": resultOp("context-floor"),
 };

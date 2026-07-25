@@ -611,7 +611,9 @@ function Invoke-Help {
         "report" = @{
             Usage    = "calibr report [-RecommendationCategory <category> -EvalFloorProfile <crawl|slow|chat|fast-chat|coding-agent|ultra-fast>] [-GuidedLayer2PolicyInputPath <json>] [-VramUsageWarningPct N]"
             Flags    = @(
-                "-RecommendationCategory  fastest-usable-eval, right-sized, best-balanced-config, or best-balanced-model"
+                "-RecommendationCategory  fastest-usable-eval, right-sized, best-balanced-config,"
+                "                         best-balanced-model, best-long-context,"
+                "                         lowest-memory-usable-chat, or experimental-frontier"
                 "-EvalFloorProfile        usability floor: crawl>0, slow=3, chat=7, fast-chat=15,"
                 "                         coding-agent=40, or ultra-fast=100 eval tokens/s"
                 "-GuidedLayer2PolicyInputPath <json>"
@@ -654,9 +656,20 @@ function Invoke-Help {
                 "-TargetMinimumObservedTokens N"
                 "                         Absolute winner-eligibility observation floor."
                 "-TargetPrimaryKvProfile P Primary KV: f16 or q8_0; q4_0 is rescue-only."
-                "-RecommendationCategory  fastest-usable-eval, right-sized, best-balanced-config, or best-balanced-model"
+                "-RecommendationCategory  fastest-usable-eval, right-sized, best-balanced-config,"
+                "                         best-balanced-model, best-long-context,"
+                "                         lowest-memory-usable-chat, or experimental-frontier"
                 "-EvalFloorProfile        usability floor: crawl>0, slow=3, chat=7, fast-chat=15,"
                 "                         coding-agent=40, or ultra-fast=100 eval tokens/s"
+                "-ContextFloor P          (optimize-model) Named context floor preset from"
+                "                         config.recommendation.context_floor_presets (e.g. low|"
+                "                         medium|high) for lowest-memory-usable-chat eligibility."
+                "                         Cannot combine with -ContextFloorTokens."
+                "-ContextFloorTokens N    (optimize-model) Explicit absolute context-floor override"
+                "                         in tokens, instead of a named preset."
+                "                         Neither flag given resolves context_floor_default against"
+                "                         the same presets; an unresolved floor stays a valid,"
+                "                         floor-free run rather than being invented."
                 "-Force                   Re-run all benchmarks (skip cache)"
                 "-FullSpeedCurve          Keep the baseline offload/MoE run configuration curve;"
                 "                         it does not add target workloads per run configuration."
@@ -671,6 +684,7 @@ function Invoke-Help {
                 "calibr all -RecommendationCategory fastest-usable-eval -EvalFloorProfile chat -FetchCatalog"
                 "calibr all -RecommendationCategory fastest-usable-eval -EvalFloorProfile chat -FetchCatalog -CatalogId qwen3.5-9b-q4km"
                 "calibr all -RecommendationCategory fastest-usable-eval -EvalFloorProfile chat -FetchCatalog -DownloadRetention keep-top-3"
+                "calibr all -BenchmarkScope optimize-model -RecommendationCategory lowest-memory-usable-chat -EvalFloorProfile chat -ContextFloor high -ModelPath C:\models\m.gguf ..."
             )
         }
         "config" = @{

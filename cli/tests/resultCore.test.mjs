@@ -714,6 +714,30 @@ test("dispatcher returns bulk report fields for existing result JSONs via result
   assert.equal(out.result.result[0].first_eval_tps, 45);
 });
 
+test("dispatcher resolves the context floor via result.context-floor (the bridge PowerShell calls)", () => {
+  const recommendationCfg = {
+    recommendation: {
+      context_floor_presets: { low: 8192, medium: 16384, high: 32768 },
+      context_floor_default: "medium",
+    },
+  };
+  const byDefault = runDispatcher("result.context-floor", { cfg: recommendationCfg });
+  assert.equal(byDefault.ok, true);
+  assert.equal(byDefault.result.ok, true);
+  assert.deepEqual(byDefault.result.result, { tokens: 16384, provenance: "preset:medium" });
+
+  const byPreset = runDispatcher("result.context-floor", { cfg: recommendationCfg, contextFloorPreset: "high" });
+  assert.deepEqual(byPreset.result.result, { tokens: 32768, provenance: "preset:high" });
+
+  const byTokens = runDispatcher("result.context-floor", { cfg: recommendationCfg, contextFloorTokens: 24576 });
+  assert.deepEqual(byTokens.result.result, { tokens: 24576, provenance: "manual" });
+
+  const noFloor = runDispatcher("result.context-floor", { cfg: {} });
+  assert.equal(noFloor.ok, true);
+  assert.equal(noFloor.result.ok, true);
+  assert.equal(noFloor.result.result, null);
+});
+
 test("diagnostic report payload marks recommendation as not evaluated", () => {
   const out = handleResultCorePayload({
     action: "report-payload",
