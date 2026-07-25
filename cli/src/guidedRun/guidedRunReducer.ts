@@ -33,7 +33,33 @@ export const PRIMARY_KV_PROFILE_VALUES = ["f16", "q8_0"] as const;
 export type PrimaryKvProfile = (typeof PRIMARY_KV_PROFILE_VALUES)[number];
 export const GUIDED_TARGET_PROVENANCE = "guided-run-explicit";
 export const GUIDED_RECOMMENDED_TARGET_PROVENANCE = "guided-run-recommended";
-export const RECOMMENDATION_CATEGORY_VALUES = ["fastest-usable-eval", "right-sized", "best-balanced-config", "best-balanced-model"] as const;
+// Order mirrors CATEGORY_DEFINITIONS in winnerPolicy.ts: the optimize-model
+// options first (fastest-usable-eval, right-sized, best-balanced-config,
+// then best-long-context and lowest-memory-usable-chat, landed by
+// 2026-07-25-reachable-categories-and-context-floor.md), then the
+// compare-models-only best-balanced-model last.
+//
+// experimental-frontier (also landed by that branch) is deliberately NOT
+// included here -- see recommendationCategoryLabel's neighboring note and
+// the final report for 2026-07-25-guided-run-category-and-floor-selection.md
+// for the full reasoning. In short: its only possible wizard host is
+// optimize-model, and engine/bench.ps1's Initialize-OptimizeModelInventory
+// hard-throws unless the session resolves to exactly one model_path/variant
+// -- so every candidate the category would ever rank shares one capability
+// value. Its objective (maximize total GGUF parameters across candidates)
+// is structurally a no-op there, and unlike right-sized it has no secondary
+// tie-break axis to fall back on (it also never sets `winner` to anything
+// but null, by design). It stays fully CLI-reachable via
+// -RecommendationCategory experimental-frontier against a multi-model
+// catalog/preset scope, where the ranking is real.
+export const RECOMMENDATION_CATEGORY_VALUES = [
+  "fastest-usable-eval",
+  "right-sized",
+  "best-balanced-config",
+  "best-long-context",
+  "lowest-memory-usable-chat",
+  "best-balanced-model",
+] as const;
 export type RecommendationCategory = (typeof RECOMMENDATION_CATEGORY_VALUES)[number];
 export type EvalFloorProfile = WinnerEvalFloorProfile;
 export const DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY: RecommendationCategory = "best-balanced-config";
@@ -132,7 +158,14 @@ export function targetContextFromSelection(
 export function recommendationCategoryLabel(category: RecommendationCategory | null): string {
   if (!category) return "<choose>";
   if (category === "best-balanced-model") return "Best-balanced model (experimental)";
-  return category === "fastest-usable-eval" ? category : category + " (experimental)";
+  // fastest-usable-eval, best-long-context, and lowest-memory-usable-chat are
+  // not tagged "experimental" in README.md; right-sized and
+  // best-balanced-config are. Mirror that distinction here instead of
+  // blanket-labelling every non-default category as experimental.
+  if (category === "fastest-usable-eval" || category === "best-long-context" || category === "lowest-memory-usable-chat") {
+    return category;
+  }
+  return category + " (experimental)";
 }
 
 export function evalFloorProfileLabel(profile: EvalFloorProfile | null): string {

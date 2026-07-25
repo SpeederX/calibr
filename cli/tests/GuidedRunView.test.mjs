@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_EVAL_FLOOR_PROFILE, DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, GUIDED_SELECTABLE_CAPABILITY_CLASSES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, catalogModelValuesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, maximumValidValidationDepthTokens, modelNameFromGgufFileName, policyForBenchmarkScope, recommendationCategoryForScope, recommendedMinimumObservedTokens, recommendedValidationDepthTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
+import { DEFAULT_EVAL_FLOOR_PROFILE, DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, GUIDED_SELECTABLE_CAPABILITY_CLASSES, RECOMMENDATION_CATEGORY_VALUES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, catalogModelValuesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, maximumValidValidationDepthTokens, modelNameFromGgufFileName, policyForBenchmarkScope, recommendationCategoryForScope, recommendationCategoryLabel, recommendedMinimumObservedTokens, recommendedValidationDepthTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
 
 const base = {
   decision: null, modelFolder: "", fetchCatalog: true, model: null, customIds: "",
@@ -384,6 +384,51 @@ test("targeted scopes require and emit recommendation arguments", () => {
     evalFloorProfile: null,
     optimizeTarget: target,
   }), /require a recommendation category and eval floor profile/);
+});
+
+// --- best-long-context and lowest-memory-usable-chat, landed by
+// 2026-07-25-reachable-categories-and-context-floor.md, now wired into the
+// wizard's own selectable set. experimental-frontier (also landed by that
+// branch) is deliberately NOT part of RECOMMENDATION_CATEGORY_VALUES -- see
+// the comment on that constant and the final report for this branch:
+// engine/bench.ps1's Initialize-OptimizeModelInventory hard-requires exactly
+// one model_path/variant per optimize-model session, so the category's only
+// axis (maximize total GGUF parameters across candidates) is structurally a
+// no-op in the only wizard flow that could host it. It remains reachable
+// via -RecommendationCategory experimental-frontier against a real
+// multi-model catalog/preset scope on the raw CLI. ----------------------
+
+test("the wizard's recommendation category set includes both new optimize-model categories, grouped ahead of the compare-models-only value; experimental-frontier is excluded", () => {
+  assert.deepEqual(RECOMMENDATION_CATEGORY_VALUES, [
+    "fastest-usable-eval",
+    "right-sized",
+    "best-balanced-config",
+    "best-long-context",
+    "lowest-memory-usable-chat",
+    "best-balanced-model",
+  ]);
+  assert.equal(RECOMMENDATION_CATEGORY_VALUES.includes("experimental-frontier"), false);
+});
+
+test("recommendationCategoryLabel: the two new categories read bare, matching README's un-tagged description", () => {
+  assert.equal(recommendationCategoryLabel("fastest-usable-eval"), "fastest-usable-eval");
+  assert.equal(recommendationCategoryLabel("best-long-context"), "best-long-context");
+  assert.equal(recommendationCategoryLabel("lowest-memory-usable-chat"), "lowest-memory-usable-chat");
+});
+
+test("recommendationCategoryForScope keeps forcing/defaulting exactly as before with the widened category set", () => {
+  assert.equal(recommendationCategoryForScope("compare-models", "lowest-memory-usable-chat"), "best-balanced-model");
+  assert.equal(recommendationCategoryForScope("optimize-model", null), "best-balanced-config");
+  assert.equal(recommendationCategoryForScope("optimize-model", "best-long-context"), "best-long-context");
+  assert.equal(recommendationCategoryForScope("optimize-model", "lowest-memory-usable-chat"), "lowest-memory-usable-chat");
+  // Non-targeted scopes only null out the compare-models-only value; every
+  // other current selection -- including the two new categories -- passes
+  // through unchanged. Pre-existing behavior (the third branch keys only on
+  // "=== best-balanced-model"), unmodified by this branch; asserted here so
+  // the widened set is proven not to have disturbed it.
+  assert.equal(recommendationCategoryForScope("baseline", "lowest-memory-usable-chat"), "lowest-memory-usable-chat");
+  assert.equal(recommendationCategoryForScope("baseline", "best-long-context"), "best-long-context");
+  assert.equal(recommendationCategoryForScope("baseline", "best-balanced-model"), null);
 });
 
 test("model folder scan returns 0 for empty or missing paths", () => {
