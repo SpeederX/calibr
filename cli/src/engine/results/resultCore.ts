@@ -195,6 +195,15 @@ export interface BenchRun {
   vram_total_peak_mib?: number | null;
   vram_process_peak_mib?: number | null;
   vram_external_peak_mib?: number | null;
+  /** Raw WDDM shared-memory total observed before llama-server starts. */
+  shared_baseline_mib?: number | null;
+  /** Final valid raw WDDM shared-memory total retained from load at readiness. */
+  shared_model_ready_mib?: number | null;
+  /** Highest raw WDDM shared-memory total observed over the whole run. */
+  shared_total_peak_mib?: number | null;
+  /** Highest raw WDDM shared-memory total observed after server readiness. */
+  shared_request_peak_mib?: number | null;
+  /** Peak WDDM shared-memory growth above the pre-run baseline. */
   shared_peak_mib?: number | null;
   load_sec?: number | null;
   load_ms?: number | null;
@@ -318,7 +327,7 @@ export interface ResultCoreSession {
   llama_server_version?: string;
 }
 
-export const METRIC_SCHEMA_VERSION = 13;
+export const METRIC_SCHEMA_VERSION = 14;
 
 export type ModelStorage = "not-measured" | "memory-model" | "file-backed-model";
 export type PagingState = "not-measured" | "not-observed" | "load-read" | "runtime-read";
@@ -352,7 +361,11 @@ export const METRIC_GLOSSARY = {
   latency_total_request_ms: "Legacy alias for the measured streaming-request duration.",
   vram_baseline_mib: "System dedicated VRAM already used before the run.",
   vram_peak_mib: "Peak system dedicated VRAM observed during the run.",
-  shared_peak_mib: "Peak shared/spill GPU memory above the pre-run baseline.",
+  shared_baseline_mib: "Raw system WDDM shared-memory total before llama-server starts.",
+  shared_model_ready_mib: "Final valid raw system WDDM shared-memory total retained from model loading at server readiness, before benchmark requests.",
+  shared_total_peak_mib: "Highest raw system WDDM shared-memory total observed over the run.",
+  shared_request_peak_mib: "Highest raw system WDDM shared-memory total observed after llama-server readiness, including benchmark requests.",
+  shared_peak_mib: "Peak WDDM shared-memory growth above the pre-run baseline.",
   ram_used_peak_mib: "Peak reduction in available system RAM relative to the pre-run baseline.",
   process_working_set_peak_mib: "Peak physical RAM resident in the llama-server process.",
   process_private_bytes_peak_mib: "Peak private/committed memory attributed to the llama-server process.",
@@ -1322,6 +1335,10 @@ export function aggregateBenchResult(payload: {
   const processVirtualBytesPeakMed = median(runs.map((r) => num(r.process_virtual_bytes_peak_mib)));
   const vramBaselineMed = median(runs.map((r) => num(r.vram_baseline_mib) ?? num(r.vram_before_mib)));
   const vramBaselinePctMed = median(runs.map((r) => num(r.vram_baseline_pct)));
+  const sharedBaselineMed = median(runs.map((r) => num(r.shared_baseline_mib)));
+  const sharedModelReadyMed = median(runs.map((r) => num(r.shared_model_ready_mib)));
+  const sharedTotalPeakMed = median(runs.map((r) => num(r.shared_total_peak_mib)));
+  const sharedRequestPeakMed = median(runs.map((r) => num(r.shared_request_peak_mib)));
   const sharedPeakMed = median(runs.map((r) => num(r.shared_peak_mib)));
   const promptTpsMed = round(median(runs.map((r) => num(r.prompt_tps))) ?? 0, 2);
   const evalTpsMed = round(median(runs.map((r) => num(r.eval_tps))) ?? 0, 2);
@@ -1438,6 +1455,10 @@ export function aggregateBenchResult(payload: {
     vram_total_peak_mib: vramTotalPeakMed,
     vram_process_peak_mib: roundOrNull(vramProcessPeakMed, 0),
     vram_external_peak_mib: roundOrNull(vramExternalPeakMed, 0),
+    shared_baseline_mib: roundOrNull(sharedBaselineMed, 0),
+    shared_model_ready_mib: roundOrNull(sharedModelReadyMed, 0),
+    shared_total_peak_mib: roundOrNull(sharedTotalPeakMed, 0),
+    shared_request_peak_mib: roundOrNull(sharedRequestPeakMed, 0),
     shared_peak_mib: sharedPeakMed === null ? null : Math.trunc(sharedPeakMed),
     prompt_tps: promptTpsMed,
     eval_tps: evalTpsMed,

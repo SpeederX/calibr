@@ -758,6 +758,12 @@ const GENERATED_AT = "%%NOW%%";
     const capability = finite(option.alternative?.capabilityTotalParams ?? option.alternative?.candidate?.capabilityTotalParams);
     const exactIdentityDetails = decision?._layer2 ? "<code>Model identity: " + escapeHtml(option.identity?.exactModelId || "unavailable") + "</code>" + (option.identity?.variant ? "<code>Variant: " + escapeHtml(option.identity.variant) + "</code>" : "") + (option.identity?.modelPath ? "<code>Model path: " + escapeHtml(option.identity.modelPath) + "</code>" : "") : "";
     const configDetails = "<code>Run config: " + escapeHtml(id) + "</code>" + (args ? "<code>Arguments: " + escapeHtml(args) + "</code>" : "");
+    const sharedTotals = [
+      option.row?.shared_baseline_mib,
+      option.row?.shared_model_ready_mib,
+      option.row?.shared_total_peak_mib,
+      option.row?.shared_request_peak_mib
+    ].some((value) => finite(value) !== null) ? "<code>Shared system total: before server " + formatMib(option.row?.shared_baseline_mib) + "; model ready " + formatMib(option.row?.shared_model_ready_mib) + "; whole-run peak " + formatMib(option.row?.shared_total_peak_mib) + "; request peak " + formatMib(option.row?.shared_request_peak_mib) + "</code>" : "";
     return `<article class="option">
     <h3 class="option-name">${escapeHtml(option.name)}</h3>
     <p class="option-model"><b>${escapeHtml(option.subtitle)}</b><br>${configDescriptor(option.row)}${capability ? `<br>${formatNumber(capability / 1e9, 2)}B measured parameters` : ""}</p>
@@ -766,11 +772,11 @@ const GENERATED_AT = "%%NOW%%";
       <div class="axis"><b>${formatMilliseconds(axes?.targetPreparationMs ?? option.row?.kv_fill_ms ?? option.row?.server_prefill_ms)}</b><span>${helpHtml(prepLabel, "Elapsed context-preparation time for the required target workload. Lower is better.")}</span></div>
       <div class="axis"><b>${formatMib(axes?.attributableVramMib)}</b><span>${helpHtml("attributable VRAM", "Peak VRAM attributed to the benchmark above the measured system baseline. Lower is better when throughput is acceptable.")}</span></div>
       <div class="axis"><b>${formatMib(axes?.ramUsedPeakMib ?? option.row?.ram_used_peak_mib)}</b><span>RAM peak</span></div>
-      <div class="axis"><b>${formatMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>${helpHtml("shared allocation", "Peak WDDM shared-memory growth above the pre-run baseline. It is evidence of memory pressure, not an autonomous failure verdict.")}</span></div>
+      <div class="axis"><b>${formatMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>${helpHtml("shared growth", "Peak WDDM shared-memory growth above the pre-run baseline. It is evidence of memory pressure, not an autonomous failure verdict.")}</span></div>
       <div class="axis"><b>${escapeHtml(humanClass(axes?.sharedClass || "not classified"))}</b><span>${helpHtml("shared-memory evidence", "Baseline-adjusted shared-memory growth interpreted in the policy evidence class recorded by the engine.")}</span></div>
     </div>
     ${launcherFor(option, decision)}
-    <details><summary>Configuration details</summary><div>${exactIdentityDetails}${configDetails}</div></details>
+    <details><summary>Configuration details</summary><div>${exactIdentityDetails}${configDetails}${sharedTotals}</div></details>
   </article>`;
   }
   function renderDecision() {
@@ -882,7 +888,7 @@ const GENERATED_AT = "%%NOW%%";
     },
     {
       key: "shared",
-      label: "Shared allocation",
+      label: "Shared growth",
       shortLabel: "Shared",
       direction: "lower",
       explanation: "Peak WDDM shared-memory growth above the pre-run baseline. Lower indicates less observed pressure, but this value alone does not decide safety or the winner.",

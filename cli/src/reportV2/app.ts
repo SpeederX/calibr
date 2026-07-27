@@ -494,6 +494,17 @@ function optionHtml(option, decision) {
     : "";
   const configDetails = '<code>Run config: ' + esc(id) + '</code>'
     + (args ? '<code>Arguments: ' + esc(args) + '</code>' : "");
+  const sharedTotals = [
+    option.row?.shared_baseline_mib,
+    option.row?.shared_model_ready_mib,
+    option.row?.shared_total_peak_mib,
+    option.row?.shared_request_peak_mib,
+  ].some((value) => finite(value) !== null)
+    ? '<code>Shared system total: before server ' + fmtMib(option.row?.shared_baseline_mib)
+      + '; model ready ' + fmtMib(option.row?.shared_model_ready_mib)
+      + '; whole-run peak ' + fmtMib(option.row?.shared_total_peak_mib)
+      + '; request peak ' + fmtMib(option.row?.shared_request_peak_mib) + '</code>'
+    : "";
   return `<article class="option">
     <h3 class="option-name">${esc(option.name)}</h3>
     <p class="option-model"><b>${esc(option.subtitle)}</b><br>${configDescriptor(option.row)}${capability ? `<br>${fmt(capability / 1e9, 2)}B measured parameters` : ""}</p>
@@ -502,11 +513,11 @@ function optionHtml(option, decision) {
       <div class="axis"><b>${fmtMs(axes?.targetPreparationMs ?? option.row?.kv_fill_ms ?? option.row?.server_prefill_ms)}</b><span>${helpHtml(prepLabel, "Elapsed context-preparation time for the required target workload. Lower is better.")}</span></div>
       <div class="axis"><b>${fmtMib(axes?.attributableVramMib)}</b><span>${helpHtml("attributable VRAM", "Peak VRAM attributed to the benchmark above the measured system baseline. Lower is better when throughput is acceptable.")}</span></div>
       <div class="axis"><b>${fmtMib(axes?.ramUsedPeakMib ?? option.row?.ram_used_peak_mib)}</b><span>RAM peak</span></div>
-      <div class="axis"><b>${fmtMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>${helpHtml("shared allocation", "Peak WDDM shared-memory growth above the pre-run baseline. It is evidence of memory pressure, not an autonomous failure verdict.")}</span></div>
+      <div class="axis"><b>${fmtMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>${helpHtml("shared growth", "Peak WDDM shared-memory growth above the pre-run baseline. It is evidence of memory pressure, not an autonomous failure verdict.")}</span></div>
       <div class="axis"><b>${esc(humanClass(axes?.sharedClass || "not classified"))}</b><span>${helpHtml("shared-memory evidence", "Baseline-adjusted shared-memory growth interpreted in the policy evidence class recorded by the engine.")}</span></div>
     </div>
     ${launcherFor(option, decision)}
-    <details><summary>Configuration details</summary><div>${exactIdentityDetails}${configDetails}</div></details>
+    <details><summary>Configuration details</summary><div>${exactIdentityDetails}${configDetails}${sharedTotals}</div></details>
   </article>`;
 }
 
@@ -632,7 +643,7 @@ const COMPARISON_METRICS = Object.freeze([
   },
   {
     key:"shared",
-    label:"Shared allocation",
+    label:"Shared growth",
     shortLabel:"Shared",
     direction:"lower",
     explanation:"Peak WDDM shared-memory growth above the pre-run baseline. Lower indicates less observed pressure, but this value alone does not decide safety or the winner.",

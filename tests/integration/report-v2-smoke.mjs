@@ -16,6 +16,8 @@ const baseline = (id, evalTps, vram, ram) => ({
   requested_cache_type_k:"q8_0", requested_cache_type_v:"q8_0",
   vram_total_peak_mib:vram, vram_baseline_mib:800,
   ram_used_peak_mib:ram, shared_peak_mib:120,
+  shared_baseline_mib:50, shared_model_ready_mib:140,
+  shared_total_peak_mib:180, shared_request_peak_mib:170,
   extra_args:`--ctx-size 131072 --gpu-layers ${id === "internal-a" ? 25 : 26} --cache-type-k q8_0 --cache-type-v q8_0`,
   ...session,
 });
@@ -69,6 +71,7 @@ const coverageHtml = elements.get("coverage-content").innerHTML;
 const comparisonHtml = elements.get("comparison-content").innerHTML;
 assert.match(decisionHtml, /Faster generation \+ Lower RAM/i);
 assert.match(decisionHtml, /Lower VRAM \+ Faster context preparation/i);
+assert.match(decisionHtml, /Shared system total: before server 50 MiB; model ready 140 MiB; whole-run peak 180 MiB; request peak 170 MiB/i);
 assert.doesNotMatch(decisionHtml, /<h3[^>]*>\s*(?:internal-a|internal-b)/i);
 assert.match(coverageHtml, /Measured/);
 assert.match(comparisonHtml, /eval -0\.3 tokens\/s/i);

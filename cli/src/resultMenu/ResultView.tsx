@@ -591,9 +591,19 @@ function DetailView({
           )}
           <Text>
             <Text dimColor>vram peak: </Text>{sel.vram_peak_mib ?? "—"} MiB ·{" "}
-            <Text dimColor>shared peak: </Text>{sel.shared_peak_mib ?? "—"} MiB ·{" "}
+            <Text dimColor>shared growth peak: </Text>{sel.shared_peak_mib ?? "—"} MiB ·{" "}
             <Text dimColor>saturation: </Text>{((sel.wddm_vram_saturation ?? 0) * 100).toFixed(0)}%
           </Text>
+          {(sel.shared_baseline_mib != null || sel.shared_model_ready_mib != null || sel.shared_total_peak_mib != null || sel.shared_request_peak_mib != null) && (
+            <>
+              <Text dimColor>
+                shared total: before server {sel.shared_baseline_mib ?? "—"} MiB · model ready {sel.shared_model_ready_mib ?? "—"} MiB
+              </Text>
+              <Text dimColor>
+                shared total peaks: whole run {sel.shared_total_peak_mib ?? "—"} MiB · request {sel.shared_request_peak_mib ?? "—"} MiB
+              </Text>
+            </>
+          )}
           {sel.residency && (
             <Text>
               <Text dimColor>residency: </Text>{sel.residency}

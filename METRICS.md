@@ -755,6 +755,38 @@ multi-model exhaustive MoE campaign, retry state is independent per exact model
 path. These modes do not add generic dense-placement diagnostics to
 `exhaustive`.
 
+### Absolute shared-memory provenance
+
+Schema v14 additionally preserves the raw WDDM counter totals that surround the
+baseline-adjusted value:
+
+- `shared_baseline_mib` is the system total immediately before llama-server
+  starts.
+- `shared_model_ready_mib` is the final valid system-total sample retained from
+  model loading when the server becomes ready, before benchmark requests begin.
+- `shared_total_peak_mib` is the highest raw system total observed during the
+  entire run.
+- `shared_request_peak_mib` is the highest raw system total observed after
+  readiness, including warm-up, prefix fill, and the measured request.
+
+All values are MiB from Windows `GPU Adapter Memory(*)\Shared Usage`, summed
+across adapters. They are system-level provenance: other applications can
+contribute, and an unavailable counter emits `null`. They do not alter
+`shared_peak_mib`, selection, confidence, safety, spill, or winner policy.
+For each measured run:
+
+```text
+shared_peak_mib =
+  max(0, shared_total_peak_mib - shared_baseline_mib)
+```
+
+This formula applies when both the baseline and at least one later shared-memory
+sample were observed. Without post-baseline coverage, `shared_peak_mib` remains
+`null` rather than inferring zero from the baseline alone.
+
+Repeated-run result rows independently aggregate each field with the same
+median convention used by the other run metrics.
+
 ### `vram_available_for_run_mib`, `vram_pressure_ratio`, and headroom
 
 `vram_available_for_run_mib` is the descriptive run budget after subtracting
@@ -914,10 +946,10 @@ Values are `ok`, `imminent`, `unknown`, or `not-applicable`.
 
 ```text
 dedicated                    = allocation remained in dedicated VRAM
-saturated                    = legacy value; not inferred from headroom in schema v13
+saturated                    = legacy value; not inferred from headroom in schema v14
 shared_allocated             = material shared allocation without corroborating pressure
 spill_risk                   = dense baseline reached 1024 MiB shared; target validation missing
-spill_correlated_degradation = legacy value; not inferred from relative loss in schema v13
+spill_correlated_degradation = legacy value; not inferred from relative loss in schema v14
 moe_shared_ambiguous         = CPU expert mapping and GPU spill are not separable
 ```
 
@@ -1133,7 +1165,7 @@ allocation failure                                           -> null
 low               = no KV-specific pressure signal
 ram-pressure      = GPU-KV absolute shared-floor/request evidence or CPU-KV RAM pressure
 paging-correlated = CPU-KV + direct request page/disk-read evidence
-expected-oom      = legacy value; schema v13 does not infer it from shared/drop
+expected-oom      = legacy value; schema v14 does not infer it from shared/drop
 allocation-failed = GPU or host allocation failure
 not-measured      = pressure telemetry missing
 ```
@@ -1262,9 +1294,10 @@ are not interpreted as capacity failures merely because the run did not finish.
 
 ## Compatibility
 
-Metric schema version 13 adds explicit run/workload linkage, exact capability
-provenance, and the canonical configuration and
-capability-group decision contracts. It removes the derived
+Metric schema version 14 adds the absolute WDDM shared-memory provenance fields
+while preserving the meaning of `shared_peak_mib`. Version 13 adds explicit
+run/workload linkage, exact capability provenance, and the canonical
+configuration and capability-group decision contracts. It removes the derived
 `vram_flag_low_headroom`; numeric headroom remains, and uncalibrated
 `resource_fit` is `unknown`. Version 12 adds KV residence/pressure
 diagnostics. Version 11 adds page-fault/page-read telemetry for paging

@@ -251,11 +251,15 @@ separately and does not replace total parameters in the ranking. File size and
 model names are not capability proxies.
 
 Memory labels are per-row evidence, not absolute hardware guarantees. On
-Windows they use observed WDDM shared-memory growth plus target-workload,
-paging, or failure evidence. Doctor can expose AMD/Linux GTT diagnostics
-through `radeontop`, but AMD is not a supported Guided Run backend. VRAM headroom is
-evidence and never an autonomous veto. Shared-memory growth from a baseline-only
-run is not by itself proof of spill or failure.
+Windows, result details preserve the raw WDDM shared-memory total before the
+server, at model-ready, and at request peak, alongside the baseline-adjusted
+growth used by current confidence policy. The raw totals are system-wide
+provenance and do not change selection by themselves. Labels combine the
+growth signal with target-workload, paging, or failure evidence. Doctor can
+expose AMD/Linux GTT diagnostics through `radeontop`, but AMD is not a supported
+Guided Run backend. VRAM headroom is evidence and never an autonomous veto.
+Shared-memory growth from a baseline-only run is not by itself proof of spill
+or failure.
 See [METRICS.md](METRICS.md) for formulas, clock ownership, eligibility rules,
 and interpretation limits.
 

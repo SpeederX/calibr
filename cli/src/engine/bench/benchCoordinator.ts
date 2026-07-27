@@ -538,6 +538,12 @@ function mergeSample(
       1,
     );
   }
+  if (sample.shared_mib >= 0) {
+    run.shared_total_peak_mib = Math.max(
+      Number(run.shared_total_peak_mib ?? sample.shared_mib),
+      sample.shared_mib,
+    );
+  }
   if (sample.shared_mib >= 0 && sharedBaseline >= 0) {
     run.shared_peak_mib = Math.max(
       Number(run.shared_peak_mib ?? 0),
@@ -691,6 +697,10 @@ function createInitialRun(
     vram_total_peak_mib: baseline.gpu_mem_mib,
     vram_process_peak_mib: null,
     vram_external_peak_mib: null,
+    shared_baseline_mib: baseline.shared_mib >= 0 ? baseline.shared_mib : null,
+    shared_model_ready_mib: null,
+    shared_total_peak_mib: baseline.shared_mib >= 0 ? baseline.shared_mib : null,
+    shared_request_peak_mib: null,
     shared_peak_mib: null,
     load_sec: null,
     load_ms: null,
@@ -922,7 +932,10 @@ async function runOne(
   let processReadApproxAtMs: number | null = null;
   let processFaultStart: number | null = null;
   let processFaultLast: number | null = null;
-  const mergeObservedSample = (sample: MetricSample) => {
+  const loadState: { lastSharedMib: number | null } = {
+    lastSharedMib: null,
+  };
+  const mergeObservedSample = (sample: MetricSample, requestPhase = false) => {
     const sampleMs = Date.parse(sample.at);
     const atMs = Number.isFinite(sampleMs) ? sampleMs : clockMs();
     if (sample.process_page_faults >= 0) {
@@ -963,12 +976,19 @@ async function runOne(
       processReadApproxAtMs = atMs;
     }
     mergeSample(run, sample, ramBaseline, sharedBaseline);
+    if (requestPhase && sample.shared_mib >= 0) {
+      run.shared_request_peak_mib = Math.max(
+        Number(run.shared_request_peak_mib ?? sample.shared_mib),
+        sample.shared_mib,
+      );
+    }
   };
   const loadPoll = async () => {
     while (!loadPollStopped && child.exitCode === null && spawnError === null) {
       const sample = await collect(child.pid ?? 0).catch(() =>
         emptySample(now()),
       );
+      if (sample.shared_mib >= 0) loadState.lastSharedMib = sample.shared_mib;
       recordPower(sample);
       mergeObservedSample(sample);
       mergeDiskReadSamplerPeak();
@@ -1019,6 +1039,7 @@ async function runOne(
 
   if (readiness.ready) {
     emit(payload.eventFile, "[phase] server_ready");
+    run.shared_model_ready_mib = loadState.lastSharedMib;
     emit(payload.eventFile, "[phase] sending_prompt");
     let inferenceStopped = false;
     const inferenceStartedMs = clockMs();
@@ -1104,7 +1125,7 @@ async function runOne(
         );
         recordPower(sample);
         lastInferenceSample = sample;
-        mergeObservedSample(sample);
+        mergeObservedSample(sample, true);
         mergeDiskReadSamplerPeak();
         appendTelemetry(sample);
         if (sample.gpu_util_pct >= 0) {
@@ -1175,7 +1196,7 @@ async function runOne(
     emptySample(now()),
   );
   recordPower(finalSample);
-  mergeObservedSample(finalSample);
+  mergeObservedSample(finalSample, readiness.ready);
   mergeDiskReadSamplerPeak();
   if (finalSample.gpu_util_pct >= 0) {
     utilTotal += finalSample.gpu_util_pct;

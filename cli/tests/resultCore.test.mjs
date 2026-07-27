@@ -101,6 +101,10 @@ function run(i, vramPeak, sharedPeak, promptTps, evalTps) {
     vram_total_peak_mib: vramPeak,
     vram_process_peak_mib: vramPeak - 1200,
     vram_external_peak_mib: 1200,
+    shared_baseline_mib: 300 + i * 10,
+    shared_model_ready_mib: 700 + i * 10,
+    shared_total_peak_mib: 900 + i * 10,
+    shared_request_peak_mib: 850 + i * 10,
     shared_peak_mib: sharedPeak,
     load_sec: 6.5,
     ready: true,
@@ -170,6 +174,10 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.vram_total_peak_mib, 7100);
   assert.equal(result.vram_process_peak_mib, 5900);
   assert.equal(result.vram_external_peak_mib, 1200);
+  assert.equal(result.shared_baseline_mib, 310);
+  assert.equal(result.shared_model_ready_mib, 710);
+  assert.equal(result.shared_total_peak_mib, 910);
+  assert.equal(result.shared_request_peak_mib, 860);
   assert.equal(result.shared_peak_mib, 40);
   assert.equal(result.prompt_tps, 420);
   assert.equal(result.eval_tps, 55);
@@ -205,7 +213,7 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.target_selection_source_id, "qwen3.5-9b-q4km__ctx16384_q8_primary");
   assert.equal(result.target_shared_threshold_mib, 500);
   assert.equal(result.target_fingerprint, "preserved-campaign-fingerprint");
-  assert.equal(result.metric_schema_version, 13);
+  assert.equal(result.metric_schema_version, 14);
   assert.equal(result.planning_mode, "adaptive-offload");
   assert.equal(result.calibration_id, "cal-123");
   assert.equal(result.verified_fit_layers, 27);
@@ -634,7 +642,7 @@ test("buildReportRows assigns cold load and disk once per model", () => {
   assert.equal(rows[0].model_cold_load_ms, 1500);
   assert.equal(rows[0].model_cold_disk_read_peak_mb_s, 400);
   assert.equal(rows[1].model_cold_load_ms, 1500);
-  assert.equal(rows[1].metric_schema_version, 13);
+  assert.equal(rows[1].metric_schema_version, 14);
 });
 
 

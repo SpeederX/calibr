@@ -130,6 +130,10 @@ export interface Result {
   prompt_tps?: number;
   eval_tps?: number;
   vram_peak_mib?: number;
+  shared_baseline_mib?: number | null;
+  shared_model_ready_mib?: number | null;
+  shared_total_peak_mib?: number | null;
+  shared_request_peak_mib?: number | null;
   shared_peak_mib?: number | null;
   wddm_vram_saturation?: number;
   wddm_flag_shared_pos?: boolean;

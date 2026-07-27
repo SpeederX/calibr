@@ -378,7 +378,7 @@ do not imply that users should manually run four commands.
 
 ## Benchmark request
 
-Metric schema v13 uses one measured streaming request per run. It retains the
+Metric schema v14 uses one measured streaming request per run. It retains the
 complete run duration and sampled GPU-energy integration introduced by schema
 v5:
 
@@ -390,6 +390,12 @@ The measured request has fixed output length, deterministic sampling,
 `timings_per_token`, and continuous socket draining. Official `prompt_tps` and
 `eval_tps` come from the server clock; client timestamps are used only for
 HTTP/SSE delivery and perceived latency. See [METRICS.md](METRICS.md).
+
+On Windows, the WDDM sampler keeps both the existing baseline-adjusted shared
+memory growth and raw system totals before server start, at server readiness,
+and at whole-run/request peaks. The raw totals make pre-existing and
+model-ready shared usage inspectable; they remain provenance only because the
+counter is system-wide and includes other applications.
 
 Opt-in workload sweeps use the largest valid context config for each model.
 Prefill profiles send a tokenizer-sized long prompt from an empty slot.

@@ -152,7 +152,15 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
     assert.equal(out.runs[0].telemetry[0].process_virtual_bytes_mib, 8192);
     assert.equal(out.runs[0].telemetry[0].process_disk_read_bytes, 1048576);
     assert.equal(out.runs[0].shared_peak_mib, null);
+    assert.equal(out.runs[0].shared_baseline_mib, null);
+    assert.equal(out.runs[0].shared_model_ready_mib, null);
+    assert.equal(out.runs[0].shared_total_peak_mib, null);
+    assert.equal(out.runs[0].shared_request_peak_mib, null);
     assert.equal(out.result.shared_peak_mib, null);
+    assert.equal(out.result.shared_baseline_mib, null);
+    assert.equal(out.result.shared_model_ready_mib, null);
+    assert.equal(out.result.shared_total_peak_mib, null);
+    assert.equal(out.result.shared_request_peak_mib, null);
     assert.equal(out.result.wddm_flag_shared_pos, null);
     assert.ok(out.runs[0].telemetry.every((point) => point.shared_mib === null));
   } finally {
@@ -206,9 +214,66 @@ test("runBenchCoordinator preserves a genuinely observed zero shared delta", asy
 
     assert.equal(out.ok, true);
     assert.equal(out.runs[0].shared_peak_mib, 0);
+    assert.equal(out.runs[0].shared_baseline_mib, 0);
+    assert.equal(out.runs[0].shared_model_ready_mib, 0);
+    assert.equal(out.runs[0].shared_total_peak_mib, 0);
+    assert.equal(out.runs[0].shared_request_peak_mib, 0);
     assert.equal(out.result.shared_peak_mib, 0);
+    assert.equal(out.result.shared_baseline_mib, 0);
+    assert.equal(out.result.shared_model_ready_mib, 0);
+    assert.equal(out.result.shared_total_peak_mib, 0);
+    assert.equal(out.result.shared_request_peak_mib, 0);
     assert.equal(out.result.wddm_flag_shared_pos, false);
     assert.ok(out.runs[0].telemetry.every((point) => point.shared_mib === 0));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runBenchCoordinator preserves absolute shared baseline, ready, and request peaks without changing the delta", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-shared-absolute-"));
+  let sampleIndex = 0;
+  const sharedSamples = [100, 900, 800]; // baseline, final load sample, final request sample
+  try {
+    const out = await runBenchCoordinator({
+      item: { id: "shared-absolute", model: "X", model_path: "x.gguf", extra_args: "--ctx-size 16" },
+      cfg: {
+        llama_server_exe: "llama-server",
+        hardware: { vram_total_mib: 8192 },
+        wddm_detection: { shared_delta_confirm_mib: 500 },
+        bench: { prompt: "hi", n_predict: 8, port: 18080, wait_sec_ready: 1, warmup: false },
+      },
+      runs: 1,
+      minimalPolling: true,
+      eventFile: join(root, "events.log"),
+      logFile: join(root, "bench.log"),
+    }, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => child(),
+      waitReady: async () => ({ ready: true, loadMs: 100, reason: "ready" }),
+      collectSample: async () => metricSample({ shared_mib: sharedSamples[Math.min(sampleIndex++, sharedSamples.length - 1)] }),
+      runHttp: async () => ({
+        ok: true,
+        status: 200,
+        total_request_ms: 1000,
+        timings: { prompt_n: 10, prompt_per_second: 100, prompt_ms: 100, predicted_n: 8, predicted_per_second: 40, predicted_ms: 200 },
+        ttfr_ms: 80,
+        e2e_ttft_ms: 90,
+        latency_total_request_ms: 300,
+      }),
+      sleep: async () => {},
+    });
+
+    assert.equal(out.runs[0].shared_baseline_mib, 100);
+    assert.equal(out.runs[0].shared_model_ready_mib, 900);
+    assert.equal(out.runs[0].shared_total_peak_mib, 900);
+    assert.equal(out.runs[0].shared_request_peak_mib, 800);
+    assert.equal(out.runs[0].shared_peak_mib, 800);
+    assert.equal(out.result.shared_baseline_mib, 100);
+    assert.equal(out.result.shared_model_ready_mib, 900);
+    assert.equal(out.result.shared_total_peak_mib, 900);
+    assert.equal(out.result.shared_request_peak_mib, 800);
+    assert.equal(out.result.shared_peak_mib, 800);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
