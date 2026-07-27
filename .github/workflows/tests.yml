@@ -19,6 +19,20 @@ jobs:
           cache: npm
           cache-dependency-path: cli/package-lock.json
 
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build and self-test native Windows metrics helper
+        shell: cmd
+        working-directory: cli
+        run: ..\native\win-metrics\build.cmd bin\win32-x64\calibr-win-metrics.exe
+
+      - name: Record native helper integrity sidecar
+        working-directory: cli
+        run: node scripts/verify-native-helper-integrity.mjs --write
+
       - name: Test TypeScript runtime and installed package
         working-directory: cli
         run: |

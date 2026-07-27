@@ -2,6 +2,20 @@ import { execFile } from "node:child_process";
 import { appendFile, readFile } from "node:fs/promises";
 import os from "node:os";
 import { promisify } from "node:util";
+import { createNativeWindowsMetricProvider } from "./nativeWindowsMetricProvider.js";
+import type {
+  ProcessHostMetrics,
+  RawProcessHostMetrics,
+  WindowsMetricProvider,
+  WindowsSystemMetrics,
+} from "./windowsMetricProviderContract.js";
+
+export type {
+  ProcessHostMetrics,
+  RawProcessHostMetrics,
+  WindowsMetricProvider,
+  WindowsSystemMetrics,
+} from "./windowsMetricProviderContract.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,29 +50,14 @@ export interface MetricPollerOptions {
   append?: (line: string) => Promise<void>;
   now?: () => Date;
   onError?: (error: unknown) => void;
+  /** Optional Windows sampler override. Production uses native with guarded fallback. */
+  metricProviders?: MetricProviderOptions;
 }
 
-interface ProcessHostMetrics {
-  process_working_set_mib: number;
-  process_private_bytes_mib: number;
-  process_virtual_bytes_mib: number;
-  process_disk_read_bytes: number;
-  process_disk_read_mb_s: number;
-  process_page_faults: number;
-  process_page_faults_per_sec: number;
-}
-
-type RawProcessHostMetrics = Omit<
-  ProcessHostMetrics,
-  "process_disk_read_mb_s" | "process_page_faults_per_sec"
->;
-
-interface WindowsSystemMetrics {
-  shared_mib: number;
-  disk_read_mb_s: number;
-  system_page_reads_per_sec: number;
-  system_pages_input_per_sec: number;
-  pagefile_usage_pct: number;
+export interface MetricProviderOptions {
+  windows?: WindowsMetricProvider;
+  /** Test seam only; production callers leave this as process.platform. */
+  platform?: NodeJS.Platform;
 }
 
 const NVIDIA_SMI_TIMEOUT_MS = 12_000;
@@ -280,7 +279,21 @@ async function sampleMacProcessHostMetrics(
   }
 }
 
-async function sampleWindowsProcessHostMetrics(
+export function mapWindowsProcessHostMetrics(
+  stdout: string,
+): RawProcessHostMetrics {
+  const [workingSet, privateBytes, virtualBytes, readBytes, pageFaults] =
+    stdout.trim().split(",");
+  return {
+    process_working_set_mib: Math.trunc(num(workingSet, -1)),
+    process_private_bytes_mib: Math.trunc(num(privateBytes, -1)),
+    process_virtual_bytes_mib: Math.trunc(num(virtualBytes, -1)),
+    process_disk_read_bytes: Math.trunc(num(readBytes, -1)),
+    process_page_faults: Math.trunc(num(pageFaults, -1)),
+  };
+}
+
+async function sampleWindowsProcessHostMetricsPowerShell(
   pid: number,
 ): Promise<RawProcessHostMetrics> {
   const script = [
@@ -303,40 +316,31 @@ async function sampleWindowsProcessHostMetrics(
         maxBuffer: 1024 * 1024,
       },
     );
-    const [workingSet, privateBytes, virtualBytes, readBytes, pageFaults] =
-      stdout.trim().split(",");
-
-    return {
-      process_working_set_mib: Math.trunc(num(workingSet, -1)),
-      process_private_bytes_mib: Math.trunc(num(privateBytes, -1)),
-      process_virtual_bytes_mib: Math.trunc(num(virtualBytes, -1)),
-      process_disk_read_bytes: Math.trunc(num(readBytes, -1)),
-      process_page_faults: Math.trunc(num(pageFaults, -1)),
-    };
+    return mapWindowsProcessHostMetrics(stdout);
   } catch {
     return emptyRawProcessHostMetrics();
   }
 }
 
-const processReadState = new Map<number, { atMs: number; bytes: number }>();
+const processReadState = new Map<string, { atMs: number; bytes: number }>();
 const processPageFaultState = new Map<
-  number,
+  string,
   { atMs: number; faults: number }
 >();
 const processHostMetricsCache = new Map<
-  number,
+  string,
   { atMs: number; value: ProcessHostMetrics }
 >();
 const processHostMetricsPending = new Map<
-  number,
+  string,
   Promise<ProcessHostMetrics>
 >();
 
-function processReadRate(pid: number, bytes: number, nowMs: number): number {
+function processReadRate(key: string, bytes: number, nowMs: number): number {
   if (bytes < 0) return -1;
 
-  const previous = processReadState.get(pid);
-  processReadState.set(pid, { atMs: nowMs, bytes });
+  const previous = processReadState.get(key);
+  processReadState.set(key, { atMs: nowMs, bytes });
   if (!previous || nowMs <= previous.atMs || bytes < previous.bytes) return 0;
 
   const elapsedSeconds = (nowMs - previous.atMs) / 1_000;
@@ -344,14 +348,14 @@ function processReadRate(pid: number, bytes: number, nowMs: number): number {
 }
 
 function processPageFaultRate(
-  pid: number,
+  key: string,
   faults: number,
   nowMs: number,
 ): number {
   if (faults < 0) return -1;
 
-  const previous = processPageFaultState.get(pid);
-  processPageFaultState.set(pid, { atMs: nowMs, faults });
+  const previous = processPageFaultState.get(key);
+  processPageFaultState.set(key, { atMs: nowMs, faults });
   if (!previous || nowMs <= previous.atMs || faults < previous.faults) {
     return 0;
   }
@@ -361,57 +365,71 @@ function processPageFaultRate(
 
 async function rawProcessHostMetrics(
   pid: number,
+  providers: MetricProviderOptions = {},
 ): Promise<RawProcessHostMetrics> {
-  if (process.platform === "win32") {
-    return sampleWindowsProcessHostMetrics(pid);
+  const platform = providers.platform ?? process.platform;
+  if (platform === "win32") {
+    return selectWindowsMetricProvider(providers)!.sampleProcessHostMetrics(pid);
   }
-  if (process.platform === "linux") return sampleLinuxProcessHostMetrics(pid);
-  if (process.platform === "darwin") return sampleMacProcessHostMetrics(pid);
+  if (platform === "linux") return sampleLinuxProcessHostMetrics(pid);
+  if (platform === "darwin") return sampleMacProcessHostMetrics(pid);
   return emptyRawProcessHostMetrics();
 }
 
 async function sampleProcessHostMetrics(
   pid: number,
   nowMs: number,
+  providers: MetricProviderOptions = {},
 ): Promise<ProcessHostMetrics> {
   if (!Number.isInteger(pid) || pid <= 0) return emptyProcessHostMetrics();
+  const key = `${metricProviderScope(providers)}|pid:${pid}`;
 
-  const cached = processHostMetricsCache.get(pid);
+  const cached = processHostMetricsCache.get(key);
   if (cached && nowMs - cached.atMs < HOST_METRIC_CACHE_MS) {
     return cached.value;
   }
 
-  const pending = processHostMetricsPending.get(pid);
+  const pending = processHostMetricsPending.get(key);
   if (pending) return pending;
 
-  const promise = rawProcessHostMetrics(pid)
+  const promise = rawProcessHostMetrics(pid, providers)
     .then((raw) => {
       const value: ProcessHostMetrics = {
         ...raw,
         process_disk_read_mb_s: processReadRate(
-          pid,
+          key,
           raw.process_disk_read_bytes,
           nowMs,
         ),
         process_page_faults_per_sec: processPageFaultRate(
-          pid,
+          key,
           raw.process_page_faults,
           nowMs,
         ),
       };
-      processHostMetricsCache.set(pid, { atMs: nowMs, value });
+      processHostMetricsCache.set(key, { atMs: nowMs, value });
       return value;
     })
     .finally(() => {
-      processHostMetricsPending.delete(pid);
+      if (processHostMetricsPending.get(key) === promise) processHostMetricsPending.delete(key);
     });
 
-  processHostMetricsPending.set(pid, promise);
+  processHostMetricsPending.set(key, promise);
   return promise;
 }
 
-async function sampleWindowsSystemMetrics(): Promise<WindowsSystemMetrics> {
-  if (process.platform !== "win32") return emptyWindowsSystemMetrics();
+export function mapWindowsSystemMetrics(stdout: string): WindowsSystemMetrics {
+  const [shared, disk, pageReads, pagesInput, pagefile] = stdout.trim().split(",");
+  return {
+    shared_mib: Math.trunc(num(shared, -1)),
+    disk_read_mb_s: num(disk, 0),
+    system_page_reads_per_sec: num(pageReads, -1),
+    system_pages_input_per_sec: num(pagesInput, -1),
+    pagefile_usage_pct: num(pagefile, -1),
+  };
+}
+
+async function sampleWindowsSystemMetricsPowerShell(): Promise<WindowsSystemMetrics> {
 
   const script = [
     "$s=-1; $d=0; $pageReads=-1; $pagesInput=-1; $pagefile=-1; $ci=[System.Globalization.CultureInfo]::InvariantCulture",
@@ -437,20 +455,52 @@ async function sampleWindowsSystemMetrics(): Promise<WindowsSystemMetrics> {
         maxBuffer: 1024 * 1024,
       },
     );
-    const [shared, disk, pageReads, pagesInput, pagefile] = stdout
-      .trim()
-      .split(",");
-
-    return {
-      shared_mib: Math.trunc(num(shared, -1)),
-      disk_read_mb_s: num(disk, 0),
-      system_page_reads_per_sec: num(pageReads, -1),
-      system_pages_input_per_sec: num(pagesInput, -1),
-      pagefile_usage_pct: num(pagefile, -1),
-    };
+    return mapWindowsSystemMetrics(stdout);
   } catch {
     return emptyWindowsSystemMetrics();
   }
+}
+
+/** The behavioral baseline until a native provider passes parity validation. */
+export const powerShellWindowsMetricProvider: WindowsMetricProvider = {
+  sampleProcessHostMetrics: sampleWindowsProcessHostMetricsPowerShell,
+  sampleSystemMetrics: sampleWindowsSystemMetricsPowerShell,
+};
+
+/**
+ * One guarded native wrapper for the process lifetime. It starts only on
+ * Windows x64 with the packaged helper present and delegates every failure to
+ * the established PowerShell provider.
+ */
+export const defaultWindowsMetricProvider = createNativeWindowsMetricProvider({
+  fallback: powerShellWindowsMetricProvider,
+});
+
+/** Pure selection seam used by the collector and native-provider tests. */
+export function selectWindowsMetricProvider(
+  options: MetricProviderOptions = {},
+): WindowsMetricProvider | null {
+  return (options.platform ?? process.platform) === "win32"
+    ? (options.windows ?? defaultWindowsMetricProvider)
+    : null;
+}
+
+const providerIds = new WeakMap<WindowsMetricProvider, number>();
+let nextProviderId = 1;
+
+/** Stable cache/rate namespace: platform plus the exact Windows provider. */
+export function metricProviderScope(
+  options: MetricProviderOptions = {},
+): string {
+  const platform = options.platform ?? process.platform;
+  const provider = selectWindowsMetricProvider(options);
+  if (!provider) return `${platform}:host`;
+  let id = providerIds.get(provider);
+  if (id === undefined) {
+    id = nextProviderId++;
+    providerIds.set(provider, id);
+  }
+  return `${platform}:windows:${id}`;
 }
 
 let previousCpuTimes: { idle: number; total: number } | null = null;
@@ -482,31 +532,38 @@ function sampleCpuUtilization(): number {
   );
 }
 
-let systemMetricsCache: { atMs: number; value: WindowsSystemMetrics } = {
+let systemMetricsCache: { atMs: number; value: WindowsSystemMetrics; scope: string } = {
   atMs: 0,
   value: emptyWindowsSystemMetrics(),
+  scope: "",
 };
-let systemMetricsPending: Promise<WindowsSystemMetrics> | null = null;
+let systemMetricsPending: { scope: string; promise: Promise<WindowsSystemMetrics> } | null = null;
 
 async function sampleWindowsSystemMetricsCached(
   nowMs: number,
+  providers: MetricProviderOptions = {},
 ): Promise<WindowsSystemMetrics> {
-  if (nowMs - systemMetricsCache.atMs < SYSTEM_METRIC_CACHE_MS) {
+  const provider = selectWindowsMetricProvider(providers);
+  if (!provider) return emptyWindowsSystemMetrics();
+  const scope = metricProviderScope(providers);
+  if (systemMetricsCache.scope === scope && nowMs - systemMetricsCache.atMs < SYSTEM_METRIC_CACHE_MS) {
     return systemMetricsCache.value;
   }
 
-  if (!systemMetricsPending) {
+  if (!systemMetricsPending || systemMetricsPending.scope !== scope) {
     const sampledAtMs = nowMs;
-    systemMetricsPending = sampleWindowsSystemMetrics()
+    let promise: Promise<WindowsSystemMetrics>;
+    promise = provider.sampleSystemMetrics()
       .then((value) => {
-        systemMetricsCache = { atMs: sampledAtMs, value };
+        systemMetricsCache = { atMs: sampledAtMs, value, scope };
         return value;
       })
       .finally(() => {
-        systemMetricsPending = null;
+        if (systemMetricsPending?.promise === promise) systemMetricsPending = null;
       });
+    systemMetricsPending = { scope, promise };
   }
-  return systemMetricsPending;
+  return systemMetricsPending.promise;
 }
 
 export async function collectMetricSample(
@@ -514,6 +571,7 @@ export async function collectMetricSample(
   command = "nvidia-smi",
   now = () => new Date(),
   includeSystemMetrics = false,
+  providers: MetricProviderOptions = {},
 ): Promise<MetricSample> {
   const gpu = parseGpuQuery(
     await runNvidiaSmi(
@@ -526,9 +584,9 @@ export async function collectMetricSample(
   );
   const at = now();
   const system = includeSystemMetrics
-    ? await sampleWindowsSystemMetricsCached(at.getTime())
+    ? await sampleWindowsSystemMetricsCached(at.getTime(), providers)
     : emptyWindowsSystemMetrics();
-  const processHost = await sampleProcessHostMetrics(pid, at.getTime()).catch(
+  const processHost = await sampleProcessHostMetrics(pid, at.getTime(), providers).catch(
     () => emptyProcessHostMetrics(),
   );
 
@@ -573,6 +631,7 @@ export function startMetricPoller(options: MetricPollerOptions): () => void {
         options.command,
         options.now,
         true,
+        options.metricProviders,
       );
       await append(`${JSON.stringify(sample)}\n`);
     } catch (error) {

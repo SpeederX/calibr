@@ -371,76 +371,6 @@ export function stopActiveBenchServers(): void {
   for (const child of [...activeChildren]) stopChild(child);
 }
 
-function parseTypeperfBytesPerSec(line: string): number | null {
-  const trimmed = line.trim();
-  if (
-    !trimmed ||
-    trimmed.includes("PDH-CSV") ||
-    trimmed.toLowerCase().includes("exiting") ||
-    trimmed.toLowerCase().includes("success")
-  )
-    return null;
-  const match = trimmed.match(/,"?([0-9]+(?:[.,][0-9]+)?)"?\s*$/);
-  if (!match) return null;
-  const value = Number(match[1].replace(",", "."));
-  return Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-function startWindowsDiskReadSampler(): {
-  currentMbS: () => number;
-  peakMbS: () => number;
-  stop: () => void;
-} {
-  let current = 0;
-  let peak = 0;
-  let stopped = false;
-  const children: ChildProcess[] = [];
-  if (process.platform === "win32") {
-    const counters = [
-      "\\Disco fisico(_Total)\\Byte letti da disco/sec",
-      "\\PhysicalDisk(_Total)\\Disk Read Bytes/sec",
-    ];
-    for (const counter of counters) {
-      try {
-        const child = spawn("typeperf", [counter, "-si", "1"], {
-          windowsHide: true,
-          stdio: ["ignore", "pipe", "ignore"],
-        });
-        children.push(child);
-        child.stdout?.setEncoding("utf8");
-        child.stdout?.on("data", (chunk: string) => {
-          for (const line of chunk.split(/\r?\n/)) {
-            const bytesPerSec = parseTypeperfBytesPerSec(line);
-            if (bytesPerSec === null) continue;
-            const mbS = bytesPerSec / 1024 / 1024;
-            current = mbS;
-            if (mbS > peak) peak = mbS;
-          }
-        });
-        child.on("exit", () => {
-          const index = children.indexOf(child);
-          if (index >= 0) children.splice(index, 1);
-        });
-      } catch {
-        // best-effort diagnostic sampler
-      }
-    }
-  }
-  return {
-    currentMbS: () => current,
-    peakMbS: () => peak,
-    stop: () => {
-      if (stopped) return;
-      stopped = true;
-      for (const child of [...children]) {
-        try {
-          child.kill();
-        } catch {}
-      }
-    },
-  };
-}
-
 function emptySample(now = new Date()): MetricSample {
   return {
     at: now.toISOString(),
@@ -915,12 +845,6 @@ async function runOne(
   });
 
   const loadStarted = clockMs();
-  const diskReadSampler = startWindowsDiskReadSampler();
-  const mergeDiskReadSamplerPeak = () => {
-    const peak = diskReadSampler.peakMbS();
-    if (peak > Number(run.disk_read_peak_mb_s ?? 0))
-      run.disk_read_peak_mb_s = round(peak, 1);
-  };
   let loadPollStopped = false;
   let utilTotal = 0;
   let utilCount = 0;
@@ -991,7 +915,6 @@ async function runOne(
       if (sample.shared_mib >= 0) loadState.lastSharedMib = sample.shared_mib;
       recordPower(sample);
       mergeObservedSample(sample);
-      mergeDiskReadSamplerPeak();
       if (sample.gpu_util_pct >= 0) {
         utilTotal += sample.gpu_util_pct;
         utilCount++;
@@ -1001,10 +924,7 @@ async function runOne(
         cpuUtilCount++;
       }
       if (!payload.minimalPolling) {
-        const diskReadMbS = Math.max(
-          sample.disk_read_mb_s,
-          diskReadSampler.currentMbS(),
-        );
+        const diskReadMbS = Math.max(0, sample.disk_read_mb_s);
         emit(
           payload.eventFile,
           `[poll] gpu_mem=${sample.gpu_mem_mib} gpu_pow=${sample.gpu_power_w} gpu_temp=${sample.gpu_temp_c} gpu_util=${sample.gpu_util_pct} cpu_util=${sample.cpu_util_pct} ram_used=${Math.max(0, ramBaseline - sample.ram_avail_mib)} disk_r=${round(diskReadMbS, 1)}`,
@@ -1055,10 +975,7 @@ async function runOne(
     ) => {
       const elapsedMs = Math.max(0, clockMs() - inferenceStartedMs);
       const points = run.telemetry ?? (run.telemetry = []);
-      const diskReadMbS = Math.max(
-        sample.disk_read_mb_s,
-        diskReadSampler.currentMbS(),
-      );
+      const diskReadMbS = Math.max(0, sample.disk_read_mb_s);
       points.push({
         elapsed_ms: elapsedMs,
         phase: streamState.inferencePhase,
@@ -1126,7 +1043,6 @@ async function runOne(
         recordPower(sample);
         lastInferenceSample = sample;
         mergeObservedSample(sample, true);
-        mergeDiskReadSamplerPeak();
         appendTelemetry(sample);
         if (sample.gpu_util_pct >= 0) {
           utilTotal += sample.gpu_util_pct;
@@ -1197,7 +1113,6 @@ async function runOne(
   );
   recordPower(finalSample);
   mergeObservedSample(finalSample, readiness.ready);
-  mergeDiskReadSamplerPeak();
   if (finalSample.gpu_util_pct >= 0) {
     utilTotal += finalSample.gpu_util_pct;
     utilCount++;
@@ -1209,7 +1124,6 @@ async function runOne(
   run.gpu_util_avg_pct = utilCount > 0 ? Math.trunc(utilTotal / utilCount) : 0;
   run.cpu_util_avg_pct =
     cpuUtilCount > 0 ? Math.trunc(cpuUtilTotal / cpuUtilCount) : 0;
-  diskReadSampler.stop();
   stopChild(child);
   await sleep(300);
   run.load_sec = run.load_sec ?? round((clockMs() - loadStarted) / 1000, 2);

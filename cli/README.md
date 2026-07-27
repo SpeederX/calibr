@@ -60,9 +60,10 @@ README.
   Guided Run setup can auto-fetch a compatible official NVIDIA CUDA release
   when it is missing; it never falls back to Vulkan or CPU. Use **configure
   llama path** only for custom builds or offline setups.
-- **PowerShell** is still used by the current doctor helper and, on Windows,
-  by native file dialogs plus the process/WDDM telemetry sampler. It does not
-  own a benchmark workflow.
+- **PowerShell** is still used by the current doctor helper and Windows native
+  file dialogs. Normal Windows x64 process/WDDM/system telemetry uses the
+  packaged Win32/PDH helper; the PowerShell sampler is retained only as a
+  guarded fallback if that helper fails. It does not own a benchmark workflow.
 
 ### Linux dependencies
 

@@ -22,9 +22,12 @@ Linux. It has one implementation:
 - An unsupported or uninspectable backend must stop with an explicit
   platform/backend-not-supported result. Guided Run must never fall back to a
   second PowerShell implementation.
-- PowerShell remains only behind the current Doctor compatibility host and,
-  on Windows, the file-dialog and process/WDDM counter helpers. It does not
-  own discovery, planning, benchmarking, reporting, or any fallback workflow.
+- PowerShell remains behind the current Doctor compatibility host and Windows
+  file dialogs. On Windows x64, normal process/WDDM/system sampling uses the
+  packaged native Win32/PDH helper; the PowerShell counter sampler is retained
+  only as a guarded fallback if that helper is missing or fails. PowerShell
+  does not own discovery, planning, benchmarking, reporting, or any fallback
+  workflow.
 - `cli/src/engine/workflow/guidedWorkflowHost.ts` is the active Guided Run host.
   The durable catalog, plan, result, and report artifacts are Node-owned
   implementation boundaries, not separate command-line products.
@@ -127,9 +130,10 @@ Later phases are conditional, not scheduled:
 2. a web UI only after that API exists and has a demonstrated need.
 
 Do not scaffold NestJS or Angular ahead of those decisions. Continue replacing
-the remaining Doctor, dialog, and Windows-counter PowerShell helpers only when
-their visible behavior and measurement contracts can be preserved. Do not add
-new PowerShell ownership or use it to expand Guided Run support.
+the remaining Doctor and dialog PowerShell helpers, and remove the guarded
+counter fallback only when its visible behavior and measurement contract remain
+proven. Do not add new PowerShell ownership or use it to expand Guided Run
+support.
 
 ## Documentation coordination
 

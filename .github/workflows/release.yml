@@ -45,6 +45,31 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Set up MSVC x64
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build and self-test native Windows metrics helper
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: ..\native\win-metrics\build.cmd bin\win32-x64\calibr-win-metrics.exe
+
+      - name: Record native helper integrity sidecar
+        if: runner.os == 'Windows'
+        run: node scripts/verify-native-helper-integrity.mjs --write
+
+      - name: Upload release-native Windows helper
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: calibr-win-metrics
+          path: |
+            cli/bin/win32-x64/calibr-win-metrics.exe
+            cli/bin/win32-x64/calibr-win-metrics.exe.sha256
+          if-no-files-found: error
+
       - name: Typecheck
         run: npx tsc --noEmit
 
@@ -89,6 +114,18 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # Publish the helper built and self-tested from this exact tag by the
+      # Windows verify job, instead of trusting a potentially stale checkout
+      # artifact.
+      - name: Download release-native Windows helper
+        uses: actions/download-artifact@v4
+        with:
+          name: calibr-win-metrics
+          path: cli/bin/win32-x64
+
+      - name: Verify native helper integrity
+        run: node scripts/verify-native-helper-integrity.mjs
 
       - name: Typecheck
         run: npx tsc --noEmit

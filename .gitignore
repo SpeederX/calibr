@@ -49,3 +49,8 @@ tests/*.tmp.json
 report_ui/
 output/playwright/
 .playwright-cli/
+
+# Local native-helper build outputs. The reviewed package artifact lives under
+# cli/bin/win32-x64 and remains trackable.
+native/win-metrics/*.obj
+native/win-metrics/*.exe

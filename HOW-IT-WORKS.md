@@ -39,12 +39,16 @@ It also bypasses campaign eligibility, pruning, and rescue expansion: the
 selected stored row runs once even when it was originally a conditional rescue
 or a non-baseline optimize-model workload.
 
-PowerShell has three isolated compatibility responsibilities, none of which is
-an engine or backend fallback:
+PowerShell has two standalone compatibility responsibilities, neither of which
+is an engine or backend fallback:
 
 - `doctor.ps1` hosts the existing diagnostic JSON/export contract;
 - Windows file and folder pickers use the system WinForms dialog;
-- the Windows sampler reads process and WDDM/performance counters.
+
+On Windows x64, a persistent native Win32/PDH helper normally reads process,
+WDDM, paging, and disk counters. The previous PowerShell sampler remains only
+as a guarded compatibility fallback when the packaged helper is unavailable or
+violates its bounded request/response contract.
 
 The Node workflow does not inherit legacy bridge environment switches. Removing
 or replacing one helper cannot change campaign ownership.
@@ -415,11 +419,16 @@ local HTTP transport uses the benchmark's configured request deadline as the
 authoritative deadline, without a shorter independent response-header cutoff.
 The measured request remains on the streaming SSE path.
 
-On Windows, the Node CUDA coordinator still delegates its process and
-WDDM/system counter reads to a small PowerShell sampler. This is a telemetry
-compatibility boundary, not campaign orchestration: replacing it requires
-proving that localized counter names, units, cadence, and unavailable-value
-semantics remain identical.
+On Windows x64, the Node coordinator keeps one packaged native sampler process
+alive and sends explicit, serialized `system` and `process` requests. The helper
+uses Win32 APIs for PID-scoped memory and I/O, and locale-safe PDH resolution
+for process virtual bytes, paging, disk, and WDDM shared-memory totals.
+Responses must echo the requested PID and kind, keep unrelated fields at `-1`,
+and stay within bounded JSON-line limits. A missing, timed-out, crashed, or
+malformed helper is permanently disabled for that CLI process and sampling
+falls back to the retained PowerShell provider. `nvidia-smi` remains the GPU
+device/process source. This provider swap changes neither metric names and
+units nor workflow ownership.
 
 Recommendation evidence is stricter than a diagnostic anchor. Every run config
 that remains structurally eligible under the selected target must have the

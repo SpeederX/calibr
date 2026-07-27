@@ -337,16 +337,18 @@ per-config details, preview logs, and show the effective launch profile.
 
 | Platform | Status | Main telemetry |
 |---|---|---|
-| Windows 10/11 + NVIDIA CUDA | Supported, primary path | `nvidia-smi` plus the WDDM shared-memory counter |
+| Windows 10/11 + NVIDIA CUDA | Supported, primary path | `nvidia-smi` plus native Win32/PDH process, paging, and WDDM counters |
 | Linux + NVIDIA CUDA | Supported | `nvidia-smi`; NVIDIA usually fails cleanly instead of silently spilling |
 | AMD / Vulkan / HIP | Not supported by Guided Run | Detected and rejected explicitly; Doctor diagnostics are not product support |
 | CPU-only | Not supported by Guided Run | Detected and rejected explicitly |
 | macOS / Metal | Not supported by Guided Run | Future validation remains conditional |
 
 The global CLI requires Node.js 18 or newer. Guided Run and report orchestration
-are Node-owned. PowerShell is not a backend fallback; it remains only for
-the current Doctor compatibility host, Windows native file dialogs, and the
-Windows compatibility sampler for process/WDDM counters.
+are Node-owned. PowerShell is not a backend fallback; it remains for the current
+Doctor compatibility host and Windows native file dialogs. On Windows x64,
+normal process/WDDM/system sampling uses the packaged native helper. If that
+helper is missing, malformed, times out, or exits, the sampler fails closed to
+the retained PowerShell implementation without changing metric fields.
 A CUDA llama.cpp build with `llama-server` is required. Guided Run auto-fetches
 only a compatible official NVIDIA CUDA build on supported platforms; it does
 not fall back to Vulkan or CPU binaries.

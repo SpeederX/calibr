@@ -7,7 +7,8 @@
 //   - doctor.ps1 + its retained engine modules + config.default.json exist
 //   - the data dir resolves to the platform user data directory
 //   - readStatus() loads the bundled default config (catalog/plan empty)
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 
 const failures = [];
@@ -67,6 +68,21 @@ check(
   `got ${bundledEngineModules.join(", ") || "(none)"}`,
 );
 check("config.default.json exists", existsSync(mod.CALIBR_DEFAULT_CFG), mod.CALIBR_DEFAULT_CFG);
+
+const nativeHelper = resolve("node_modules", "calibr", "bin", "win32-x64", "calibr-win-metrics.exe");
+const nativeHelperChecksum = `${nativeHelper}.sha256`;
+check("native Windows metrics helper is bundled", existsSync(nativeHelper), nativeHelper);
+check("native Windows metrics helper checksum is bundled", existsSync(nativeHelperChecksum), nativeHelperChecksum);
+if (existsSync(nativeHelper) && existsSync(nativeHelperChecksum)) {
+  const actual = createHash("sha256").update(readFileSync(nativeHelper)).digest("hex");
+  const declared = readFileSync(nativeHelperChecksum, "utf8").trim()
+    .match(/^([a-f0-9]{64})\s{2}calibr-win-metrics\.exe$/i)?.[1]?.toLowerCase();
+  check(
+    "native Windows metrics helper checksum matches",
+    Boolean(declared) && declared === actual,
+    `declared=${declared || "invalid"} actual=${actual}`,
+  );
+}
 
 // Report publication needs both templates in a fresh install.
 const tplPath = resolve(mod.CALIBR_ROOT, "report.template.html");
