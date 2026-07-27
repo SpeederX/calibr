@@ -29,6 +29,57 @@ test("optimize workload waits for its paired baseline and conditional KV rescue 
   assert.equal(nextCampaignCommand(state).kind, "run");
 });
 
+test("optimize target phases can inherit an observed baseline without rerunning it", () => {
+  const target = item("work", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "observed-config",
+    workload_kind: "prefill",
+  });
+  const state = createCampaignState([target], {
+    initialBaselineReadyRunConfigIds: ["observed-config"],
+  });
+  assert.equal(nextCampaignCommand(state).kind, "run");
+});
+
+test("optimize rescue target phases inherit both baseline and conditional-source evidence", () => {
+  const target = item("rescue-work", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "rescue-config",
+    workload_kind: "kv-fill",
+    conditional_kind: "kv_rescue",
+    conditional_source_id: "primary-baseline",
+  });
+  const state = createCampaignState([target], {
+    initialBaselineReadyRunConfigIds: ["rescue-config"],
+    initialConditionalSourceIds: ["primary-baseline"],
+  });
+  assert.equal(nextCampaignCommand(state).kind, "run");
+});
+
+test("a target-only phase can activate its same-placement Q4 rescue from inherited source identity", () => {
+  const primary = item("primary-kv", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "primary-config",
+    workload_kind: "kv-fill",
+  });
+  const rescueBaseline = item("rescue-baseline", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "rescue-config",
+    conditional_kind: "kv_rescue",
+    conditional_source_id: "primary-baseline",
+  });
+  const state = createCampaignState([primary, rescueBaseline], {
+    initialBaselineReadyRunConfigIds: ["primary-config"],
+    initialPrimarySourceByRunConfig: { "primary-config": "primary-baseline" },
+  });
+  assert.equal(nextCampaignCommand(state).item.id, "primary-kv");
+  recordCampaignOutcome(state, {
+    ok: false,
+    failure: { cause: "cuda_kv_cache_oom", action: "reduce_kv_cache_or_context" },
+  });
+  assert.equal(nextCampaignCommand(state).item.id, "rescue-baseline");
+});
+
 test("an exact rerun bypasses campaign eligibility and cannot expand into more rows", () => {
   const optimizeWorkload = item("work", {
     benchmark_scope: "optimize-model",
@@ -65,18 +116,41 @@ test("failure actions prune later matching rows", () => {
   assert.match(command.reason, /load_oom/);
 });
 
-test("adaptive speed stop honors the MoE ridge guard", () => {
-  const rows = [1, 2, 3, 4, 5, 6, 7].map((n) => item(`m${n}`, { sweep: "moe-cpu", structural_n_cpu_moe: 4, extra_args: `--n-cpu-moe ${n}` }));
+test("descending MoE sweeps keep every load-safe candidate despite an early speed dip", () => {
+  const rows = [36, 35, 33, 31, 29].map((n) => item(`m${n}`, {
+    sweep: "moe-cpu",
+    structural_n_cpu_moe: 29,
+    verified_n_cpu_moe: 29,
+    extra_args: `--n-cpu-moe ${n}`,
+  }));
   const state = createCampaignState(rows);
-  for (const tps of [10, 8, 7]) { nextCampaignCommand(state); recordCampaignOutcome(state, { ok: true, eval_tps: tps }); }
-  for (const tps of [6, 5, 4]) { assert.equal(nextCampaignCommand(state).kind, "run"); recordCampaignOutcome(state, { ok: true, eval_tps: tps }); }
-  assert.deepEqual(campaignSpeedObservation(state, "m6"), {
+  for (const [index, tps] of [10, 8, 7, 12, 13].entries()) {
+    const command = nextCampaignCommand(state);
+    assert.equal(command.kind, "run");
+    assert.equal(command.item.id, rows[index].id);
+    recordCampaignOutcome(state, { ok: true, eval_tps: tps });
+  }
+  assert.deepEqual(campaignSpeedObservation(state, "m33"), {
     relation: "below_peak",
     bestEvalTps: 10,
-    bestConfigId: "m1",
-    belowPeakCount: 5,
-    stopTriggered: true,
+    bestConfigId: "m36",
+    belowPeakCount: 2,
+    stopTriggered: false,
   });
+  assert.equal(nextCampaignCommand(state).kind, "complete");
+});
+
+test("adaptive speed stop remains enabled for dense offload curves", () => {
+  const rows = [0, 4, 8, 12].map((n) => item(`o${n}`, {
+    sweep: "offload",
+    extra_args: `--gpu-layers ${n}`,
+  }));
+  const state = createCampaignState(rows);
+  for (const tps of [10, 8, 7]) {
+    assert.equal(nextCampaignCommand(state).kind, "run");
+    recordCampaignOutcome(state, { ok: true, eval_tps: tps });
+  }
+  assert.equal(campaignSpeedObservation(state, "o8").stopTriggered, true);
   assert.equal(nextCampaignCommand(state).kind, "skip");
 });
 

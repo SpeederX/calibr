@@ -26,6 +26,12 @@ export interface CampaignOptions {
   model?: string | null; modelPath?: string | null; level?: string | null; ids?: string[] | null;
   declineTolerancePct?: number; descendingPointsToStop?: number; fullSpeedCurve?: boolean;
   supportsQ40Kv?: boolean; exactRerun?: boolean;
+  /** Run configs whose successful baseline was observed in an earlier phase of this session. */
+  initialBaselineReadyRunConfigIds?: readonly string[];
+  /** Conditional source IDs activated by an earlier phase of this session. */
+  initialConditionalSourceIds?: readonly string[];
+  /** Primary baseline identity for target-only run configs carried from an earlier phase. */
+  initialPrimarySourceByRunConfig?: Readonly<Record<string, string>>;
 }
 export type CampaignCommand =
   | { kind: "run"; item: CampaignItem; index: number; total: number }
@@ -78,7 +84,7 @@ export function selectCampaignPlan(items: CampaignItem[], options: Pick<Campaign
 
 export function createCampaignState(plan: CampaignItem[], options: CampaignOptions = {}): CampaignState {
   const queue = selectCampaignPlan(plan, options);
-  const primarySource = new Map<string, string>();
+  const primarySource = new Map(Object.entries(options.initialPrimarySourceByRunConfig ?? {}));
   for (const item of queue) if (item.benchmark_scope === "optimize-model" && !item.conditional_kind && workload(item) === "baseline") primarySource.set(item.run_config_id, item.id);
   return {
     queue,
@@ -87,8 +93,8 @@ export function createCampaignState(plan: CampaignItem[], options: CampaignOptio
     exactRerun: options.exactRerun === true,
     abandoned: new Map(),
     dynamicSkips: new Map(),
-    conditional: new Map(),
-    baselineReady: new Map(),
+    conditional: new Map((options.initialConditionalSourceIds ?? []).map((id) => [id, true])),
+    baselineReady: new Map((options.initialBaselineReadyRunConfigIds ?? []).map((id) => [id, true])),
     primarySource,
     speed: new Map(),
     speedObservations: new Map(),
@@ -167,13 +173,15 @@ function updateSpeed(
     prior.below = 0;
   }
   state.speed.set(key, prior);
-  let allowed = true;
-  if (item.sweep === "moe-cpu") {
-    const current = outcome.requested_n_cpu_moe ?? Number(/(?:--n-cpu-moe|-ncmoe)\s+(\d+)/.exec(item.extra_args || "")?.[1]);
-    const anchors = [item.structural_n_cpu_moe, item.verified_n_cpu_moe].filter((n): n is number => n != null);
-    if (anchors.length && Number.isFinite(current) && current < Math.max(...anchors) + 2) allowed = false;
-  }
-  const stopTriggered = prior.below >= required && !options.fullSpeedCurve && allowed;
+  // MoE placements are intentionally traversed CPU-heavy -> GPU-heavy. The
+  // generic "two points below the peak" rule was designed for the opposite
+  // direction and can abandon the curve before reaching the verified/load-fit
+  // anchor. MoE already has load-failure pruning, so keep every surviving
+  // calibrated candidate and reserve adaptive speed abandonment for dense
+  // offload curves.
+  const stopTriggered = item.sweep !== "moe-cpu"
+    && prior.below >= required
+    && !options.fullSpeedCurve;
   if (stopTriggered) {
     state.abandoned.set(
       abandonmentKeys(item).sweep,

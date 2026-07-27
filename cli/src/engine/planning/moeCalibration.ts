@@ -96,11 +96,30 @@ export function buildMoeBenchmarkCandidates(
     if (Number.isFinite(ratio) && ratio >= 0 && ratio <= 1) add(Math.round(count * ratio));
   }
   for (const offset of tailOffsets) add(count + offset);
-  return [...candidates].sort((a, b) => a - b);
+  // Larger n_cpu_moe values keep more expert blocks on the CPU.  Run that
+  // CPU-heavier side first so stretched models establish a usable placement
+  // before progressively increasing GPU expert residency.
+  return [...candidates].sort((a, b) => b - a);
 }
 
 function mergeMoeBenchmarkCandidates(...candidateSets: number[][]): number[] {
-  return [...new Set(candidateSets.flat().map((value) => Math.trunc(value)))].sort((a, b) => a - b);
+  return [...new Set(candidateSets.flat().map((value) => Math.trunc(value)))].sort((a, b) => b - a);
+}
+
+function pruneObservedUnsafeMoeCandidates(
+  candidates: number[],
+  probes: MoeProbeResult[],
+): number[] {
+  // A lower n_cpu_moe puts at least as many expert blocks on the GPU.  Once a
+  // load probe has failed at N, benchmarking N or anything below it repeats a
+  // placement on the observed-unsafe side of the load boundary.
+  const failed = probes
+    .filter((probe) => probe.ready !== true)
+    .map((probe) => Math.trunc(probe.n_cpu_moe))
+    .filter((value) => Number.isFinite(value));
+  if (failed.length === 0) return candidates;
+  const observedUnsafeBoundary = Math.max(...failed);
+  return candidates.filter((value) => value > observedUnsafeBoundary);
 }
 
 function removeOption(args: string[], names: string[]): string[] {
@@ -265,13 +284,13 @@ export async function calibrateMoe(
   }
 
   if (cliff.verified_fit_layers === null) {
-    const fallbackCandidates = buildMoeBenchmarkCandidates(
+    const fallbackCandidates = pruneObservedUnsafeMoeCandidates(buildMoeBenchmarkCandidates(
       structural.nCpuMoe,
       expertCount,
       payload.planning?.benchmarkOffsets,
       payload.planning?.benchmarkRatios,
       payload.planning?.tailOffsets,
-    );
+    ), probes);
     return {
       ...fallback(payload, "no safe MoE allocation was verified", expertCount, baseline),
       structural_n_cpu_moe: structural.nCpuMoe,
@@ -282,7 +301,7 @@ export async function calibrateMoe(
     };
   }
   const verifiedNcpu = expertCount - cliff.verified_fit_layers;
-  const benchmarkCandidates = mergeMoeBenchmarkCandidates(
+  const benchmarkCandidates = pruneObservedUnsafeMoeCandidates(mergeMoeBenchmarkCandidates(
     buildMoeBenchmarkCandidates(
       verifiedNcpu,
       expertCount,
@@ -297,7 +316,7 @@ export async function calibrateMoe(
       payload.planning?.benchmarkRatios,
       payload.planning?.tailOffsets,
     ),
-  );
+  ), probes);
   return {
     mode: "moe-cpu", planning_mode: "adaptive-moe", calibrated: true,
     expert_block_count: expertCount, baseline_vram_mib: baseline, vram_budget_cap_mib: budgetCap,

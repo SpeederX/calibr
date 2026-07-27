@@ -766,8 +766,8 @@ const GENERATED_AT = "%%NOW%%";
       <div class="axis"><b>${formatMilliseconds(axes?.targetPreparationMs ?? option.row?.kv_fill_ms ?? option.row?.server_prefill_ms)}</b><span>${helpHtml(prepLabel, "Elapsed context-preparation time for the required target workload. Lower is better.")}</span></div>
       <div class="axis"><b>${formatMib(axes?.attributableVramMib)}</b><span>${helpHtml("attributable VRAM", "Peak VRAM attributed to the benchmark above the measured system baseline. Lower is better when throughput is acceptable.")}</span></div>
       <div class="axis"><b>${formatMib(axes?.ramUsedPeakMib ?? option.row?.ram_used_peak_mib)}</b><span>RAM peak</span></div>
-      <div class="axis"><b>${formatMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>${helpHtml("shared allocation", "Observed WDDM shared GPU-memory allocation. It is evidence of memory pressure, not an autonomous failure verdict.")}</span></div>
-      <div class="axis"><b>${escapeHtml(humanClass(axes?.sharedClass || "not classified"))}</b><span>${helpHtml("shared-memory evidence", "Absolute shared allocation interpreted in the policy evidence class recorded by the engine.")}</span></div>
+      <div class="axis"><b>${formatMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>${helpHtml("shared allocation", "Peak WDDM shared-memory growth above the pre-run baseline. It is evidence of memory pressure, not an autonomous failure verdict.")}</span></div>
+      <div class="axis"><b>${escapeHtml(humanClass(axes?.sharedClass || "not classified"))}</b><span>${helpHtml("shared-memory evidence", "Baseline-adjusted shared-memory growth interpreted in the policy evidence class recorded by the engine.")}</span></div>
     </div>
     ${launcherFor(option, decision)}
     <details><summary>Configuration details</summary><div>${exactIdentityDetails}${configDetails}</div></details>
@@ -885,7 +885,7 @@ const GENERATED_AT = "%%NOW%%";
       label: "Shared allocation",
       shortLabel: "Shared",
       direction: "lower",
-      explanation: "Observed WDDM shared GPU-memory allocation. Lower indicates less observed pressure, but this value alone does not decide safety or the winner.",
+      explanation: "Peak WDDM shared-memory growth above the pre-run baseline. Lower indicates less observed pressure, but this value alone does not decide safety or the winner.",
       format: formatMib,
       delta: ((value) => "shared " + signedDelta(value, "MiB", 0))
     }
@@ -1201,7 +1201,7 @@ const GENERATED_AT = "%%NOW%%";
     { key: "preparation", label: "Preparation", numeric: true, defaultDirection: "asc", explanation: "Measured context-preparation time in milliseconds. Lower values sort first by default." },
     { key: "vram", label: "VRAM peak", numeric: true, defaultDirection: "asc", explanation: "Absolute peak VRAM in MiB. Lower values sort first by default." },
     { key: "ram", label: "RAM peak", numeric: true, defaultDirection: "asc", explanation: "Absolute peak host RAM in MiB. Lower values sort first by default." },
-    { key: "shared", label: "Shared", numeric: true, defaultDirection: "asc", explanation: "Absolute observed WDDM shared allocation in MiB. Lower values sort first by default." }
+    { key: "shared", label: "Shared", numeric: true, defaultDirection: "asc", explanation: "Peak WDDM shared-memory growth above the pre-run baseline, in MiB. Lower values sort first by default." }
   ]);
   var leaderboardState = {
     // by-capability is the default so classes are never ranked across one
@@ -1443,7 +1443,7 @@ const GENERATED_AT = "%%NOW%%";
     { key: "preparation", label: "Preparation", numeric: true, explanation: "Measured context-preparation time for this workload. Lower is better." },
     { key: "vram", label: "VRAM peak", numeric: true, explanation: "Peak VRAM reported for this result row." },
     { key: "ram", label: "RAM peak", numeric: true, explanation: "Peak host RAM observed for this result row." },
-    { key: "shared", label: "Shared", numeric: true, explanation: "Observed WDDM shared GPU-memory allocation." },
+    { key: "shared", label: "Shared", numeric: true, explanation: "Peak WDDM shared-memory growth above the pre-run baseline." },
     { key: "technical", label: "Technical", numeric: false, explanation: "Internal run identifier and exact llama.cpp arguments retained for audit." }
   ]);
   var measuredState = {

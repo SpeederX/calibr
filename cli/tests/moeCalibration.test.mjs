@@ -59,11 +59,11 @@ test("buildMoeProbeArgs forces exact n-cpu-moe allocation without inference help
 test("buildMoeBenchmarkCandidates covers the load anchor and CPU-heavy performance region", () => {
   assert.deepEqual(
     buildMoeBenchmarkCandidates(0, 31),
-    [0, 1, 2, 3, 16, 23, 28, 30, 31],
+    [31, 30, 28, 23, 16, 3, 2, 1, 0],
   );
   assert.deepEqual(
     buildMoeBenchmarkCandidates(13, 40),
-    [10, 12, 13, 14, 15, 16, 20, 30, 37, 39, 40],
+    [40, 39, 37, 30, 20, 16, 15, 14, 13, 12, 10],
   );
 });
 
@@ -93,6 +93,36 @@ test("calibrateMoe returns the load-fit anchor and a broad performance sweep", a
   assert.ok(result.benchmark_n_cpu_moe.includes(6));
   assert.equal(progress.length, seen.length * 2);
   assert.deepEqual(progress.filter((event) => !event.result).map((event) => event.expertGpuLayers), seen);
+  assert.deepEqual(
+    result.benchmark_n_cpu_moe,
+    [...result.benchmark_n_cpu_moe].sort((left, right) => right - left),
+  );
+});
+
+test("calibrateMoe prunes benchmark candidates on the GPU-heavier side of an observed load failure", async () => {
+  const result = await calibrateMoe({
+    executable: "llama-server", modelPath: "model.gguf", baseArgs: [],
+    contextSize: 16384, kvType: "q8_0", timeoutMs: 1000,
+    vramTotalMib: 8192, vramBudgetMib: 7782, metadata,
+    planning: { maxProbeCount: 4 },
+  }, {
+    collectBaseline: async () => metric(500),
+    findPort: async () => 18080,
+    runProbe: async (payload) => {
+      const nCpuMoe = metadata.gguf_block_count - payload.requestedLayers;
+      if (nCpuMoe <= 2) {
+        return {
+          ...probeResult(payload.requestedLayers, 9000, false),
+          ready: false,
+          vram_ready_mib: null,
+          error: "server did not become ready (exited)",
+        };
+      }
+      return probeResult(payload.requestedLayers, 3500 + payload.requestedLayers * 300, true);
+    },
+  });
+  const failedBoundary = Math.max(...result.probes.filter((probe) => !probe.ready).map((probe) => probe.n_cpu_moe));
+  assert.ok(result.benchmark_n_cpu_moe.every((value) => value > failedBoundary));
 });
 
 test("calibrateMoe keeps structural MoE candidates when safe load verification fails", async () => {

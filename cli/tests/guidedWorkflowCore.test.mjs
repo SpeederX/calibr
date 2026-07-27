@@ -113,6 +113,94 @@ test("load-curve workflow keeps the current explicit diagnostic selector as a se
   assert.ok(h.calls.indexOf("diagnostics") < h.calls.indexOf("execute:kv"));
 });
 
+test("limited diagnostic retry keeps source bundles intact and stops after the first complete slower bundle", async () => {
+  const diagnostics = [
+    { id: "safe-prefill", label: "safe prefill", target_selection_kind: "safe-placement", target_selection_source_id: "safe" },
+    { id: "safe-kv", label: "safe kv", target_selection_kind: "safe-placement", target_selection_source_id: "safe" },
+    { id: "fast-prefill", label: "fast prefill", target_selection_kind: "limited-placement", target_selection_rank: 1, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "fast" },
+    { id: "fast-kv", label: "fast kv", target_selection_kind: "limited-placement", target_selection_rank: 1, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "fast" },
+    { id: "slower-prefill", label: "slower prefill", target_selection_kind: "limited-placement", target_selection_rank: 2, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "slower" },
+    { id: "slower-kv", label: "slower kv", target_selection_kind: "limited-placement", target_selection_rank: 2, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "slower" },
+    { id: "never-prefill", label: "never prefill", target_selection_kind: "limited-placement", target_selection_rank: 3, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "never" },
+    { id: "never-kv", label: "never kv", target_selection_kind: "limited-placement", target_selection_rank: 3, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "never" },
+  ];
+  const h = harness({
+    async selectDiagnostics() { h.calls.push("diagnostics"); return diagnostics; },
+    async execute(rows) {
+      const ids = rows.map((row) => row.id).join(",");
+      h.calls.push(`execute:${ids}`);
+      if (ids === "baseline") return { ok: true, aborted: false, resultCount: 1 };
+      return {
+        ok: true, aborted: false, resultCount: rows.length,
+        requiredRowsSucceeded: ids.startsWith("slower-"),
+      };
+    },
+  });
+  const result = await runGuidedWorkflow(options({ workloadSweep: "all", benchmarkScope: "exhaustive" }), h.deps);
+  assert.equal(result.status, "completed");
+  assert.equal(result.plannedRows, 9);
+  assert.equal(result.executedRows, 7);
+  assert.deepEqual(h.calls.filter((call) => call.startsWith("execute:")), [
+    "execute:baseline",
+    "execute:safe-prefill,safe-kv",
+    "execute:fast-prefill,fast-kv",
+    "execute:slower-prefill,slower-kv",
+  ]);
+});
+
+test("catalog execution uses the same limited diagnostic retry helper", async () => {
+  const h = harness({
+    async resolveCatalogEntries() { h.calls.push("resolve"); return [{ id: "a" }]; },
+    async selectDiagnostics() {
+      h.calls.push("diagnostics");
+      return [
+        { id: "first-prefill", label: "first", target_selection_kind: "limited-placement", target_selection_rank: 1, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "first" },
+        { id: "first-kv", label: "first", target_selection_kind: "limited-placement", target_selection_rank: 1, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "first" },
+        { id: "second-prefill", label: "second", target_selection_kind: "limited-placement", target_selection_rank: 2, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "second" },
+        { id: "second-kv", label: "second", target_selection_kind: "limited-placement", target_selection_rank: 2, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "second" },
+      ];
+    },
+    async execute(rows) {
+      const ids = rows.map((row) => row.id).join(",");
+      h.calls.push(`execute:${ids}`);
+      return { ok: true, aborted: false, resultCount: rows.length, requiredRowsSucceeded: ids.startsWith("second-") };
+    },
+  });
+  const result = await runGuidedWorkflow(options({ fetchCatalog: true, workloadSweep: "all", benchmarkScope: "exhaustive" }), h.deps);
+  assert.equal(result.status, "completed");
+  assert.deepEqual(h.calls.filter((call) => call.startsWith("execute:")), [
+    "execute:baseline",
+    "execute:first-prefill,first-kv",
+    "execute:second-prefill,second-kv",
+  ]);
+  assert.equal(h.calls.includes("complete:a"), true);
+});
+
+test("limited retry stops independently for each model path", async () => {
+  const diagnostics = [
+    { id: "a-prefill", label: "A", model_path: "C:/a.gguf", target_selection_kind: "limited-placement", target_selection_rank: 1, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "a" },
+    { id: "a-kv", label: "A", model_path: "C:/a.gguf", target_selection_kind: "limited-placement", target_selection_rank: 1, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "a" },
+    { id: "b-prefill", label: "B", model_path: "C:/b.gguf", target_selection_kind: "limited-placement", target_selection_rank: 1, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "b" },
+    { id: "b-kv", label: "B", model_path: "C:/b.gguf", target_selection_kind: "limited-placement", target_selection_rank: 1, limited_placement_target_policy: "fastest-with-slower-retry", target_selection_source_id: "b" },
+  ];
+  const h = harness({
+    async selectDiagnostics() { h.calls.push("diagnostics"); return diagnostics; },
+    async execute(rows) {
+      const ids = rows.map((row) => row.id).join(",");
+      h.calls.push(`execute:${ids}`);
+      if (ids === "baseline") return { ok: true, aborted: false, resultCount: 1 };
+      return { ok: true, aborted: false, resultCount: rows.length, requiredRowsSucceeded: ids.startsWith("a-") || ids.startsWith("b-") };
+    },
+  });
+  const result = await runGuidedWorkflow(options({ workloadSweep: "all", benchmarkScope: "exhaustive" }), h.deps);
+  assert.equal(result.status, "completed");
+  assert.deepEqual(h.calls.filter((call) => call.startsWith("execute:")), [
+    "execute:baseline",
+    "execute:a-prefill,a-kv",
+    "execute:b-prefill,b-kv",
+  ]);
+});
+
 test("dry-run stops after local planning without creating a session, executing, or publishing", async () => {
   const h = harness();
   const result = await runGuidedWorkflow(options({ dryRun: true }), h.deps);

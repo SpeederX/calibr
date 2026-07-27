@@ -49,7 +49,13 @@ export function adaptivePlacementValues(
   }
   if (sweep === "moe-cpu") {
     const values = calibration?.benchmark_n_cpu_moe;
-    return values?.length ? values.map((value) => Math.trunc(value)) : [28, 30, 32, 34, 36];
+    const observedUnsafeBoundary = finiteInt(calibration?.first_spill_n_cpu_moe);
+    const candidates = values?.length
+      ? values.map((value) => Math.trunc(value))
+      : [28, 30, 32, 34, 36];
+    return [...new Set(candidates)]
+      .filter((value) => observedUnsafeBoundary === null || value > observedUnsafeBoundary)
+      .sort((left, right) => right - left);
   }
   return [];
 }

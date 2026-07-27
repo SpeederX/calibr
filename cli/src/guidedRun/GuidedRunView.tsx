@@ -63,6 +63,7 @@ import {
   GUIDED_RECOMMENDED_TARGET_PROVENANCE,
   GUIDED_SELECTABLE_CAPABILITY_CLASSES,
   GUIDED_TARGET_PROVENANCE,
+  LIMITED_PLACEMENT_TARGET_POLICY_VALUES,
   PRIMARY_KV_PROFILE_VALUES,
   RECOMMENDATION_CATEGORY_VALUES,
   TARGET_WORKLOAD_KIND_VALUES,
@@ -85,6 +86,8 @@ import {
   evalFloorProfileLabel,
   evalFloorTps,
   finiteInteger,
+  limitedPlacementTargetPolicyForScope,
+  limitedPlacementTargetPolicyLabel,
   maximumValidValidationDepthTokens,
   next,
   policyForBenchmarkScope,
@@ -103,6 +106,7 @@ import {
   type GuidedModelChoice,
   type GuidedOptimizeTarget,
   type GuidedRunSession,
+  type LimitedPlacementTargetPolicy,
   type PrimaryKvProfile,
   type RecommendationCategory,
   type TargetNumberField,
@@ -307,6 +311,11 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   const [benchmarkScope, setBenchmarkScope] = useState<BenchmarkScope>(
     session?.benchmarkScope ?? (session?.workloadSweep && session.workloadSweep !== "baseline" ? "load-curves" : "baseline"),
   );
+  const [limitedPlacementTargetPolicy, setLimitedPlacementTargetPolicy] = useState<LimitedPlacementTargetPolicy>(
+    session?.limitedPlacementTargetPolicy ?? limitedPlacementTargetPolicyForScope(
+      session?.benchmarkScope ?? (session?.workloadSweep && session.workloadSweep !== "baseline" ? "load-curves" : "baseline"),
+    ),
+  );
   const scopePolicy = policyForBenchmarkScope(benchmarkScope);
   const targetedScope = scopePolicy.optimizeModel || scopePolicy.compareModels;
   const [llamaDecision, setLlamaDecision] = useState<LlamaDecision | null>(session?.llamaDecision ?? null);
@@ -509,6 +518,9 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   const targetedRetentionLabel = scopePolicy.compareModels
     ? "keep selected models (required for validation)"
     : "keep selected model (required for validation and launcher)";
+  const supportsLimitedPlacementTargets = benchmarkScope === "exhaustive"
+    || benchmarkScope === "optimize-model"
+    || benchmarkScope === "compare-models";
 
   const rows = [
     { kind: "llama"    as const, label: `llama.cpp:       ${llamaLabel}`, disabled: llamaConfigured },
@@ -517,6 +529,9 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     { kind: "preset"   as const, label: `scope:           ${presetLabel}`, disabled: !fetchCatalog && !scopePolicy.compareModels },
     { kind: "model"    as const, label: `model:           ${selectedModelChoice?.label ?? (fetchCatalog ? "all in scope" : "all local models")}`, disabled: scopePolicy.compareModels },
     { kind: "scope"    as const, label: `benchmark scope: ${benchmarkScopeLabel(benchmarkScope)}` },
+    ...(supportsLimitedPlacementTargets ? [
+      { kind: "limitedPlacementTargets" as const, label: `limited-placement targets: ${limitedPlacementTargetPolicyLabel(limitedPlacementTargetPolicy)}` },
+    ] : []),
     ...(targetedScope ? [
       { kind: "targetSetup" as const, label: `target setup:    ${targetSetupLabel}`, indent: 2 },
       { kind: "targetContext" as const, label: `context capacity: ${targetContextCapacityLabel(targetContextTokens, selectedTargetContextOptions)}`, indent: 4 },
@@ -554,7 +569,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     ? [optimizeTarget.contextTokens]
     : customIds && customCtxSizes && customCtxSizes.length > 0 ? customCtxSizes : null;
   const buildArgs = (rerunAll: boolean, decision: LlamaDecision | null = llamaDecision) =>
-    buildAllArgs({ decision, modelFolder: destination, fetchCatalog, model, modelPaths: customModelPaths, customIds, currentPreset, runs, downloadRetention: effectiveDownloadRetention, recommendationCategory, evalFloorProfile, contextFloorSelection, minimalPolling, vramUsageWarningPct, rerunAll, contextSizes: contextSizesForRun, workloadSweep: scopePolicy.workloadSweep, fullSpeedCurve: scopePolicy.fullSpeedCurve, benchmarkScope, optimizeTarget });
+    buildAllArgs({ decision, modelFolder: destination, fetchCatalog, model, modelPaths: customModelPaths, customIds, currentPreset, runs, downloadRetention: effectiveDownloadRetention, recommendationCategory, evalFloorProfile, contextFloorSelection, minimalPolling, vramUsageWarningPct, rerunAll, contextSizes: contextSizesForRun, workloadSweep: scopePolicy.workloadSweep, fullSpeedCurve: scopePolicy.fullSpeedCurve, benchmarkScope, limitedPlacementTargetPolicy, optimizeTarget });
 
   const traceForRun = (rerunAll: boolean, decision: LlamaDecision | null = llamaDecision): TraceContext => {
     const setup = llamaConfigured
@@ -637,6 +652,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       workloadSweep: "baseline",
       fullSpeedCurve: false,
       benchmarkScope: "compare-models",
+      limitedPlacementTargetPolicy,
       optimizeTarget,
     });
     return {
@@ -650,6 +666,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       evalFloorTps: evalFloorTps(evalFloorProfile),
       runs,
       vramUsageWarningPct,
+      limitedPlacementTargetPolicy,
     };
   };
 
@@ -1050,8 +1067,10 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         const nextPolicy = policyForBenchmarkScope(nextScope);
         const nextTargeted = nextPolicy.optimizeModel || nextPolicy.compareModels;
         const nextCategory = recommendationCategoryForScope(nextScope, recommendationCategory);
+        const nextLimitedPlacementTargetPolicy = limitedPlacementTargetPolicyForScope(nextScope);
         setBenchmarkScope(nextScope);
         setRecommendationCategory(nextCategory);
+        setLimitedPlacementTargetPolicy(nextLimitedPlacementTargetPolicy);
         if (nextPolicy.compareModels && model !== null) setModel(null);
         if (nextTargeted && minimalPolling) setMinimalPolling(false);
         if (nextTargeted && fetchCatalog) setDownloadRetention("keep-all");
@@ -1059,10 +1078,17 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
           benchmarkScope: nextScope,
           workloadSweep: nextPolicy.workloadSweep,
           recommendationCategory: nextCategory,
+          limitedPlacementTargetPolicy: nextLimitedPlacementTargetPolicy,
           ...(nextPolicy.compareModels ? { model: null } : {}),
           ...(nextTargeted && minimalPolling ? { minimalPolling: false } : {}),
           ...(nextTargeted && fetchCatalog ? { downloadRetention: "keep-all" as const } : {}),
         });
+        break;
+      }
+      case "limitedPlacementTargets": {
+        const nextPolicy = next(LIMITED_PLACEMENT_TARGET_POLICY_VALUES, limitedPlacementTargetPolicy);
+        setLimitedPlacementTargetPolicy(nextPolicy);
+        onSessionChange?.({ limitedPlacementTargetPolicy: nextPolicy });
         break;
       }
       case "targetSetup": {

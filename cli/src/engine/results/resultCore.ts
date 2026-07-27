@@ -66,6 +66,11 @@ export interface BenchItem {
   target_primary_kv_profile?: string | null;
   target_primary_kv_profile_provenance?: string | null;
   placement_kv_profile?: string | null;
+  limited_placement_target_policy?: "off" | "fastest" | "fastest-with-slower-retry" | "all" | string | null;
+  target_selection_kind?: "safe-placement" | "limited-fastest" | "limited-retry" | "limited-all" | string | null;
+  target_selection_rank?: number | null;
+  target_selection_source_id?: string | null;
+  target_shared_threshold_mib?: number | null;
   // Computed once from the campaign-level recommendation category and eval
   // floor. It is carried by every optimize-model plan item/result.
   target_fingerprint?: string | null;
@@ -121,6 +126,10 @@ export function optimizeModelTargetFingerprint(
     minimum_observed_tokens_provenance: String(item.target_minimum_observed_tokens_provenance ?? ""),
     primary_kv_profile: String(item.target_primary_kv_profile ?? ""),
     primary_kv_profile_provenance: String(item.target_primary_kv_profile_provenance ?? ""),
+    limited_placement_target_policy: String(item.limited_placement_target_policy ?? "off"),
+    target_shared_threshold_mib: typeof item.target_shared_threshold_mib === "number"
+      && Number.isFinite(item.target_shared_threshold_mib)
+      ? item.target_shared_threshold_mib : 500,
   };
   return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
 }
@@ -129,6 +138,21 @@ export function benchItemProvenance(item: BenchItem): Record<string, unknown> {
   const provenance: Record<string, unknown> = {};
   if (item.diagnostic_source_id) {
     provenance.diagnostic_source_id = item.diagnostic_source_id;
+  }
+  if (item.limited_placement_target_policy) {
+    provenance.limited_placement_target_policy = item.limited_placement_target_policy;
+  }
+  if (item.target_selection_kind) {
+    provenance.target_selection_kind = item.target_selection_kind;
+  }
+  if (typeof item.target_selection_rank === "number" && Number.isFinite(item.target_selection_rank)) {
+    provenance.target_selection_rank = Math.trunc(item.target_selection_rank);
+  }
+  if (item.target_selection_source_id) {
+    provenance.target_selection_source_id = item.target_selection_source_id;
+  }
+  if (typeof item.target_shared_threshold_mib === "number" && Number.isFinite(item.target_shared_threshold_mib)) {
+    provenance.target_shared_threshold_mib = item.target_shared_threshold_mib;
   }
   if (!item.benchmark_scope) return provenance;
   return {
@@ -146,6 +170,11 @@ export function benchItemProvenance(item: BenchItem): Record<string, unknown> {
     target_primary_kv_profile: item.target_primary_kv_profile ?? null,
     target_primary_kv_profile_provenance: item.target_primary_kv_profile_provenance ?? null,
     placement_kv_profile: item.placement_kv_profile ?? null,
+    limited_placement_target_policy: item.limited_placement_target_policy ?? null,
+    target_selection_kind: item.target_selection_kind ?? null,
+    target_selection_rank: item.target_selection_rank ?? null,
+    target_selection_source_id: item.target_selection_source_id ?? null,
+    target_shared_threshold_mib: item.target_shared_threshold_mib ?? null,
     target_fingerprint: item.target_fingerprint ?? null,
   };
 }
@@ -1012,6 +1041,11 @@ const LAYER2_POLICY_ROW_FIELDS = [
   "target_primary_kv_profile",
   "target_primary_kv_profile_provenance",
   "placement_kv_profile",
+  "limited_placement_target_policy",
+  "target_selection_kind",
+  "target_selection_rank",
+  "target_selection_source_id",
+  "target_shared_threshold_mib",
   "gguf_total_parameter_count",
   "gguf_total_parameter_count_source",
   "failure",

@@ -32,6 +32,12 @@ export interface BenchCampaignPayload {
   /** Execute the selected stored row exactly once without campaign gating or expansion. */
   exactRerun?: boolean;
   targetFingerprint?: string | null;
+  /** Successful optimize baselines carried forward from an earlier phase in the same session. */
+  initialBaselineReadyRunConfigIds?: readonly string[];
+  /** Conditional sources activated by an earlier phase in the same session. */
+  initialConditionalSourceIds?: readonly string[];
+  /** Primary baseline identities for target-only run configs carried from an earlier phase. */
+  initialPrimarySourceByRunConfig?: Readonly<Record<string, string>>;
 }
 export interface CampaignRunnerDeps {
   coordinator?: (payload: BenchCoordinatorPayload) => Promise<BenchCoordinatorOutput>;
@@ -128,6 +134,9 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
     fullSpeedCurve,
     supportsQ40Kv: payload.supportsQ40Kv,
     exactRerun: payload.exactRerun,
+    initialBaselineReadyRunConfigIds: payload.initialBaselineReadyRunConfigIds,
+    initialConditionalSourceIds: payload.initialConditionalSourceIds,
+    initialPrimarySourceByRunConfig: payload.initialPrimarySourceByRunConfig,
   });
   const outcomes: BenchCampaignOutcome[] = [];
   const failures: BenchCampaignOutput["failures"] = [];

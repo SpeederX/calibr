@@ -489,25 +489,30 @@ test("exact path options retain PowerShell scope and mutual-exclusion guards", (
   }), /only for compare-models/);
 });
 
-test("optimize-model plans baseline and exact target for every placement plus conditional q4 rescue", () => {
+test("optimize-model plans a same-placement baseline, prefill, and KV-fill bundle plus conditional q4 rescue", () => {
   const plan = invokePlan(catalog, {
     ...cfg,
+    wddm_detection: { shared_delta_confirm_mib: 640 },
     planning: { ...cfg.planning, kv_rescue: { enabled: true } },
   }, modelsCatalog, presets, {
     benchmarkScope: "optimize-model",
     model: "^Phi-4-reasoning-plus$",
     optimizeTarget,
+    limitedPlacementTargetPolicy: "fastest-with-slower-retry",
   });
-  assert.equal(plan.length, 8);
+  assert.equal(plan.length, 12);
   assert.deepEqual([...new Set(plan.map((item) => item.run_config_id))].length, 4);
   for (const groupId of new Set(plan.map((item) => item.run_config_id))) {
     const rows = plan.filter((item) => item.run_config_id === groupId);
-    assert.deepEqual(rows.map((item) => item.workload_id).sort(), ["baseline", "kv-fill:60000"]);
+    assert.deepEqual(rows.map((item) => item.workload_id).sort(), ["baseline", "kv-fill:60000", "prefill:60000"]);
     assert.ok(rows.every((item) => item.benchmark_scope === "optimize-model"));
     assert.ok(rows.every((item) => item.extra_args.includes("--ctx-size 65536 --parallel 1")));
+    assert.ok(rows.every((item) => item.limited_placement_target_policy === "fastest-with-slower-retry"));
+    assert.ok(rows.every((item) => item.target_shared_threshold_mib === 640));
+    assert.equal(new Set(rows.map((item) => item.extra_args)).size, 1);
   }
   const rescues = plan.filter((item) => item.placement_kv_profile === "q4_0");
-  assert.equal(rescues.length, 4);
+  assert.equal(rescues.length, 6);
   assert.ok(rescues.every((item) => item.conditional_kind === "kv_rescue"));
   assert.ok(rescues.every((item) => item.conditional_source_id));
 });

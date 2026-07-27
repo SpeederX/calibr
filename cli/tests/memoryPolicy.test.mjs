@@ -95,6 +95,31 @@ test("keeps MoE shared allocation ambiguous", () => {
   assert.equal(policy.residency, "mixed-expected");
   assert.match(policy.residency_reason, /diagnostic/);
   assert.notEqual(policy.resource_fit, "stretch");
+  assert.equal(policy.measurement_confidence, "limited");
+});
+
+test("material shared allocation limits confidence without changing MoE residency", () => {
+  const rows = [{
+    id: "moe-threshold", model: "M", variant: "A3B", sweep: "moe-cpu",
+    workload_kind: "baseline", ok: true, vram_peak_mib: 7000,
+    shared_peak_mib: 750,
+  }];
+  const below = deriveMemoryPolicies(rows, 8192, { sharedThresholdMib: 751 }).get("moe-threshold");
+  const at = deriveMemoryPolicies(rows, 8192, { sharedThresholdMib: 750 }).get("moe-threshold");
+  assert.equal(below.residency, "mixed-expected");
+  assert.equal(at.residency, "mixed-expected");
+  assert.equal(below.memory_state, "dedicated");
+  assert.equal(at.memory_state, "moe_shared_ambiguous");
+  assert.notEqual(below.measurement_confidence, "limited");
+  assert.equal(at.measurement_confidence, "limited");
+});
+
+test("missing shared telemetry is not promoted to limited confidence", () => {
+  const policy = deriveMemoryPolicies([{
+    id: "missing-shared", model: "D", variant: "4B", ok: true,
+    vram_peak_mib: 3000, eval_tps: 30,
+  }], 8192).get("missing-shared");
+  assert.equal(policy.measurement_confidence, "reliable");
 });
 
 test("recognizes MoE placement from n-cpu-moe when sweep metadata is absent", () => {

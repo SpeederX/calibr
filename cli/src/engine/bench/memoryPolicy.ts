@@ -291,8 +291,14 @@ function hasObservedEvalDispersion(row: Record<string, unknown>): boolean {
 function confidenceForRow(
   row: Record<string, unknown>,
   residency: ResidencyState,
+  sharedThresholdMib: number,
 ): MeasurementConfidence {
   if (row.ok !== true) return isMemoryFailure(row) ? "failed" : "partial";
+  const shared = numberValue(row.shared_peak_mib);
+  // This is a claim-scope gate, not a residency or failure classifier. In
+  // particular, MoE mixed-expected rows retain their topology classification
+  // while material shared allocation limits what their baseline can promote.
+  if (shared !== null && shared >= sharedThresholdMib) return "limited";
   if (isLimitedRow(row, residency)) return "limited";
   if (hasObservedEvalDispersion(row)) return "unclassified";
   return "reliable";
@@ -710,7 +716,7 @@ export function deriveMemoryPolicies(
       const degradationLabel: DegradationBand = "unknown";
       const decodeUsability = usabilityFromEval(row);
       const responseUsability = usabilityFromResponseLatency(row);
-      const confidence = confidenceForRow(row, residency);
+      const confidence = confidenceForRow(row, residency, sharedThresholdMib);
       const recommendation = recommendationFor(
         row,
         resourceFit,

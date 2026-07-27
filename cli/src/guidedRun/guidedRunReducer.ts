@@ -31,6 +31,8 @@ export const TARGET_WORKLOAD_KIND_VALUES = ["kv-fill", "prefill"] as const;
 export type TargetWorkloadKind = (typeof TARGET_WORKLOAD_KIND_VALUES)[number];
 export const PRIMARY_KV_PROFILE_VALUES = ["f16", "q8_0"] as const;
 export type PrimaryKvProfile = (typeof PRIMARY_KV_PROFILE_VALUES)[number];
+export const LIMITED_PLACEMENT_TARGET_POLICY_VALUES = ["off", "fastest", "fastest-with-slower-retry", "all"] as const;
+export type LimitedPlacementTargetPolicy = (typeof LIMITED_PLACEMENT_TARGET_POLICY_VALUES)[number];
 export const GUIDED_TARGET_PROVENANCE = "guided-run-explicit";
 export const GUIDED_RECOMMENDED_TARGET_PROVENANCE = "guided-run-recommended";
 // Order mirrors CATEGORY_DEFINITIONS in winnerPolicy.ts: the optimize-model
@@ -179,6 +181,19 @@ export function policyForBenchmarkScope(scope: BenchmarkScope): {
     case "optimize-model": return { workloadSweep: "baseline", fullSpeedCurve: true, optimizeModel: true, compareModels: false };
     case "compare-models": return { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: true };
     default: return { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: false };
+  }
+}
+
+export function limitedPlacementTargetPolicyForScope(scope: BenchmarkScope): LimitedPlacementTargetPolicy {
+  return scope === "optimize-model" ? "fastest-with-slower-retry" : "off";
+}
+
+export function limitedPlacementTargetPolicyLabel(policy: LimitedPlacementTargetPolicy): string {
+  switch (policy) {
+    case "fastest": return "only the fastest";
+    case "fastest-with-slower-retry": return "fastest, retry slower on failure";
+    case "all": return "all limited configurations";
+    default: return "off";
   }
 }
 
@@ -512,6 +527,7 @@ export interface AllArgsOpts {
   workloadSweep: WorkloadSweep;
   fullSpeedCurve?: boolean;
   benchmarkScope?: BenchmarkScope;
+  limitedPlacementTargetPolicy?: LimitedPlacementTargetPolicy;
   optimizeTarget?: GuidedOptimizeTarget | null;
 }
 
@@ -582,6 +598,10 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
     parts.push(`-WorkloadSweep ${o.workloadSweep}`);
   }
   if (o.fullSpeedCurve) { args.push("-FullSpeedCurve"); parts.push("-FullSpeedCurve"); }
+  if (o.limitedPlacementTargetPolicy) {
+    args.push("-LimitedPlacementTargets", o.limitedPlacementTargetPolicy);
+    parts.push(`-LimitedPlacementTargets ${o.limitedPlacementTargetPolicy}`);
+  }
   if (targetedScope) {
     const target = o.optimizeTarget;
     if (!target) throw new Error(`${o.benchmarkScope} requires an explicit target`);
@@ -661,6 +681,7 @@ export interface GuidedRunSession {
   customCtxSizes?: number[] | null;
   workloadSweep?: WorkloadSweep;
   benchmarkScope?: BenchmarkScope;
+  limitedPlacementTargetPolicy?: LimitedPlacementTargetPolicy;
   recommendationCategory?: RecommendationCategory | null;
   evalFloorProfile?: EvalFloorProfile;
   contextFloorSelection?: ContextFloorSelection;

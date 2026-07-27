@@ -9,8 +9,10 @@ import { runBenchCampaign } from "../dist/engine/bench/benchCampaign.js";
 function row(id, extra = {}) { return { id, run_config_id: id, workload_id: "baseline", model_path: "model.gguf", mmproj_path: null, model: "model", variant: "q4", series: "model", sweep: "moe-cpu", level: "low", reasoning_mode: null, template_note: null, model_size_bytes: null, gguf_context_length: 8192, gguf_architecture: null, gguf_total_parameter_count: null, gguf_total_parameter_count_source: null, gguf_active_parameter_count: null, gguf_active_parameter_count_source: null, workload_kind: "baseline", row_role: "candidate", prefill_target_tokens: 0, kv_fill_target_tokens: 0, label: id, extra_args: "--n-cpu-moe 6 --ctx-size 8192 --cache-type-k q8_0 --cache-type-v q8_0", ...extra }; }
 function fixture(plan) { const root = mkdtempSync(join(tmpdir(), "calibr-campaign-")); return { root, payload: { plan, cfg: { planning: { speed_sweep: { descending_points_to_stop: 2 } } }, runs: 1, session: { llama_server_version: "test" }, resultsDir: join(root, "results"), logsDir: join(root, "logs"), eventFile: join(root, "events.log") } }; }
 
-test("20/19/18 MoE stops the fourth row and persists only executed rows", async (t) => {
-  const { root, payload } = fixture([row("a"), row("b"), row("c"), row("d")]); t.after(() => rmSync(root, { recursive: true, force: true }));
+test("20/19/18 dense offload stops the fourth row and persists only executed rows", async (t) => {
+  const plan = [row("a"), row("b"), row("c"), row("d")]
+    .map((item) => ({ ...item, sweep: "offload" }));
+  const { root, payload } = fixture(plan); t.after(() => rmSync(root, { recursive: true, force: true }));
   const values = [20, 19, 18]; let calls = 0;
   const out = await runBenchCampaign(payload, { fileExists: () => true, coordinator: async ({ item }) => ({ ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: values[calls++] } }) });
   assert.equal(out.ok, true); assert.equal(out.aborted, false);
@@ -19,7 +21,9 @@ test("20/19/18 MoE stops the fourth row and persists only executed rows", async 
 });
 
 test("cached rows participate in campaign decisions", async (t) => {
-  const { root, payload } = fixture([row("a"), row("b"), row("c"), row("d")]); t.after(() => rmSync(root, { recursive: true, force: true }));
+  const plan = [row("a"), row("b"), row("c"), row("d")]
+    .map((item) => ({ ...item, sweep: "offload" }));
+  const { root, payload } = fixture(plan); t.after(() => rmSync(root, { recursive: true, force: true }));
   let calls = 0;
   const first = await runBenchCampaign({ ...payload, plan: [row("a")] }, { fileExists: () => true, coordinator: async ({ item }) => ({ ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: 20, runs: [{}] } }) });
   assert.equal(first.counts.ok, 1);
@@ -87,6 +91,61 @@ test("exact rerun executes one selected row without eligibility skips or rescue 
   assert.equal(out.outcomes.length, 1);
   assert.equal(out.outcomes[0].status, "run");
   assert.equal(out.outcomes[0].item.id, "rescue");
+  assert.equal(out.counts.skip, 0);
+});
+
+test("an inherited optimize baseline can trigger and complete its same-placement Q4 rescue", async (t) => {
+  const primary = row("primary-kv", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "primary-config",
+    workload_kind: "kv-fill",
+    workload_id: "kv-fill:4096",
+  });
+  const rescueBaseline = row("rescue-baseline", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "rescue-config",
+    conditional_kind: "kv_rescue",
+    conditional_source_id: "primary-baseline",
+  });
+  const rescuePrefill = row("rescue-prefill", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "rescue-config",
+    workload_kind: "prefill",
+    workload_id: "prefill:4096",
+    conditional_kind: "kv_rescue",
+    conditional_source_id: "primary-baseline",
+  });
+  const { root, payload } = fixture([primary, rescueBaseline, rescuePrefill]);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const seen = [];
+  const out = await runBenchCampaign({
+    ...payload,
+    initialBaselineReadyRunConfigIds: ["primary-config"],
+    initialPrimarySourceByRunConfig: { "primary-config": "primary-baseline" },
+  }, {
+    fileExists: () => true,
+    coordinator: async ({ item }) => {
+      seen.push(item.id);
+      if (item.id === "primary-kv") {
+        return {
+          ok: false,
+          runs: [],
+          result: {
+            ok: false,
+            id: item.id,
+            failure: {
+              cause: "cuda_kv_cache_oom",
+              action: "reduce_kv_cache_or_context",
+              evidence: "primary KV did not fit",
+            },
+          },
+        };
+      }
+      return { ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: 10 } };
+    },
+  });
+  assert.equal(out.ok, true);
+  assert.deepEqual(seen, ["primary-kv", "rescue-baseline", "rescue-prefill"]);
   assert.equal(out.counts.skip, 0);
 });
 

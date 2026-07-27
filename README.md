@@ -129,7 +129,7 @@ or `lowest-memory-usable-chat`.
 - **best-balanced-config:** experimental and conservative; after normal target
   eligibility, keeps the Pareto frontier that maximizes target eval throughput
   while minimizing target preparation time, attributable VRAM, system RAM, and
-  the absolute shared-allocation class. It uses no weighted score, percentage
+  the fixed-threshold shared-growth class. It uses no weighted score, percentage
   tolerance, or headroom veto. One non-dominated config is the winner; multiple
   alternatives return `no-winner / ambiguous_balanced_tradeoff` and no
   launcher.
@@ -186,9 +186,10 @@ selectable usability profiles are `crawl` (>0 eval tokens/s), `slow` (>=3),
 Guided Run sessions preselect `chat` and record it explicitly. The policy
 contract also requires context, parallelism, required target workloads, and
 provenance. The `optimize-model` Guided Run
-captures those values explicitly and measures the selected target for every
-planned run config. Missing target rows or required balanced axes return `no-winner`
-rather than promoting a baseline-only result.
+captures those values explicitly, measures the allocation curve as baselines,
+and promotes complete target bundles under its recorded policy. Missing target
+rows or required balanced axes return `no-winner` rather than promoting a
+baseline-only result.
 
 For `optimize-model` and `compare-models`, target setup starts on
 `Recommended`. The user chooses context capacity; calibr sets a `kv-fill`
@@ -208,12 +209,17 @@ tokens; otherwise Recommended has no valid validation depth and the run cannot
 start.
 
 `optimize-model` resolves exactly one model path/variant and one target:
-context, parallelism, `prefill` or `kv-fill`, target tokens, minimum observed
-tokens, and primary KV profile. For `R` run configs it plans exactly `2R`
-primary rows: one baseline and one selected-target row for each run config. It
-disables adaptive run-config pruning, forces a fresh run, and requires full
-telemetry. Session, build, row identity, and a fingerprint of the target
-contract are checked before recommendation input is reconstructed.
+context, parallelism, a ranking workload (`prefill` or `kv-fill`), target
+tokens, minimum observed tokens, and primary KV profile. It first measures the
+complete allocation curve as baselines, then runs an atomic prefill/KV-fill
+bundle at every successful positive-eval non-limited placement, plus any
+limited placements selected by the chosen policy. Context, allocation, and
+runtime settings never change inside that bundle: the already-measured
+baseline/context row, prefill row, and KV-fill row all describe one exact run
+config. The selected kind remains the ranking workload, but both workloads are
+required coverage. It disables adaptive run-config pruning, forces a fresh run,
+and requires full telemetry. Session, build, row identity, and a fingerprint of
+the target contract are checked before recommendation input is reconstructed.
 The model selector shows each catalog variant separately; for local folders it
 selects the exact GGUF file rather than an ambiguous model name.
 The exact-model picker shows the filename, GGUF topology (`MoE`, `dense`, or
@@ -266,13 +272,31 @@ and interpretation limits.
   across every structurally eligible run config. `exhaustive` also disables the
   adaptive early stop for the baseline GPU/CPU allocation curve. It preserves
   that complete baseline curve but does not apply a target workload to every
-  run config. `optimize-model` selects one exact model and runs one baseline plus
-  the selected target for every planned run config needed
-  by the winner policy. `compare-models` runs a target-aligned initial baseline
+  run config. `optimize-model` selects one exact model, measures every planned
+  placement as a baseline, then applies target bundles only to promoted
+  placements. `compare-models` runs a target-aligned initial baseline
   sweep across the selected model scope, keeps every model with at least one
   candidate above the eval floor, then deeply validates every
   survivor. It is substantially deeper than baseline but avoids a full matrix
   over every context, KV profile, workload, and run config.
+- **Limited-placement targets:** choose whether `optimize-model` target
+  promotion, including the deep stage of `compare-models`, and MoE diagnostic
+  expansion in `exhaustive` also test limited configurations: `off`,
+  `fastest`, `fastest-with-slower-retry`, or `all`. `off` is the default for
+  `exhaustive` and `compare-models`; `optimize-model` defaults to
+  `fastest-with-slower-retry`. A placement is not affirmatively non-limited
+  when the shared counter is missing, shared growth reaches the configured
+  floor, or its existing confidence is already limited. Conditional Q4 rescue
+  rows also remain limited. The default 500 MiB shared-growth floor is a
+  confidence gate for this choice, not proof of OOM, paging, spill, or an
+  unsafe run. `fastest` tests at most one limited placement and only when it
+  strictly outperforms the best non-limited baseline. Retry tests one
+  progressively slower limited placement only after the previous exact-config
+  target bundle fails, and stops at that same speed boundary. If no successful
+  positive-eval non-limited baseline exists, `fastest` tests the fastest
+  limited placement and retry may walk all successful positive-eval limited
+  placements. `all` includes every such limited placement, even one slower
+  than a non-limited baseline.
 - **Recommendation category:** `fastest-usable-eval`, experimental
   `right-sized`, experimental `best-balanced-config`, or the
   `best-balanced-model` category selected by `compare-models`. New

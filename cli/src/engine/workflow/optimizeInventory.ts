@@ -146,7 +146,11 @@ export async function initializeOptimizeModelInventory(
   if (rows.some((row) => optimizeModelTargetFingerprint(row, options.recommendationCategory, options.evalFloorProfile) !== fingerprint)) {
     throw new OptimizeInventoryError("optimize-model plan rows do not share one canonical target policy");
   }
-  const expectedTargetId = targetWorkloadId(rows[0]!);
+  const rankingTargetId = targetWorkloadId(rows[0]!);
+  const requiredTargetIds = [
+    `prefill:${integer(rows[0]!.target_tokens)}`,
+    `kv-fill:${integer(rows[0]!.target_tokens)}`,
+  ];
   const byRunConfig = new Map<string, BenchItem[]>();
   for (const row of rows) {
     const key = text(row.run_config_id);
@@ -156,8 +160,9 @@ export async function initializeOptimizeModelInventory(
   }
   for (const [runConfigId, group] of byRunConfig) {
     const workloadIds = new Set(group.map((row) => text(row.workload_id)));
-    if (group.length !== 2 || workloadIds.size !== 2 || !workloadIds.has("baseline") || !workloadIds.has(expectedTargetId)) {
-      throw new OptimizeInventoryError(`optimize-model placement '${runConfigId}' must contain exactly one baseline and one target workload`);
+    if (group.length !== 3 || workloadIds.size !== 3 || !workloadIds.has("baseline")
+      || requiredTargetIds.some((workloadId) => !workloadIds.has(workloadId))) {
+      throw new OptimizeInventoryError(`optimize-model placement '${runConfigId}' must contain exactly one baseline, prefill target, and KV-fill target workload`);
     }
   }
   const resolvedFloor = resolveContextFloor(options.config, options.contextFloorPreset, options.contextFloorTokens ?? null);
@@ -173,15 +178,15 @@ export async function initializeOptimizeModelInventory(
     contextProvenance: text(first.target_context_provenance),
     parallelism: integer(first.target_parallelism),
     parallelismProvenance: text(first.target_parallelism_provenance),
-    requiredWorkloads: [{
-      id: expectedTargetId,
-      kind: text(first.target_workload_kind) as "prefill" | "kv-fill",
+    requiredWorkloads: (["prefill", "kv-fill"] as const).map((kind) => ({
+      id: `${kind}:${integer(first.target_tokens)}`,
+      kind,
       targetTokens: integer(first.target_tokens),
       provenance: text(first.target_tokens_provenance),
       minimumObservedTokens: integer(first.target_minimum_observed_tokens),
       minimumObservedTokensProvenance: text(first.target_minimum_observed_tokens_provenance),
-    }],
-    rankingWorkloadId: expectedTargetId,
+    })),
+    rankingWorkloadId: rankingTargetId,
     resourceConstraints: [],
     contextFloorTokens: resolvedFloor?.tokens ?? null,
     contextFloorProvenance: resolvedFloor?.provenance ?? null,
@@ -274,6 +279,14 @@ export async function getOptimizeModelGuidedWinnerPolicyInput(
     groups.set(entry.run_config_id, group);
   }
   for (const [runConfigId, entries] of groups) {
+    const targetEntries = entries.filter((entry) => entry.workload_id !== "baseline");
+    // The complete baseline curve remains in the inventory, but placements
+    // deliberately not promoted by the limited-placement policy are not
+    // winner candidates. Their target rows are explicitly not applicable.
+    if (targetEntries.length > 0
+      && targetEntries.every((entry) => entry.status === "not-applicable")) {
+      continue;
+    }
     const active = entries.filter((entry) => entry.status !== "not-applicable");
     if (!active.length) continue;
     const resultByWorkload = new Map<string, WinnerPolicyResult>();

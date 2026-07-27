@@ -14,6 +14,7 @@ import { CampaignResultStore, type StoredBenchResult } from "../bench/campaignSt
 import { inspectLlamaServer } from "../bench/llamaCompatibility.js";
 import { stopActiveBenchServers } from "../bench/benchCoordinator.js";
 import { appendLegacyMoeWorkloadDiagnostics } from "../bench/moeDiagnostics.js";
+import { selectLimitedPlacementTargets } from "../bench/limitedPlacementTargets.js";
 import { stopActiveLoadProbeServers } from "../planning/offloadProbe.js";
 import { setupLlamaServer } from "../setup/llamaSetup.js";
 import { hydrateHardwareConfig } from "../setup/hardwareDetection.js";
@@ -205,6 +206,7 @@ function plannerOptions(options: GuidedWorkflowOptions): PlanOptions {
     preset: options.preset ?? undefined,
     optimizeTarget: options.benchmarkScope === "optimize-model" ? target : undefined,
     compareTarget: options.benchmarkScope === "compare-models" ? target : undefined,
+    limitedPlacementTargetPolicy: options.limitedPlacementTargets,
   } as PlanOptions;
 }
 
@@ -336,8 +338,85 @@ function outputFromCampaign(campaign: BenchCampaignOutput): WorkflowExecution {
     ok: campaign.ok,
     aborted: campaign.aborted,
     resultCount: campaign.outcomes.filter((outcome) => outcome.status === "run" || outcome.status === "cached").length,
+    requiredRowsSucceeded: campaign.outcomes.length > 0 && campaign.outcomes.every((outcome) => (
+      (outcome.status === "run" || outcome.status === "cached")
+      && targetOutcomeConfirmed(outcome)
+    )),
     evidence: campaign,
     error: campaign.error,
+  };
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function workloadKind(item: PlanItem): string {
+  return typeof item.workload_kind === "string" && item.workload_kind
+    ? item.workload_kind : "baseline";
+}
+
+function targetOutcomeConfirmed(outcome: BenchCampaignOutput["outcomes"][number]): boolean {
+  if (outcome.result?.ok !== true) return false;
+  const minimum = finiteNumber(outcome.item.target_minimum_observed_tokens);
+  if (minimum === null || minimum <= 0) return true;
+  const kind = workloadKind(outcome.item);
+  const observed = kind === "prefill"
+    ? finiteNumber(outcome.result.workload_prompt_tokens)
+    : kind === "kv-fill"
+      ? finiteNumber(outcome.result.kv_fill_cached_tokens)
+      : null;
+  return observed !== null && observed >= minimum;
+}
+
+/** A valid retry result must contain a complete same-run-config target pair. */
+function targetBundleSucceeded(campaign: BenchCampaignOutput): boolean {
+  const byRunConfig = new Map<string, BenchCampaignOutput["outcomes"]>();
+  for (const outcome of campaign.outcomes) {
+    if (workloadKind(outcome.item) === "baseline") continue;
+    const rows = byRunConfig.get(outcome.item.run_config_id) ?? [];
+    rows.push(outcome);
+    byRunConfig.set(outcome.item.run_config_id, rows);
+  }
+  return [...byRunConfig.values()].some((outcomes) => (
+    ["prefill", "kv-fill"].every((kind) => outcomes.some((outcome) => (
+      workloadKind(outcome.item) === kind && targetOutcomeConfirmed(outcome)
+    )))
+  ));
+}
+
+function sharedConfirmMib(cfg: Record<string, unknown>): number {
+  const configured = finiteNumber(asRecord(cfg.wddm_detection).shared_delta_confirm_mib);
+  return configured !== null && configured >= 0 ? configured : 500;
+}
+
+/** A missing shared counter is not affirmative evidence of a safe placement. */
+function isLimitedPlacement(item: PlanItem, result: StoredBenchResult, confirmMib: number): boolean {
+  const shared = finiteNumber(result.shared_peak_mib);
+  return shared === null
+    || shared >= confirmMib
+    || item.conditional_kind === "kv_rescue"
+    || result.conditional_kind === "kv_rescue"
+    || result.measurement_confidence === "limited";
+}
+
+function mergeCampaigns(campaigns: readonly BenchCampaignOutput[]): BenchCampaignOutput {
+  const outcomes = campaigns.flatMap((campaign) => campaign.outcomes);
+  const finalItems = campaigns.flatMap((campaign) => campaign.finalItems);
+  const failures = campaigns.flatMap((campaign) => campaign.failures);
+  return {
+    ok: campaigns.every((campaign) => campaign.ok),
+    aborted: campaigns.some((campaign) => campaign.aborted),
+    error: campaigns.find((campaign) => campaign.error)?.error,
+    outcomes,
+    finalItems,
+    failures,
+    counts: outcomes.reduce((counts, outcome) => ({
+      total: counts.total + 1,
+      ok: counts.ok + ((outcome.status === "run" || outcome.status === "cached") && outcome.result?.ok === true ? 1 : 0),
+      fail: counts.fail + ((outcome.status === "run" || outcome.status === "cached" || outcome.status === "missing") && outcome.result?.ok !== true ? 1 : 0),
+      skip: counts.skip + (outcome.status === "skip" ? 1 : 0),
+    }), { total: 0, ok: 0, fail: 0, skip: 0 }),
   };
 }
 
@@ -345,6 +424,7 @@ function outputFromCampaign(campaign: BenchCampaignOutput): WorkflowExecution {
 export function createGuidedWorkflowHost(options: GuidedWorkflowHostOptions = {}): GuidedWorkflowDeps {
   const hostPaths = paths(options.paths);
   const effects = options.effects ?? {};
+  const campaignPhaseBySession = new Map<string, number>();
   const modelsCatalog = (): CatalogEntry[] => effects.modelsCatalog?.() ?? readModelCatalog() as CatalogEntry[];
   const presets = (): Record<string, Preset> => effects.presets?.() ?? readPresetCatalog() as Record<string, Preset>;
   const catalog = effects.catalog ?? createNodeCatalogGuidedRunAdapter({
@@ -456,6 +536,13 @@ export function createGuidedWorkflowHost(options: GuidedWorkflowHostOptions = {}
     },
     async execute(plan, runtime, benchSession, workflowOptions, signal): Promise<WorkflowExecution> {
       const items = plan as unknown as PlanItem[];
+      const targetSharedConfirm = sharedConfirmMib(runtime.cfg);
+      if (workflowOptions.benchmarkScope === "optimize-model") {
+        for (const item of items) {
+          item.limited_placement_target_policy = workflowOptions.limitedPlacementTargets;
+          item.target_shared_threshold_mib = targetSharedConfirm;
+        }
+      }
       let targetFingerprint: string | null = null;
       if (workflowOptions.benchmarkScope === "optimize-model") {
         if (!workflowOptions.recommendationCategory || !workflowOptions.evalFloorProfile) throw new GuidedWorkflowHostError("optimize-model requires recommendation category and eval floor profile");
@@ -468,43 +555,250 @@ export function createGuidedWorkflowHost(options: GuidedWorkflowHostOptions = {}
         });
         targetFingerprint = inventory.target_fingerprint;
       }
-      const eventFile = eventFileFor(benchSession, hostPaths.logsDir);
-      const tail = startEventTail(eventFile, effects.emitRawLine);
-      try {
-        const capabilities = inspectLlamaServer(runtime.llamaServer);
-        const campaign = effects.executeCampaign
-          ? await effects.executeCampaign(items, runtime, benchSession, workflowOptions, signal)
-          : await runBenchCampaign({
-          plan: items as unknown as import("../bench/campaignCore.js").CampaignItem[], cfg: runtime.cfg as unknown as import("../results/resultCore.js").BenchConfig, runs: configuredRuns(runtime.cfg, workflowOptions.runs),
-          session: benchSession, resultsDir: hostPaths.resultsDir, logsDir: hostPaths.logsDir, eventFile,
-          force: workflowOptions.force, minimalPolling: workflowOptions.minimalPolling,
-          fullSpeedCurve: workflowOptions.fullSpeedCurve,
-          supportsQ40Kv: capabilities.cacheTypesK.includes("q4_0") && capabilities.cacheTypesV.includes("q4_0"),
-          exactRerun: workflowOptions.command === "rerun",
-          targetFingerprint,
-        }, { abortSignal: signal });
-        if (workflowOptions.benchmarkScope === "optimize-model") {
-          for (const outcome of campaign.outcomes) {
-            const status = outcome.status === "skip" && outcome.item.conditional_kind === "kv_rescue"
-                && outcome.reason === "same-context KV rescue not needed" ? "not-applicable"
-              : outcome.status === "run" || outcome.status === "cached"
-              ? outcome.result?.ok === true ? "observed" : "failed"
-              : "skipped";
-            await setOptimizeModelInventoryStatus(hostPaths.inventoryPath, outcome.item.id, status,
-              outcome.reason ?? String(outcome.result?.error ?? ""));
+      const capabilities = inspectLlamaServer(runtime.llamaServer);
+      const executePhase = async (
+        phaseItems: PlanItem[],
+        force: boolean,
+        inherited: {
+          baselineRunConfigIds?: readonly string[];
+          conditionalSourceIds?: readonly string[];
+          primarySourceByRunConfig?: Readonly<Record<string, string>>;
+        } = {},
+      ): Promise<BenchCampaignOutput> => {
+        if (effects.executeCampaign) {
+          return effects.executeCampaign(phaseItems, runtime, benchSession, workflowOptions, signal);
+        }
+        const phase = campaignPhaseBySession.get(benchSession.bench_session_id) ?? 0;
+        campaignPhaseBySession.set(benchSession.bench_session_id, phase + 1);
+        const eventFile = eventFileFor(benchSession, hostPaths.logsDir).replace(/\.log$/, `-${phase}.log`);
+        const tail = startEventTail(eventFile, effects.emitRawLine);
+        try {
+          return await runBenchCampaign({
+            plan: phaseItems as unknown as import("../bench/campaignCore.js").CampaignItem[], cfg: runtime.cfg as unknown as import("../results/resultCore.js").BenchConfig, runs: configuredRuns(runtime.cfg, workflowOptions.runs),
+            session: benchSession, resultsDir: hostPaths.resultsDir, logsDir: hostPaths.logsDir, eventFile,
+            force, minimalPolling: workflowOptions.minimalPolling,
+            fullSpeedCurve: workflowOptions.fullSpeedCurve,
+            supportsQ40Kv: capabilities.cacheTypesK.includes("q4_0") && capabilities.cacheTypesV.includes("q4_0"),
+            exactRerun: workflowOptions.command === "rerun",
+            targetFingerprint,
+            initialBaselineReadyRunConfigIds: inherited.baselineRunConfigIds,
+            initialConditionalSourceIds: inherited.conditionalSourceIds,
+            initialPrimarySourceByRunConfig: inherited.primarySourceByRunConfig,
+          }, { abortSignal: signal });
+        } finally {
+          await tail.flush();
+          tail.stop();
+        }
+      };
+      const recordInventory = async (campaign: BenchCampaignOutput): Promise<void> => {
+        if (workflowOptions.benchmarkScope !== "optimize-model") return;
+        for (const outcome of campaign.outcomes) {
+          const status = outcome.status === "skip" && outcome.item.conditional_kind === "kv_rescue"
+              && outcome.reason === "same-context KV rescue not needed" ? "not-applicable"
+            : outcome.status === "run" || outcome.status === "cached"
+            ? outcome.result?.ok === true ? "observed" : "failed"
+            : "skipped";
+          await setOptimizeModelInventoryStatus(hostPaths.inventoryPath, outcome.item.id, status,
+            outcome.reason ?? String(outcome.result?.error ?? ""));
+        }
+      };
+
+      if (workflowOptions.benchmarkScope !== "optimize-model") {
+        const campaign = await executePhase(items, workflowOptions.force);
+        await recordInventory(campaign);
+        return outputFromCampaign(campaign);
+      }
+
+      // Inventory deliberately describes the complete static curve before any
+      // selection.  Target rows that are not selected below remain visible as
+      // skipped coverage rather than disappearing from the artifact.
+      const baselineItems = items.filter((item) => workloadKind(item) === "baseline");
+      const baselineCampaign = await executePhase(baselineItems, workflowOptions.force);
+      await recordInventory(baselineCampaign);
+      if (baselineCampaign.aborted || !baselineCampaign.ok) return outputFromCampaign(baselineCampaign);
+
+      const baselineResults = new Map(
+        baselineCampaign.outcomes
+          .filter((outcome) => outcome.result)
+          .map((outcome) => [outcome.item.id, outcome.result!] as const),
+      );
+      const baselines = baselineItems.map((item, originalOrder) => {
+        const result = baselineResults.get(item.id);
+        return {
+          id: item.id,
+          ok: result?.ok === true,
+          eval_tps: finiteNumber(result?.eval_tps),
+          prompt_tps: finiteNumber(result?.prompt_tps),
+          limited: result ? isLimitedPlacement(item, result, targetSharedConfirm) : true,
+          originalOrder,
+        };
+      });
+      const bestSafeEval = baselines
+        .filter((baseline) => baseline.ok === true && !baseline.limited && (baseline.eval_tps ?? 0) > 0)
+        .reduce<number | null>((best, baseline) => Math.max(best ?? 0, baseline.eval_tps ?? 0), null);
+      const limited = selectLimitedPlacementTargets({
+        placements: baselines,
+        policy: workflowOptions.limitedPlacementTargets,
+        bestSafeEval,
+      });
+      const safeIds = new Set(baselines
+        .filter((baseline) => baseline.ok === true && !baseline.limited && (baseline.eval_tps ?? 0) > 0)
+        .map((baseline) => baseline.id));
+      const limitedIds = new Set(limited.selected.map((baseline) => baseline.id));
+      const selectedBaselineIds = new Set([...safeIds, ...limitedIds]);
+      const exclusionById = new Map(limited.excluded.map((entry) => [entry.id, entry.reason]));
+      const baselineByRunConfig = new Map(baselineItems.map((item) => [item.run_config_id, item.id]));
+      for (const item of items.filter((row) => workloadKind(row) !== "baseline")) {
+        const baselineId = baselineByRunConfig.get(item.run_config_id);
+        if (baselineId && selectedBaselineIds.has(baselineId)) continue;
+        const reason = baselineId
+          ? exclusionById.get(baselineId) ?? "baseline_not_successful"
+          : "placement baseline was not available for target execution";
+        await setOptimizeModelInventoryStatus(hostPaths.inventoryPath, item.id, "not-applicable", reason);
+      }
+
+      const applyTargetSelection = (
+        item: PlanItem,
+        selectionKind: NonNullable<PlanItem["target_selection_kind"]>,
+        selectionRank: number,
+        selectionSourceId: string,
+      ): void => {
+        item.limited_placement_target_policy = workflowOptions.limitedPlacementTargets;
+        item.target_selection_kind = selectionKind;
+        item.target_selection_rank = selectionRank;
+        item.target_selection_source_id = selectionSourceId;
+        item.target_shared_threshold_mib = targetSharedConfirm;
+      };
+      const stampSelectedBaseline = async (
+        baselineId: string,
+        selectionKind: NonNullable<PlanItem["target_selection_kind"]>,
+        selectionRank: number,
+      ): Promise<void> => {
+        const outcome = baselineCampaign.outcomes.find((candidate) => candidate.item.id === baselineId);
+        if (!outcome?.result) return;
+        applyTargetSelection(outcome.item, selectionKind, selectionRank, baselineId);
+        Object.assign(outcome.result, {
+          limited_placement_target_policy: workflowOptions.limitedPlacementTargets,
+          target_selection_kind: selectionKind,
+          target_selection_rank: selectionRank,
+          target_selection_source_id: baselineId,
+          target_shared_threshold_mib: targetSharedConfirm,
+        });
+        // The baseline was already written by phase one. Persist the
+        // selection metadata without measuring it again.
+        if (!effects.executeCampaign && (outcome.status === "run" || outcome.status === "cached")) {
+          await new CampaignResultStore(hostPaths.resultsDir).write(baselineId, outcome.result);
+        }
+      };
+      const bundleFor = (
+        baselineId: string,
+        selectionKind: NonNullable<PlanItem["target_selection_kind"]>,
+        selectionRank: number,
+      ): {
+        rows: PlanItem[];
+        runConfigId: string;
+        conditionalSourceIds: string[];
+        primarySourceByRunConfig: Record<string, string>;
+      } => {
+        const baseline = baselineItems.find((item) => item.id === baselineId);
+        if (!baseline) {
+          return {
+            rows: [],
+            runConfigId: "",
+            conditionalSourceIds: [],
+            primarySourceByRunConfig: {},
+          };
+        }
+        const primaryTargets = items.filter((item) => (
+          item.run_config_id === baseline.run_config_id && workloadKind(item) !== "baseline"
+        ));
+        // Preserve the existing conditional KV-rescue contract without
+        // re-running the selected primary baseline. A capacity failure in a
+        // primary target activates the matching Q4 baseline + target bundle.
+        const rescueRows = baseline.conditional_kind
+          ? []
+          : items.filter((item) => item.conditional_source_id === baseline.id);
+        const rows = [...primaryTargets, ...rescueRows];
+        for (const item of rows) {
+          applyTargetSelection(item, selectionKind, selectionRank, baseline.id);
+        }
+        return {
+          rows,
+          runConfigId: baseline.run_config_id,
+          conditionalSourceIds: baseline.conditional_source_id ? [baseline.conditional_source_id] : [],
+          primarySourceByRunConfig: baseline.conditional_kind
+            ? {}
+            : { [baseline.run_config_id]: baseline.id },
+        };
+      };
+      const campaigns: BenchCampaignOutput[] = [baselineCampaign];
+      let safeRank = 0;
+      for (const baselineId of safeIds) {
+        const selectionRank = ++safeRank;
+        await stampSelectedBaseline(baselineId, "safe-placement", selectionRank);
+        const bundle = bundleFor(baselineId, "safe-placement", selectionRank);
+        const campaign = await executePhase(bundle.rows, false, {
+          baselineRunConfigIds: [bundle.runConfigId],
+          conditionalSourceIds: bundle.conditionalSourceIds,
+          primarySourceByRunConfig: bundle.primarySourceByRunConfig,
+        });
+        campaigns.push(campaign);
+        await recordInventory(campaign);
+        if (campaign.aborted || !campaign.ok) return outputFromCampaign(mergeCampaigns(campaigns));
+      }
+      const limitedSelectionKind: NonNullable<PlanItem["target_selection_kind"]> =
+        workflowOptions.limitedPlacementTargets === "fastest"
+          ? "limited-fastest"
+          : workflowOptions.limitedPlacementTargets === "all"
+            ? "limited-all"
+            : "limited-retry";
+      const attemptedLimitedIds = new Set<string>();
+      for (const [index, baseline] of limited.selected.entries()) {
+        attemptedLimitedIds.add(baseline.id);
+        const selectionKind = limitedSelectionKind;
+        await stampSelectedBaseline(baseline.id, selectionKind, index + 1);
+        const bundle = bundleFor(baseline.id, selectionKind, index + 1);
+        const campaign = await executePhase(bundle.rows, false, {
+          baselineRunConfigIds: [bundle.runConfigId],
+          conditionalSourceIds: bundle.conditionalSourceIds,
+          primarySourceByRunConfig: bundle.primarySourceByRunConfig,
+        });
+        campaigns.push(campaign);
+        await recordInventory(campaign);
+        if (campaign.aborted || !campaign.ok) return outputFromCampaign(mergeCampaigns(campaigns));
+        const completed = targetBundleSucceeded(campaign);
+        if (workflowOptions.limitedPlacementTargets === "fastest-with-slower-retry" && completed) break;
+      }
+      if (workflowOptions.limitedPlacementTargets === "fastest-with-slower-retry") {
+        for (const [index, baseline] of limited.selected.entries()) {
+          if (attemptedLimitedIds.has(baseline.id)) continue;
+          await stampSelectedBaseline(baseline.id, limitedSelectionKind, index + 1);
+          const bundle = bundleFor(baseline.id, limitedSelectionKind, index + 1);
+          for (const item of bundle.rows) {
+            await setOptimizeModelInventoryStatus(
+              hostPaths.inventoryPath,
+              item.id,
+              "not-applicable",
+              "slower limited retry was not needed after a complete faster target bundle",
+            );
           }
         }
-        return outputFromCampaign(campaign);
-      } finally {
-        await tail.flush();
-        tail.stop();
       }
+      return outputFromCampaign(mergeCampaigns(campaigns));
     },
     async selectDiagnostics(plan, execution, runtime, workflowOptions) {
       const campaign = execution.evidence as BenchCampaignOutput | undefined;
-      const results = campaign?.outcomes.flatMap((outcome) => outcome.result ? [outcome.result as { id: string; ok?: boolean; eval_tps?: number; prompt_tps?: number }] : []) ?? [];
+      const results = campaign?.outcomes.flatMap((outcome) => outcome.result ? [outcome.result as {
+        id: string;
+        ok?: boolean;
+        eval_tps?: number;
+        prompt_tps?: number;
+        shared_peak_mib?: number | null;
+        measurement_confidence?: string | null;
+      }] : []) ?? [];
       return appendLegacyMoeWorkloadDiagnostics({ plan: plan as unknown as PlanItem[], results, config: runtime.cfg as PlanConfig,
-        workloadSweep: workflowOptions.workloadSweep, benchmarkScope: workflowOptions.benchmarkScope }).appended as unknown as WorkflowPlanRow[];
+        workloadSweep: workflowOptions.workloadSweep, benchmarkScope: workflowOptions.benchmarkScope,
+        limitedPlacementTargets: workflowOptions.limitedPlacementTargets }).appended as unknown as WorkflowPlanRow[];
     },
     hasSessionResults: (benchSession) => effects.hasSessionResults?.(benchSession) ?? hasSessionResults(hostPaths.resultsDir, benchSession),
     async publish(runtime, benchSession, workflowOptions) {

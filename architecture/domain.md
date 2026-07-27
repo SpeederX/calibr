@@ -62,7 +62,8 @@ Guided-run depth policy. `baseline` measures the fast baseline path but does not
 auto-promote a recommendation. `load-curves` adds prefill/KV-fill diagnostic
 profiles. `exhaustive` also keeps the full baseline speed curve instead of
 adaptive early-stop. `optimize-model` resolves one exact model path/variant and
-measures the selected target for every planned run config. `compare-models`
+measures the complete target bundle only for placements promoted after their
+baseline evidence is known. `compare-models`
 first screens multiple exact model paths with target-aligned baseline rows,
 then deeply validates every model that passes the selected eval floor and
 compares the resulting frontiers inside capability classes. This is separate
@@ -100,15 +101,51 @@ window, while validation depth is the prefix calibr attempts to build and reuse.
 The observed cached-token count must still meet the target contract's explicit
 minimum before the workload is confirmed.
 
+### Limited-placement target policy
+
+The explicit control for whether target workloads also run on a limited
+placement. Its values are `off`, `fastest`,
+`fastest-with-slower-retry`, and `all`. `off` promotes no limited placement.
+`fastest` promotes at most the fastest successful positive-eval limited
+placement, and only when it is strictly faster than the best successful
+positive-eval non-limited anchor. `fastest-with-slower-retry` starts there and
+retries progressively slower limited placements only after a complete
+same-config target bundle fails, stopping at that same speed boundary. When no
+successful positive-eval non-limited anchor exists, `fastest` selects the
+fastest limited placement and the retry chain contains all successful
+positive-eval limited placements. `all` promotes every successful
+positive-eval limited placement, even when slower than a non-limited anchor.
+Retry state is independent per exact model path. The default is `off` for
+`exhaustive` and `compare-models`, and `fastest-with-slower-retry` for
+`optimize-model`. In `exhaustive`, this control applies to MoE diagnostic
+expansion rather than adding generic dense-placement diagnostics.
+
+This is a target-promotion and confidence control, not an OOM or spill
+classifier. A missing shared counter, shared-memory growth at or above the
+configured material floor, or existing limited confidence prevents a placement
+from being affirmatively non-limited for this decision. Conditional Q4 rescue
+also remains limited. None of those conditions alone establishes that the
+placement is unsafe, paged, or failed.
+
 ### Optimize model
 
 The recommendation-complete Guided Run scope for one exact model path/variant
 and one explicit target contract. The contract contains context, parallelism,
 prefill or KV-fill kind, target tokens, minimum observed tokens, primary KV
 profile, recommendation category, eval floor, and provenance. Every run config
-has one baseline and one target workload row: `R` run configs produce `2R`
-primary rows. Execution is fresh, uses full telemetry, and preserves the full
-planned GPU/CPU allocation curve.
+first receives baseline measurement. The complete planned GPU/CPU allocation
+curve remains baseline-complete; the target phase then promotes every successful
+positive-eval non-limited placement, plus any limited placements selected by
+the limited-placement target policy. Each promoted placement retains its
+already-measured baseline/context and receives both prefill and KV-fill at
+identical context, placement, and runtime settings. The user-selected target
+kind remains the ranking workload, but both workloads are required evidence.
+Execution is fresh and uses full telemetry; there is deliberately no fixed
+`2R` or `3R` row-count promise.
+An observed baseline whose target bundle is deliberately not promoted remains
+in the full-curve inventory, while its target rows are `not-applicable` and the
+baseline-only group is omitted from winner reconstruction. Missing work inside
+a promoted bundle is still incomplete coverage.
 
 ### Compare models
 
@@ -142,9 +179,10 @@ full-length streaming request after optional warm-up and KV reset.
 The input load applied to a run config: `baseline`, `prefill`, or `kv-fill`.
 Prefill and KV-fill profiles carry explicit token targets. The profile and its
 targets are part of config identity so cache/resume never mixes different
-loads. A workload row is not itself a launch payload. In `optimize-model`, the
-selected target row is required eligibility and ranking evidence for its linked
-baseline; other load-curve profiles remain diagnostic.
+loads. A workload row is not itself a launch payload. In `optimize-model`, both
+target rows are required eligibility evidence for a promoted baseline; the
+target kind selected in setup is the ranking workload. Other load-curve
+profiles remain diagnostic.
 
 Diagnostic load curves are adaptive to the anchor context: one small micro
 prefill target establishes the short-prompt baseline, then prefill and KV-fill
@@ -286,7 +324,7 @@ order models within one class, and `unknown` cannot produce a model winner.
 
 For `best-balanced-config`, target-eligible candidates form an exact Pareto
 frontier over target eval, target preparation time, attributable VRAM, system
-RAM, and absolute shared-allocation class. There is no weighted score,
+RAM, and the fixed-threshold shared-growth class. There is no weighted score,
 percentage tolerance, or autonomous headroom veto. One frontier member is the
 winner. Multiple non-dominated members are measured alternatives and return
 `no-winner / ambiguous_balanced_tradeoff`, with no launcher. Missing axes or a
@@ -330,9 +368,10 @@ model has a captured deep session.
 
 SHA-256 identity of the canonical `optimize-model` target contract, including
 model path/variant, category, eval floor, context, parallelism, workload,
-minimum observation, primary KV profile, and their provenance. The session
-inventory and every result row carry this value. Recommendation reconstruction
-also matches row IDs, run/workload IDs, model identity, benchmark session, and
+minimum observation, primary KV profile, the limited-placement policy, the
+shared-growth confidence threshold, and their provenance. The session inventory
+and every result row carry this value. Recommendation reconstruction also
+matches row IDs, run/workload IDs, model identity, benchmark session, and
 llama.cpp build so stale or mixed evidence cannot satisfy coverage.
 
 ### Backend

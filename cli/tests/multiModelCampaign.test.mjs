@@ -300,6 +300,7 @@ test("deep stages retain exact model paths and the complete target contract", ()
     evalFloorProfile: "fast-chat",
     runs: 2,
     vramUsageWarningPct: null,
+    limitedPlacementTargetPolicy: "fastest",
   });
   assert.equal(stage.args[stage.args.indexOf("-ModelPath") + 1], "C:\\models\\a.gguf");
   assert.equal(stage.args[stage.args.indexOf("-TargetParallelism") + 1], "1");
@@ -308,6 +309,7 @@ test("deep stages retain exact model paths and the complete target contract", ()
   assert.equal(stage.args[stage.args.indexOf("-RecommendationCategory") + 1], "best-balanced-config");
   assert.ok(stage.args.includes("-FullSpeedCurve"));
   assert.equal(stage.args[stage.args.indexOf("-DownloadRetention") + 1], "keep-all");
+  assert.equal(stage.args[stage.args.indexOf("-LimitedPlacementTargets") + 1], "fastest");
 });
 
 test("deep capture binds the new session to its canonical inventory-backed candidates", () => {

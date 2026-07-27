@@ -67,6 +67,11 @@ function item(overrides = {}) {
     target_primary_kv_profile: "q8_0",
     target_primary_kv_profile_provenance: "guided-run-explicit",
     placement_kv_profile: "q8_0",
+    limited_placement_target_policy: "fastest-with-slower-retry",
+    target_selection_kind: "limited-retry",
+    target_selection_rank: 2,
+    target_selection_source_id: "qwen3.5-9b-q4km__ctx16384_q8_primary",
+    target_shared_threshold_mib: 500,
     target_fingerprint: "preserved-campaign-fingerprint",
     model_path: "C:\\models\\qwen.gguf",
     mmproj_path: null,
@@ -194,6 +199,11 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.target_primary_kv_profile, "q8_0");
   assert.equal(result.target_primary_kv_profile_provenance, "guided-run-explicit");
   assert.equal(result.placement_kv_profile, "q8_0");
+  assert.equal(result.limited_placement_target_policy, "fastest-with-slower-retry");
+  assert.equal(result.target_selection_kind, "limited-retry");
+  assert.equal(result.target_selection_rank, 2);
+  assert.equal(result.target_selection_source_id, "qwen3.5-9b-q4km__ctx16384_q8_primary");
+  assert.equal(result.target_shared_threshold_mib, 500);
   assert.equal(result.target_fingerprint, "preserved-campaign-fingerprint");
   assert.equal(result.metric_schema_version, 13);
   assert.equal(result.planning_mode, "adaptive-offload");
@@ -240,9 +250,13 @@ test("aggregateBenchResult preserves vanilla control provenance", () => {
   assert.equal(result.extra_args, "");
 });
 
-test("optimizeModelTargetFingerprint mirrors the PowerShell canonical target contract", () => {
+test("optimizeModelTargetFingerprint includes the canonical target and limited-placement policy", () => {
   const fingerprint = optimizeModelTargetFingerprint(item(), "best-balanced-config", "fast-chat");
-  assert.equal(fingerprint, "5a90061f7fc42e5e5e31941d9ce83496c1c377efbeb1bf424a736fdd796acc95");
+  assert.equal(fingerprint, "5f188ff3f35ef1ec327b9bb1f378ad2409b75d1a4314f7b3397e1c9642897137");
+  assert.notEqual(
+    fingerprint,
+    optimizeModelTargetFingerprint(item({ target_shared_threshold_mib: 1000 }), "best-balanced-config", "fast-chat"),
+  );
 });
 
 test("aggregateBenchResult sums measured duration and energy across repetitions", () => {

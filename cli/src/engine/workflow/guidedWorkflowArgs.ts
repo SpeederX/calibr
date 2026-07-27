@@ -28,6 +28,7 @@ export type EvalFloorProfile =
   | "ultra-fast";
 export type TargetWorkloadKind = "prefill" | "kv-fill";
 export type KvProfile = "f16" | "q8_0";
+export type LimitedPlacementTargetPolicy = "off" | "fastest" | "fastest-with-slower-retry" | "all";
 
 export interface GuidedWorkflowTarget {
   contextTokens: number;
@@ -74,6 +75,7 @@ export interface GuidedWorkflowOptions {
   guidedLayer2PolicyInputPath: string | null;
   guidedDecisionOutputPath: string | null;
   fullSpeedCurve: boolean;
+  limitedPlacementTargets: LimitedPlacementTargetPolicy;
   vramUsageWarningPct: number;
   runs: number;
   downloadRetention: DownloadRetention;
@@ -107,6 +109,9 @@ const evalFloorProfiles = new Set<EvalFloorProfile>([
 ]);
 const targetWorkloadKinds = new Set<TargetWorkloadKind>(["prefill", "kv-fill"]);
 const kvProfiles = new Set<KvProfile>(["f16", "q8_0"]);
+const limitedPlacementTargetPolicies = new Set<LimitedPlacementTargetPolicy>([
+  "off", "fastest", "fastest-with-slower-retry", "all",
+]);
 
 function defaultOptions(command: GuidedWorkflowCommand): GuidedWorkflowOptions {
   return {
@@ -152,6 +157,7 @@ function defaultOptions(command: GuidedWorkflowCommand): GuidedWorkflowOptions {
     guidedLayer2PolicyInputPath: null,
     guidedDecisionOutputPath: null,
     fullSpeedCurve: false,
+    limitedPlacementTargets: "off",
     vramUsageWarningPct: -1,
     runs: 0,
     downloadRetention: "cleanup",
@@ -216,6 +222,7 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
     throw new Error(`Node Guided Run supports 'all', 'report', and 'rerun', received '${command ?? ""}'`);
   }
   const out = defaultOptions(command);
+  let limitedPlacementTargetsExplicit = false;
 
   for (let i = 1; i < argv.length; i++) {
     const flag = argv[i];
@@ -239,6 +246,11 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
       case "-ContextSizes": out.contextSizes = csvPositiveIntegers(requiredValue(argv, i, flag), flag); i++; break;
       case "-WorkloadSweep": out.workloadSweep = oneOf(requiredValue(argv, i, flag), workloadSweeps, flag); i++; break;
       case "-BenchmarkScope": out.benchmarkScope = oneOf(requiredValue(argv, i, flag), benchmarkScopes, flag); i++; break;
+      case "-LimitedPlacementTargets":
+        out.limitedPlacementTargets = oneOf(requiredValue(argv, i, flag), limitedPlacementTargetPolicies, flag);
+        limitedPlacementTargetsExplicit = true;
+        i++;
+        break;
       case "-TargetContextTokens": out.target.contextTokens = integer(requiredValue(argv, i, flag), flag); i++; break;
       case "-TargetContextProvenance": out.target.contextProvenance = requiredValue(argv, i, flag); i++; break;
       case "-TargetParallelism": out.target.parallelism = integer(requiredValue(argv, i, flag), flag); i++; break;
@@ -274,6 +286,11 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
 
   if (out.contextFloor && out.contextFloorTokens > 0) {
     throw new Error("-ContextFloor and -ContextFloorTokens are mutually exclusive");
+  }
+  if (!limitedPlacementTargetsExplicit) {
+    out.limitedPlacementTargets = out.benchmarkScope === "optimize-model"
+      ? "fastest-with-slower-retry"
+      : "off";
   }
   if (out.command === "rerun" && !out.rerunId) {
     throw new Error("rerun requires -Id");

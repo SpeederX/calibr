@@ -294,6 +294,11 @@ is stamped with `target_fingerprint`. Candidate reconstruction requires exact
 inventory/result IDs, `run_config_id`, `workload_id`, model, variant, model
 path, session, target fingerprint, and build linkage; stale or mixed rows are
 not silently admitted.
+Target rows for a placement that was not promoted, or for a slower retry that
+was no longer needed, are `not-applicable`; their observed baseline remains in
+the full-curve inventory but the baseline-only group is not a winner candidate.
+By contrast, `planned`, `skipped`, or missing evidence inside a promoted target
+bundle remains an incomplete-coverage result.
 
 `compare-models` also writes `data/layer2-campaign-inventory.json` and
 `data/layer2-policy-input.json`. The first records the shallow session and every
@@ -560,11 +565,16 @@ KV-fill. Targets that collide with the context reserve or generated-token
 budget are dropped.
 
 `optimize-model` is distinct from those diagnostic curves. It accepts one exact
-model path/variant and one explicit prefill or KV-fill target. Every planned
-run config has exactly one baseline plus one target row, so `R` run configs
-produce `2R` primary rows. The complete surface is executed fresh with full
-telemetry and without adaptive run-config pruning. Target rows remain linked evidence for the
-baseline launch payload; they are not independent launchers.
+model path/variant and one explicit ranking target (`prefill` or `kv-fill`). It
+measures the complete baseline allocation curve first, then promotes target
+bundles for every successful positive-eval non-limited placement and for any
+limited placements selected by the policy. A bundle is atomic: its
+baseline/context, prefill, and KV-fill measurements use the same context,
+placement, and runtime settings. Both target workloads are required coverage;
+the selected target kind remains the ranking workload. The complete baseline
+surface is executed fresh with full telemetry and without adaptive run-config
+pruning. Target rows remain linked evidence for the baseline launch payload;
+they are not independent launchers.
 
 ### Prefill workload
 
@@ -615,8 +625,11 @@ The reserve covers chat-template overhead and the measured suffix.
 
 ### Adaptive speed-sweep fields
 
-Ordered offload and MoE sweeps can stop after passing their measured throughput
-peak. The result that updates the adaptive state records:
+Ordered dense offload sweeps can stop after passing their measured throughput
+peak. MoE allocation candidates run CPU-heavy to GPU-heavy and are not
+abandoned by this generic speed rule; their candidate surface is reduced only
+by calibrated load-failure evidence. The result that updates the adaptive
+state records:
 
 ```text
 speed_sweep_relation         = first | new_peak | near_peak | below_peak
@@ -625,11 +638,11 @@ speed_sweep_below_peak_count = consecutive confirmed descending points
 speed_sweep_stop_triggered   = whether this result stopped the remaining sweep
 ```
 
-The configured defaults treat a result within 2% of the peak as a near tie and
-stop after two consecutive descending points. An adaptive stop marks unmeasured
-remaining configs as skipped work, not failures; it can still make target
-coverage incomplete and therefore prevent a recommendation. Full-curve mode
-disables the stop.
+For dense offload, the configured defaults treat a result within 2% of the peak
+as a near tie and stop after two consecutive descending points. An adaptive
+stop marks unmeasured remaining configs as skipped work, not failures; it can
+still make target coverage incomplete and therefore prevent a recommendation.
+Full-curve mode disables the stop.
 
 ## Launch profile fields
 
@@ -714,10 +727,33 @@ When the shared-memory counter is unavailable, the metric is `null`; this is
 unknown evidence, not zero allocation. A numeric `0` is retained only when the
 counter was observed and no positive delta occurred. Recommendation policies
 that require shared evidence cannot treat `null` as the favorable shared class.
+For target promotion it is therefore limited, not affirmatively non-limited.
 For `moe-cpu` configs, shared allocation can be intentional CPU expert mapping;
 it remains diagnostic and does not by itself make the row `stretch` or
 `spill-confirmed`. Stronger pressure claims require direct paging,
 allocation-failure, or target-workload failure evidence.
+
+For limited-placement target promotion, the same 500 MiB floor is a confidence
+gate: a successful baseline at or above it is treated as limited and is not
+promoted by the default `off` policy. A row whose existing
+`measurement_confidence` is `limited` is also limited for promotion;
+conditional Q4 rescue remains conditional and limited. This is intentionally
+narrower than an OOM, spill, paging, or safety conclusion. A target bundle may
+still succeed; the optional policy records that observed result rather than
+inferring it from shared memory alone.
+
+The policy values are exact. `off` promotes no limited placement. `fastest`
+promotes at most the fastest successful positive-eval limited placement, only
+when it is strictly faster than the best successful positive-eval non-limited
+baseline. `fastest-with-slower-retry` uses the same boundary and tests one
+limited placement at a time until a complete same-config prefill/KV-fill bundle
+succeeds. If no such non-limited baseline exists, `fastest` selects the fastest
+limited placement and the retry chain contains every successful positive-eval
+limited placement. `all` promotes every successful positive-eval limited
+placement, including placements slower than the non-limited anchor. In a
+multi-model exhaustive MoE campaign, retry state is independent per exact model
+path. These modes do not add generic dense-placement diagnostics to
+`exhaustive`.
 
 ### `vram_available_for_run_mib`, `vram_pressure_ratio`, and headroom
 

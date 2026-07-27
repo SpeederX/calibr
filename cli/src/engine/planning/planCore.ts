@@ -67,6 +67,7 @@ export interface PlanConfig {
     } | null;
   };
   bench?: { n_predict?: number | null; wait_sec_ready?: number | null };
+  wddm_detection?: { shared_delta_confirm_mib?: number | null };
   llama_server_exe?: string | null;
   context_candidates?: ContextCandidate[] | null;
   max_context_cap?: number | null;
@@ -109,6 +110,7 @@ export interface PlanOptions {
   benchmarkScope?: "baseline" | "load-curves" | "exhaustive" | "optimize-model" | "compare-models";
   optimizeTarget?: OptimizeModelPlanTarget | null;
   compareTarget?: CompareModelsPlanTarget | null;
+  limitedPlacementTargetPolicy?: "off" | "fastest" | "fastest-with-slower-retry" | "all";
   q4RescueSupported?: boolean;
   /** Resolved by the live planner before this pure function is called. */
   adaptiveCalibrations?: Record<string, AdaptivePlanProvenance>;
@@ -239,6 +241,11 @@ export interface PlanItem {
   target_primary_kv_profile?: string | null;
   target_primary_kv_profile_provenance?: string | null;
   placement_kv_profile?: string | null;
+  limited_placement_target_policy?: "off" | "fastest" | "fastest-with-slower-retry" | "all" | null;
+  target_selection_kind?: "safe-placement" | "limited-fastest" | "limited-retry" | "limited-all" | null;
+  target_selection_rank?: number | null;
+  target_selection_source_id?: string | null;
+  target_shared_threshold_mib?: number | null;
   planning_mode?: string | null;
   calibration_id?: string | null;
   predicted_fit_layers?: number | null;
@@ -595,18 +602,25 @@ function optimizePlacementItems(
   conditionalSourceId: string | null = null,
 ): PlanItem[] {
   const baseline = newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy, target);
-  const workload: PlanWorkload = target.workloadKind === "prefill"
-    ? { kind: "prefill", prefillTokens: target.targetTokens }
-    : { kind: "kv-fill", kvFillTokens: target.targetTokens };
-  const measured = newPlanItem(meta, sweep, level, args, label, workload, null, mmapPolicy, target);
-  for (const item of [baseline, measured]) {
+  // The selected target workload remains the ranking workload, but every
+  // placement carries the complete target bundle.  This keeps context,
+  // prefill, and KV-fill evidence on exactly the same allocation.
+  const prefill = newPlanItem(
+    meta, sweep, level, args, label,
+    { kind: "prefill", prefillTokens: target.targetTokens }, null, mmapPolicy, target,
+  );
+  const kvFill = newPlanItem(
+    meta, sweep, level, args, label,
+    { kind: "kv-fill", kvFillTokens: target.targetTokens }, null, mmapPolicy, target,
+  );
+  for (const item of [baseline, prefill, kvFill]) {
     item.placement_kv_profile = placementKvProfile;
     if (conditionalSourceId) {
       item.conditional_kind = "kv_rescue";
       item.conditional_source_id = conditionalSourceId;
     }
   }
-  return [baseline, measured];
+  return [baseline, prefill, kvFill];
 }
 
 function matchedVanillaBaselines(
@@ -889,6 +903,17 @@ export function invokePlan(
     }
     if (adaptive) {
       for (const item of plan.slice(modelPlanStart)) applyAdaptiveCalibrationProvenance(item, adaptive);
+    }
+  }
+  if (optimizeMode) {
+    const configuredThreshold = cfg.wddm_detection?.shared_delta_confirm_mib;
+    const threshold = typeof configuredThreshold === "number"
+      && Number.isFinite(configuredThreshold)
+      && configuredThreshold >= 0
+      ? configuredThreshold : 500;
+    for (const item of plan) {
+      item.limited_placement_target_policy = opts.limitedPlacementTargetPolicy ?? "off";
+      item.target_shared_threshold_mib = threshold;
     }
   }
   return plan;

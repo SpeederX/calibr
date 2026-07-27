@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_EVAL_FLOOR_PROFILE, DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, GUIDED_SELECTABLE_CAPABILITY_CLASSES, RECOMMENDATION_CATEGORY_VALUES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, catalogModelValuesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, maximumValidValidationDepthTokens, modelNameFromGgufFileName, policyForBenchmarkScope, recommendationCategoryForScope, recommendationCategoryLabel, recommendedMinimumObservedTokens, recommendedValidationDepthTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
+import { DEFAULT_EVAL_FLOOR_PROFILE, DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, GUIDED_SELECTABLE_CAPABILITY_CLASSES, RECOMMENDATION_CATEGORY_VALUES, buildAllArgs, catalogExactModelChoices, catalogIdsForPresetScopes, catalogModelNamesForCatalogIds, catalogModelNamesForScope, catalogModelValuesForScope, countGgufModels, decodeExactModelSelection, evalFloorTps, isSelectableModelGguf, limitedPlacementTargetPolicyForScope, maximumValidValidationDepthTokens, modelNameFromGgufFileName, policyForBenchmarkScope, recommendationCategoryForScope, recommendationCategoryLabel, recommendedMinimumObservedTokens, recommendedValidationDepthTokens, reconcileGuidedModelSelection, scanLocalModelChoices, scanLocalModelNames, targetContextFromSelection } from "../dist/guidedRun/GuidedRunView.js";
 
 const base = {
   decision: null, modelFolder: "", fetchCatalog: true, model: null, customIds: "",
@@ -16,6 +16,19 @@ const base = {
 
 test("Guided capability filters expose only measured classes", () => {
   assert.deepEqual(GUIDED_SELECTABLE_CAPABILITY_CLASSES, ["micro", "small", "medium", "large", "xlarge", "frontier"]);
+});
+
+test("limited-placement target defaults are scope-specific and serialize when selected", () => {
+  assert.equal(limitedPlacementTargetPolicyForScope("exhaustive"), "off");
+  assert.equal(limitedPlacementTargetPolicyForScope("compare-models"), "off");
+  assert.equal(limitedPlacementTargetPolicyForScope("optimize-model"), "fastest-with-slower-retry");
+  const args = buildAllArgs({
+    ...base,
+    benchmarkScope: "exhaustive",
+    workloadSweep: "all",
+    limitedPlacementTargetPolicy: "all",
+  }).args;
+  assert.deepEqual(args.slice(-2), ["-LimitedPlacementTargets", "all"]);
 });
 
 test("one selected custom context becomes the targeted context", () => {

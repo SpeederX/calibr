@@ -38,6 +38,8 @@ export interface WorkflowExecution {
   ok: boolean;
   aborted: boolean;
   resultCount: number;
+  /** True only when every row supplied to this execution completed successfully. */
+  requiredRowsSucceeded?: boolean;
   /** Stage-specific evidence used by the diagnostic selector. */
   evidence?: unknown;
   error?: string;
@@ -147,6 +149,121 @@ function output(
   return { status, session, publication, plannedRows, executedRows, ...(error ? { error } : {}) };
 }
 
+type DiagnosticPolicy = "off" | "fastest" | "fastest-with-slower-retry" | "all";
+
+function stringField(row: WorkflowPlanRow, key: string): string {
+  return typeof row[key] === "string" ? row[key] : "";
+}
+
+function targetSelectionSourceId(row: WorkflowPlanRow): string {
+  return stringField(row, "target_selection_source_id") || stringField(row, "diagnostic_source_id") || row.id;
+}
+
+function targetSelectionRank(row: WorkflowPlanRow): number {
+  const value = row.target_selection_rank ?? row.diagnostic_selection_rank;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function targetSelectionPolicy(row: WorkflowPlanRow): string {
+  return stringField(row, "limited_placement_target_policy")
+    || stringField(row, "diagnostic_selection_policy");
+}
+
+function isLimitedDiagnostic(row: WorkflowPlanRow): boolean {
+  return stringField(row, "target_selection_kind").startsWith("limited-");
+}
+
+function diagnosticPolicy(rows: readonly WorkflowPlanRow[]): DiagnosticPolicy {
+  const value = rows.map(targetSelectionPolicy)
+    .find((policy): policy is DiagnosticPolicy => (
+      policy === "off" || policy === "fastest" || policy === "fastest-with-slower-retry" || policy === "all"
+    ));
+  return value ?? "off";
+}
+
+function diagnosticSourceGroups(rows: readonly WorkflowPlanRow[]): WorkflowPlanRow[][] {
+  const ordered = rows.map((row, order) => ({ row, order, rank: targetSelectionRank(row) }))
+    .sort((left, right) => left.rank - right.rank || left.order - right.order);
+  const grouped = new Map<string, WorkflowPlanRow[]>();
+  for (const { row } of ordered) {
+    const key = targetSelectionSourceId(row);
+    const group = grouped.get(key) ?? [];
+    group.push(row);
+    grouped.set(key, group);
+  }
+  return [...grouped.values()];
+}
+
+interface DiagnosticExecutionResult {
+  executedRows: number;
+  aborted: boolean;
+  failed: boolean;
+  error?: string;
+}
+
+/**
+ * Execute diagnostic rows without ever combining workload targets from two
+ * limited placements. Retry is based on complete source bundles only.
+ */
+async function executeDiagnostics(
+  deps: GuidedWorkflowDeps,
+  diagnostics: readonly WorkflowPlanRow[],
+  runtime: WorkflowRuntime,
+  session: WorkflowSession,
+  options: GuidedWorkflowOptions,
+  signal?: AbortSignal,
+): Promise<DiagnosticExecutionResult> {
+  let executedRows = 0;
+  const run = async (rows: WorkflowPlanRow[]): Promise<WorkflowExecution | null> => {
+    if (!rows.length) return null;
+    const execution = await deps.execute(rows, runtime, session, options, signal);
+    executedRows += rows.length;
+    return execution;
+  };
+  const validate = (execution: WorkflowExecution | null): DiagnosticExecutionResult | null => {
+    if (!execution) return null;
+    if (execution.aborted || aborted(signal)) return {
+      executedRows, aborted: true, failed: false, error: execution.error ?? abortMessage(signal),
+    };
+    if (!execution.ok) return { executedRows, aborted: false, failed: true, error: execution.error };
+    return null;
+  };
+
+  const safeRows = diagnostics.filter((row) => !isLimitedDiagnostic(row));
+  const safeExecution = await run(safeRows);
+  const safeResult = validate(safeExecution);
+  if (safeResult) return safeResult;
+
+  const limitedRows = diagnostics.filter(isLimitedDiagnostic);
+  if (!limitedRows.length) return { executedRows, aborted: false, failed: false };
+  const policy = diagnosticPolicy(limitedRows);
+  if (policy === "off") return { executedRows, aborted: false, failed: false };
+
+  if (policy !== "fastest-with-slower-retry") {
+    const execution = await run(limitedRows);
+    return validate(execution) ?? { executedRows, aborted: false, failed: false };
+  }
+
+  const byModel = new Map<string, WorkflowPlanRow[]>();
+  for (const row of limitedRows) {
+    const model = stringField(row, "model_path") || "__missing-model-path__";
+    const group = byModel.get(model) ?? [];
+    group.push(row);
+    byModel.set(model, group);
+  }
+  for (const modelRows of byModel.values()) {
+    for (const bundle of diagnosticSourceGroups(modelRows)) {
+      const execution = await run(bundle);
+      const result = validate(execution);
+      if (result) return result;
+      // An omitted/false value is intentionally not considered complete: the
+      // host must make row-level success explicit before retries can stop.
+      if (execution?.requiredRowsSucceeded === true) break;
+    }
+  }
+  return { executedRows, aborted: false, failed: false };
+}
+
 async function publishWhenEligible(
   deps: GuidedWorkflowDeps,
   runtime: WorkflowRuntime,
@@ -219,14 +336,10 @@ async function executeCatalog(
         const diagnostics = await deps.selectDiagnostics(plan, execution, runtime, options);
         if (diagnostics.length > 0) {
           plannedRows += diagnostics.length;
-          const diagnosticExecution = await deps.execute(diagnostics, runtime, session, options, signal);
-          executedRows += diagnostics.length;
-          if (diagnosticExecution.aborted || aborted(signal)) {
-            return output("aborted", session, plannedRows, executedRows, null, diagnosticExecution.error ?? abortMessage(signal));
-          }
-          if (!diagnosticExecution.ok) {
-            return output("failed", session, plannedRows, executedRows, null, diagnosticExecution.error ?? `diagnostic benchmark failed for ${entry.id}`);
-          }
+          const diagnostic = await executeDiagnostics(deps, diagnostics, runtime, session, options, signal);
+          executedRows += diagnostic.executedRows;
+          if (diagnostic.aborted) return output("aborted", session, plannedRows, executedRows, null, diagnostic.error ?? abortMessage(signal));
+          if (diagnostic.failed) return output("failed", session, plannedRows, executedRows, null, diagnostic.error ?? `diagnostic benchmark failed for ${entry.id}`);
         }
       }
     } catch (error) {
@@ -357,14 +470,10 @@ export async function runGuidedWorkflow(
     const diagnostics = await deps.selectDiagnostics(plan, execution, runtime, options);
     if (diagnostics.length > 0) {
       plannedRows += diagnostics.length;
-      const diagnosticExecution = await deps.execute(diagnostics, runtime, session, options, signal);
-      executedRows += diagnostics.length;
-      if (diagnosticExecution.aborted || aborted(signal)) {
-        return output("aborted", session, plannedRows, executedRows, null, diagnosticExecution.error ?? abortMessage(signal));
-      }
-      if (!diagnosticExecution.ok) {
-        return output("failed", session, plannedRows, executedRows, null, diagnosticExecution.error ?? "diagnostic benchmark failed");
-      }
+      const diagnostic = await executeDiagnostics(deps, diagnostics, runtime, session, options, signal);
+      executedRows += diagnostic.executedRows;
+      if (diagnostic.aborted) return output("aborted", session, plannedRows, executedRows, null, diagnostic.error ?? abortMessage(signal));
+      if (diagnostic.failed) return output("failed", session, plannedRows, executedRows, null, diagnostic.error ?? "diagnostic benchmark failed");
     }
   }
   return publishWhenEligible(deps, runtime, session, options, plannedRows, executedRows, signal);

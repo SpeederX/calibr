@@ -128,10 +128,14 @@ or replacing one helper cannot change campaign ownership.
    - attach an explicit workload profile and token targets to every config;
    - inspect the selected `llama-server --help`, adapt cache types to the
      values exposed by that build, and omit unsupported optional harness flags;
-   - in `optimize-model`, expand every structurally eligible run config into
-     exactly one baseline row and one selected-target row. `R` run configs
-     therefore produce `2R` primary rows under one target contract, before any
-     conditional Q4 rescue rows;
+   - in `optimize-model`, plan the complete baseline allocation curve first;
+     after baseline evidence is available, promote target bundles for every
+     successful positive-eval non-limited placement and under the resolved
+     limited-placement policy for limited placements. A promoted bundle keeps
+     its already-measured baseline/context, prefill, and KV-fill at the
+     identical context and placement; the selected target kind remains the
+     ranking workload, while both workloads are required evidence. There is no
+     fixed `2R` primary-row contract;
    - in the shallow `compare-models` phase, preserve the normal adaptive
      baseline GPU/CPU allocation sweep but force target context, parallelism,
      and primary KV on every candidate. This phase adds no target workload and
@@ -303,13 +307,29 @@ samples both the verified load-fit anchor and the structural CPU-offload anchor,
 plus proportional CPU-offload points and the CPU-heavy tail. Winner selection
 remains empirical and can prefer a larger `--n-cpu-moe` than the load-fit
 minimum.
+MoE benchmark candidates run from the CPU-heaviest surviving placement toward
+the GPU-heavier load-fit boundary. The generic dense-offload speed early-stop
+does not prune this descending MoE curve; observed load failures already remove
+the impossible GPU-heavier side before benchmarking.
 When diagnostic workloads are enabled, calibr completes the baseline MoE
-sweep first, selects its empirical speed winner, then runs the configured
-prefill and KV-fill targets only on that run config. This preserves diagnostic
-coverage without multiplying every MoE allocation candidate by every workload.
+sweep first, selects the fastest non-limited anchor, then runs its prefill and
+KV-fill bundle at the same context and placement. The optional
+limited-placement policy can additionally choose limited anchors: `off`,
+`fastest`, `fastest-with-slower-retry`, or `all`. `fastest` selects at most one
+limited anchor and only when it strictly beats the non-limited anchor. Retry
+proceeds to one slower limited placement only after the prior exact-config
+target bundle fails, and stops at that same speed boundary. With no successful
+positive-eval non-limited anchor, the fastest mode selects the fastest limited
+placement and retry may walk all successful positive-eval limited placements.
+`all` includes every such limited placement, even when slower. Retry state is
+independent per exact model path. This policy expands MoE diagnostics in
+`exhaustive`; it does not create generic dense-placement diagnostics. It
+preserves a directly comparable baseline/context, prefill, and KV-fill bundle
+without multiplying every MoE allocation candidate by every workload.
 Large WDDM shared allocations remain visible for MoE, but are not called
 confirmed spill from that counter or from llama.cpp's fit projection: CPU
-expert mapping can legitimately appear in shared memory. Direct paging,
+expert mapping can legitimately appear in shared memory. The 500 MiB shared
+floor is a confidence/promotion gate, not proof of OOM; direct paging,
 allocation failure, or target-workload evidence is required for a stronger
 claim.
 
@@ -414,15 +434,26 @@ recommendation category or eval floor and do not turn the absence of a target
 contract into `invalid_constraints`.
 
 `optimize-model` is the recommendation-complete scope. It selects one exact
-model path/variant and one explicit target, then runs the complete planned
-GPU/CPU allocation curve with a baseline plus that target workload for every
-run config. The target is
-either `prefill:<tokens>` or `kv-fill:<tokens>` and carries an absolute minimum
-observed-token constraint. The run is fresh and requires full telemetry because
-the policy consumes target-row RAM, VRAM, shared allocation, and preparation
-metrics. `data/optimize-model-inventory.json` records the planned `2R` surface,
-status of every row, session/build provenance, and the target fingerprint used
-to reject stale or mixed evidence.
+model path/variant and one explicit ranking target, then measures the complete
+planned GPU/CPU allocation curve as baselines before target promotion. Every
+successful positive-eval non-limited placement receives an atomic
+prefill/KV-fill bundle; optional limited placements follow the selected policy.
+The already-measured baseline/context row and both target rows keep one exact
+run config. `off` is the default for `exhaustive` and `compare-models`;
+`optimize-model` defaults to `fastest-with-slower-retry`. Missing shared
+telemetry, material shared growth, existing limited confidence, and conditional
+Q4 rescue prevent a placement from being treated as affirmatively non-limited.
+The selected target kind remains the ranking workload and carries the absolute
+minimum-observed-token constraint, but both workloads are required coverage.
+The run is fresh and requires full telemetry because the policy consumes
+target-row RAM, VRAM, shared allocation, and preparation metrics.
+`data/optimize-model-inventory.json` records row status, session/build
+provenance, and the target fingerprint used to reject stale or mixed evidence.
+An intentionally unpromoted placement, including an unused slower retry, keeps
+its observed baseline but marks its target rows `not-applicable`; that
+baseline-only group is omitted from winner reconstruction. A promoted bundle
+left planned, skipped, or missing still blocks a recommendation as incomplete
+coverage.
 
 `compare-models` is a Guided multi-stage orchestration rather than one Node
 workflow call. It first runs a target-aligned shallow `all` campaign. Every

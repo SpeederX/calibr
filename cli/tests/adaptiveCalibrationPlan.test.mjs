@@ -25,5 +25,12 @@ test("adaptive MoE provenance uses the structural/load-fit n-cpu-moe anchor", ()
 test("adaptive candidate arrays preserve the current calibrated-or-fallback selection", () => {
   assert.deepEqual(adaptivePlacementValues("offload", { calibrated: true, benchmark_layers: [23, 25, 27] }), [23, 25, 27]);
   assert.deepEqual(adaptivePlacementValues("offload", { calibrated: false, benchmark_layers: [23] }), [20, 24, 28, 32, 36]);
-  assert.deepEqual(adaptivePlacementValues("moe-cpu", { benchmark_n_cpu_moe: [16, 24, 30] }), [16, 24, 30]);
+  assert.deepEqual(adaptivePlacementValues("moe-cpu", { benchmark_n_cpu_moe: [16, 24, 30] }), [30, 24, 16]);
+  assert.deepEqual(
+    adaptivePlacementValues("moe-cpu", {
+      benchmark_n_cpu_moe: [18, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36],
+      first_spill_n_cpu_moe: 25,
+    }),
+    [36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26],
+  );
 });

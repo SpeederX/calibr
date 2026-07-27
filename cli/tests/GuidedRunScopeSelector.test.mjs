@@ -202,7 +202,7 @@ test("editing Recommended validation depth records an explicit override", async 
   );
   try {
     await tick();
-    for (let index = 0; index < 8; index += 1) {
+    for (let index = 0; index < 9; index += 1) {
       stdin.write("\x1B[B");
       await tick(10);
     }
@@ -281,7 +281,7 @@ test("changing context in Custom keeps manually selected validation evidence", a
   );
   try {
     await tick();
-    for (let index = 0; index < 7; index += 1) {
+    for (let index = 0; index < 8; index += 1) {
       stdin.write("\x1B[B");
       await tick(10);
     }
@@ -321,7 +321,7 @@ test("Custom validation depth cannot consume reserved and generated tokens", asy
   );
   try {
     await tick();
-    for (let index = 0; index < 20; index += 1) {
+    for (let index = 0; index < 21; index += 1) {
       stdin.write("\x1B[B");
       await tick(5);
     }
@@ -358,7 +358,7 @@ test("multi-context targeted scope reports a conflict and offers selected contex
     await tick();
     assert.match(lastFrame(), /context capacity:\s+conflict: 5 contexts selected - choose one/);
 
-    for (let index = 0; index < 7; index += 1) {
+    for (let index = 0; index < 8; index += 1) {
       stdin.write("\x1B[B");
       await tick(10);
     }

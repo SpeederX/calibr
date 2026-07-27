@@ -32,7 +32,10 @@ const base = {
 };
 
 test("parses the complete optimize-model vector produced by Guided Run", () => {
-  const built = buildAllArgs(base).args;
+  const built = buildAllArgs({
+    ...base,
+    limitedPlacementTargetPolicy: "fastest-with-slower-retry",
+  }).args;
   const parsed = parseGuidedWorkflowArgs([...built, "-Config", "C:\\calibr\\config.json", "-NonInteractive"]);
   assert.equal(parsed.command, "all");
   assert.equal(parsed.llamaServer, base.decision.path);
@@ -55,6 +58,28 @@ test("parses the complete optimize-model vector produced by Guided Run", () => {
   assert.equal(parsed.runs, 4);
   assert.equal(parsed.force, true);
   assert.equal(parsed.fullSpeedCurve, true);
+  assert.equal(parsed.limitedPlacementTargets, "fastest-with-slower-retry");
+});
+
+test("limited-placement target policy defaults by scope and rejects unknown values", () => {
+  assert.equal(parseGuidedWorkflowArgs(["all"]).limitedPlacementTargets, "off");
+  assert.equal(parseGuidedWorkflowArgs([
+    "all",
+    "-BenchmarkScope", "optimize-model",
+    "-RecommendationCategory", "best-balanced-config",
+    "-EvalFloorProfile", "chat",
+  ]).limitedPlacementTargets, "fastest-with-slower-retry");
+  assert.equal(parseGuidedWorkflowArgs([
+    "all",
+    "-BenchmarkScope", "optimize-model",
+    "-RecommendationCategory", "best-balanced-config",
+    "-EvalFloorProfile", "chat",
+    "-LimitedPlacementTargets", "off",
+  ]).limitedPlacementTargets, "off");
+  assert.throws(
+    () => parseGuidedWorkflowArgs(["all", "-LimitedPlacementTargets", "unsafe"]),
+    /unsupported value 'unsafe'/,
+  );
 });
 
 test("direct catalog target scopes force keep-all retention", () => {

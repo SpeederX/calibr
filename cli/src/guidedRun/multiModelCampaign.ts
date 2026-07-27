@@ -1,4 +1,5 @@
 import type { Result, TraceContext } from "../engine.js";
+import type { LimitedPlacementTargetPolicy } from "./guidedRunReducer.js";
 import {
   EVAL_FLOOR_PROFILES,
   GUIDED_CAPABILITY_CLASSES,
@@ -38,6 +39,7 @@ export interface MultiModelCampaignSpec {
   evalFloorTps: number;
   runs: number;
   vramUsageWarningPct: number | null;
+  limitedPlacementTargetPolicy: LimitedPlacementTargetPolicy;
 }
 
 export interface MultiModelShortlistCandidate {
@@ -480,7 +482,7 @@ function appendTargetArgs(args: string[], target: MultiModelTarget): void {
 export function buildMultiModelDeepStages(
   shortlist: MultiModelShortlistDecision,
   campaign: Pick<MultiModelCampaignSpec,
-    "modelFolder" | "target" | "evalFloorProfile" | "runs" | "vramUsageWarningPct">,
+    "modelFolder" | "target" | "evalFloorProfile" | "runs" | "vramUsageWarningPct" | "limitedPlacementTargetPolicy">,
 ): MultiModelDeepStage[] {
   if (shortlist.status !== "ready") return [];
   const stages: MultiModelDeepStage[] = [];
@@ -494,6 +496,7 @@ export function buildMultiModelDeepStages(
         "-FullSpeedCurve",
       ];
       appendTargetArgs(args, campaign.target);
+      args.push("-LimitedPlacementTargets", campaign.limitedPlacementTargetPolicy);
       if (campaign.runs > 0) args.push("-Runs", String(campaign.runs));
       args.push(
         "-RecommendationCategory", "best-balanced-config",
