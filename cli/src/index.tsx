@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,12 +25,11 @@ function usageText(): string {
     "  calibr --help       show this help",
     "  calibr --version    print the package version",
     "",
-    "Supported platforms:",
-    "  Windows 10/11 with Windows PowerShell",
-    "  Linux with PowerShell Core (`pwsh`)",
+    "Supported Guided Run platforms/backends:",
+    "  Windows 10/11 + NVIDIA CUDA",
+    "  Linux + NVIDIA CUDA",
     "",
-    "The npm command opens the guided console. For raw engine flags, run",
-    "`calibr.ps1` from a repo checkout.",
+    "Other backends stop as unsupported; they do not use a legacy fallback.",
     "",
   ].join("\n");
 }
@@ -50,41 +48,13 @@ if (cliArgs.length > 0) {
   process.exit(2);
 }
 
-// Supported engines: Windows PowerShell on win32, PowerShell Core (pwsh) on
-// Linux. The engine adapts at runtime: WDDM/WMI probes run only on Windows;
-// on Linux it reads /proc + sysfs and, when radeontop is present, AMD GTT as
-// the Linux spill signal.
+// Guided Run is Node-owned and has no backend-based workflow fallback.
 if (process.platform !== "win32" && process.platform !== "linux") {
   process.stderr.write(
     `calibr does not support platform '${process.platform}'.\n` +
-    "Supported: Windows (powershell) and Linux (pwsh).\n"
+    "Supported Guided Run platforms: Windows and Linux with NVIDIA CUDA.\n"
   );
   process.exit(2);
-}
-
-if (process.platform === "linux") {
-  const res = spawnSync(
-    "pwsh",
-    ["-NoLogo", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"],
-    { encoding: "utf8", windowsHide: true },
-  );
-  const err = res.error as NodeJS.ErrnoException | undefined;
-  if (err?.code === "ENOENT") {
-    process.stderr.write(
-      "calibr requires PowerShell Core (`pwsh`) on this platform.\n" +
-      "Install it first, then retry `calibr`:\n" +
-      "  https://github.com/PowerShell/PowerShell\n"
-    );
-    process.exit(2);
-  }
-  if (res.status !== 0) {
-    process.stderr.write(
-      "calibr found `pwsh`, but it did not start successfully.\n" +
-      `exit: ${res.status ?? "unknown"}\n` +
-      `${res.stderr || res.stdout || ""}`
-    );
-    process.exit(2);
-  }
 }
 
 const { default: React } = await import("react");

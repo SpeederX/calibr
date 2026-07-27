@@ -142,6 +142,25 @@ export function parseGpuQuery(
   };
 }
 
+/**
+ * Cheap device-wide VRAM baseline used by adaptive planning. It deliberately
+ * avoids process and Windows system probes because calibration consumes only
+ * memory.used from the NVIDIA device query.
+ */
+export async function collectGpuMemoryUsedMib(
+  command = "nvidia-smi",
+): Promise<number> {
+  return parseGpuQuery(
+    await runNvidiaSmi(
+      [
+        "--query-gpu=memory.used,power.draw,temperature.gpu,utilization.gpu",
+        "--format=csv,noheader,nounits",
+      ],
+      command,
+    ),
+  ).gpu_mem_mib;
+}
+
 export function parseComputeAppsQuery(stdout: string, pid: number): number {
   let total = 0;
   let seen = false;

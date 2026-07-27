@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { integrateGpuEnergyWh, runBenchCoordinator } from "../dist/engine/bench/benchCoordinator.js";
@@ -70,6 +70,15 @@ test("integrateGpuEnergyWh extends final sampled power to the run end", () => {
     { elapsed_ms: 1_000, gpu_power_w: 50 },
   ], 2_000);
   assert.equal(wh, 100 / 3600);
+});
+
+test("runBenchCoordinator rejects a cancelled campaign before starting work", async () => {
+  const abortController = new AbortController();
+  abortController.abort(new Error("campaign stopped"));
+  await assert.rejects(
+    () => runBenchCoordinator({}, { abortSignal: abortController.signal }),
+    /campaign stopped/,
+  );
 });
 
 test("runBenchCoordinator repeats runs and aggregates in one process", async () => {
@@ -210,7 +219,26 @@ test("runBenchCoordinator retries a failed measured run without aggregating fail
   let httpCalls = 0;
   try {
     const out = await runBenchCoordinator({
-      item: { id: "x", model: "X", model_path: "x.gguf" },
+      item: {
+        id: "x",
+        model: "X",
+        model_path: "x.gguf",
+        benchmark_scope: "optimize-model",
+        target_context_tokens: 65536,
+        target_context_provenance: "guided-run-explicit",
+        target_parallelism: 1,
+        target_parallelism_provenance: "guided-run-explicit",
+        target_workload_kind: "kv-fill",
+        target_tokens: 65000,
+        target_tokens_provenance: "guided-run-explicit",
+        target_minimum_observed_tokens: 64000,
+        target_minimum_observed_tokens_provenance: "guided-run-explicit",
+        target_primary_kv_profile: "q8_0",
+        target_primary_kv_profile_provenance: "guided-run-explicit",
+        placement_kv_profile: "q8_0",
+        diagnostic_source_id: "source-x",
+        target_fingerprint: "campaign-target-fingerprint",
+      },
       cfg: {
         llama_server_exe: "llama-server",
         hardware: { vram_total_mib: 8192 },
@@ -247,6 +275,14 @@ test("runBenchCoordinator retries a failed measured run without aggregating fail
     assert.equal(httpCalls, 3);
     assert.equal(out.failure?.cause, "unknown");
     assert.equal(out.failure?.retry_exhausted, true);
+    assert.equal(out.result.benchmark_scope, "optimize-model");
+    assert.equal(out.result.target_context_tokens, 65536);
+    assert.equal(out.result.target_workload_kind, "kv-fill");
+    assert.equal(out.result.target_tokens, 65000);
+    assert.equal(out.result.target_primary_kv_profile, "q8_0");
+    assert.equal(out.result.placement_kv_profile, "q8_0");
+    assert.equal(out.result.diagnostic_source_id, "source-x");
+    assert.equal(out.result.target_fingerprint, "campaign-target-fingerprint");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -286,6 +322,38 @@ test("runBenchCoordinator rejects unsupported sweep arguments before spawning ll
     assert.equal(out.result.model_storage, "not-measured");
     assert.equal(out.result.paging_state, "not-measured");
     assert.match(out.error, /--n-cpu-moe/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runBenchCoordinator appends to a campaign event stream when requested", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-append-"));
+  const eventFile = join(root, "events.log");
+  writeFileSync(eventFile, "[campaign] started\n", "utf8");
+  try {
+    await runBenchCoordinator({
+      item: {
+        id: "x",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 16 --n-cpu-moe 4",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        bench: { port: 18080 },
+      },
+      runs: 1,
+      eventFile,
+      appendEvents: true,
+      logFile: join(root, "bench.log"),
+    }, {
+      inspectLlama: () => ({
+        ...testCapabilities,
+        options: testCapabilities.options.filter((option) => option !== "--n-cpu-moe"),
+      }),
+    });
+    assert.match(readFileSync(eventFile, "utf8"), /^\[campaign\] started\n/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

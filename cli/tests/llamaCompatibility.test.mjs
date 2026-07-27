@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   compatibleCacheType,
+  inferLlamaServerVersion,
   parseLlamaHelp,
   supportsOption,
   validateLlamaArgs,
@@ -24,6 +25,17 @@ test("parseLlamaHelp extracts aliases and cache value domains", () => {
   assert.equal(supportsOption(caps, "--n-cpu-moe"), true);
   assert.deepEqual(caps.cacheTypesK, ["f16", "q8_0", "q4_0", "q5_1"]);
   assert.deepEqual(caps.cacheTypesV, ["f16", "q8_0", "q4_0"]);
+});
+
+test("inferLlamaServerVersion falls back to the managed executable path when --version omits the build tag", () => {
+  assert.equal(
+    inferLlamaServerVersion(
+      "version: 10103 (abcdef0)",
+      "C:\\Users\\me\\AppData\\Local\\calibr\\llama-bin\\llama-b10103-bin-win-cuda-12.4-x64\\llama-server.exe",
+    ),
+    "b10103",
+  );
+  assert.equal(inferLlamaServerVersion("llama-server version b9999", "C:\\llama-b10103\\llama-server.exe"), "b9999");
 });
 
 test("compatibleCacheType preserves a supported type and otherwise selects a quality fallback", () => {

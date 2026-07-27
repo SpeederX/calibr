@@ -2,7 +2,7 @@
 
 ## Goal
 
-Reach a useful guided benchmark without learning the PowerShell engine.
+Reach a useful guided benchmark through the app.
 
 ## Flow
 
@@ -13,12 +13,15 @@ Reach a useful guided benchmark without learning the PowerShell engine.
 4. Choose local models or a curated catalog level.
 5. Review the policy summary and start guided run.
 
-The CLI owns prompts, choices, progress, and recovery guidance. The PowerShell
-adapter owns platform/config discovery and raw engine work. Personal absolute
-paths are persisted locally and redacted or normalized in shared reports.
+The CLI and Node workflow own prompts, choices, progress, recovery guidance,
+setup, discovery, planning, benchmarking, and report publication for supported
+CUDA runs. PowerShell is confined to Doctor and the Windows dialog/counter
+helpers.
+Personal absolute paths are persisted locally and redacted or normalized in
+shared reports.
 
 ## Recovery
 
 If setup is incomplete, guided run repairs it before benchmarking. Preferences
-cover normal changes; raw `calibr.ps1` commands remain an advanced maintenance
-surface for diagnosis and automation.
+and **configure llama path** cover normal changes; **help → doctor** handles
+diagnostics.

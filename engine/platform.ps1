@@ -1,12 +1,11 @@
-# This file is dot-sourced by calibr.ps1. Keep functions script-local aware;
-# command dispatch stays in the root entrypoint.
+# Retained support module loaded by doctor.ps1.
 
 # ============================================================================
 # PLATFORM
 # ============================================================================
 # $IsWindows / $IsLinux / $IsMacOS are automatic variables ONLY in PowerShell
-# Core (6+). Windows PowerShell 5.1 - what Windows users get via calibr.cmd -
-# leaves them undefined, so we read them defensively (Get-Variable tolerates
+# Core (6+). Windows PowerShell 5.1 leaves them undefined, so we read them
+# defensively (Get-Variable tolerates
 # their absence) and treat "neither Linux nor macOS" as Windows.
 $script:IsLin = [bool](Get-Variable -Name IsLinux -ValueOnly -ErrorAction SilentlyContinue)
 $script:IsMac = [bool](Get-Variable -Name IsMacOS -ValueOnly -ErrorAction SilentlyContinue)
@@ -26,8 +25,23 @@ if ($script:IsLin) {
     $script:HasGlxinfo   = [bool](Get-Command glxinfo   -ErrorAction SilentlyContinue)
     $script:HasAmdSmi    = [bool](Get-Command amd-smi   -ErrorAction SilentlyContinue)
 }
-$script:_rtFile = $null   # radeontop streaming dump file (live VRAM/util), or null
-$script:_rtProc = $null   # the radeontop background process, or null
+
+function Get-AvailableMemoryMib {
+    # System-wide free RAM in MiB. CIM/WMI is language-independent on Windows;
+    # localized performance-counter names are not.
+    if ($script:IsMac) { return Get-MacAvailableMemoryMib }
+    if (-not $script:IsWin) {
+        try {
+            $m = Select-String -Path /proc/meminfo -Pattern '^MemAvailable:\s+(\d+)\s*kB' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($m) { return [int]([int64]$m.Matches[0].Groups[1].Value / 1024) }
+        } catch { }
+        return -1
+    }
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        return [int]($os.FreePhysicalMemory / 1024)
+    } catch { return -1 }
+}
 
 # ============================================================================
 # GENERIC PARSERS
@@ -349,52 +363,9 @@ function Get-LinuxGpuVramTotalMib {
     return 0
 }
 
-function Start-LinuxGpuMonitor {
-    # Stream radeontop to a temp file the poll loop can tail cheaply. A one-shot
-    # radeontop costs ~1s (its first sample); a background stream costs nothing
-    # per tick. No-op off Linux or when radeontop is absent.
-    if (-not $script:IsLin -or -not $script:HasRadeontop) { return }
-    Stop-LinuxGpuMonitor
-    try {
-        $script:_rtFile = Join-Path ([System.IO.Path]::GetTempPath()) ("calibr-rt-" + ([guid]::NewGuid().ToString('N')) + ".txt")
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName  = 'radeontop'
-        $psi.Arguments = "-d `"$($script:_rtFile)`" -i 0.5"   # sample every 0.5s, matching the poll loop
-        $psi.RedirectStandardOutput = $true   # swallow the "Dumping to ..." banner
-        $psi.RedirectStandardError  = $true
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow  = $true
-        $script:_rtProc = [System.Diagnostics.Process]::Start($psi)
-        # Drain pipes async so they never fill and block radeontop.
-        $script:_rtProc.StandardOutput.ReadToEndAsync() | Out-Null
-        $script:_rtProc.StandardError.ReadToEndAsync()  | Out-Null
-        # Wait briefly for the first sample so baseline reads (VRAM/GTT) are
-        # real, not 0. radeontop's first line lands ~1s after start.
-        $deadline = (Get-Date).AddSeconds(2.5)
-        while ((Get-Date) -lt $deadline) {
-            if ((Test-Path $script:_rtFile) -and
-                ((Get-Content -LiteralPath $script:_rtFile -Tail 1 -ErrorAction SilentlyContinue) -match '\bvram\b')) { break }
-            Start-Sleep -Milliseconds 100
-        }
-    } catch { $script:_rtFile = $null; $script:_rtProc = $null }
-}
-
-function Stop-LinuxGpuMonitor {
-    if ($script:_rtProc) {
-        try { if (-not $script:_rtProc.HasExited) { $script:_rtProc.Kill() } } catch { }
-        $script:_rtProc = $null
-    }
-    if ($script:_rtFile) {
-        try { Remove-Item -LiteralPath $script:_rtFile -Force -ErrorAction SilentlyContinue } catch { }
-        $script:_rtFile = $null
-    }
-}
-
 function Get-GpuSnapshotLinux {
-    # No nvidia-smi: read live VRAM-used + GPU utilization from the radeontop
-    # stream (Start-LinuxGpuMonitor), temperature + power from sysfs hwmon.
-    # Everything degrades to 0 when the source is absent (e.g. no radeontop, or
-    # the radeon driver exposes no GPU power sensor).
+    # Read the best available AMD snapshot and fall back to sysfs sensors.
+    # Everything degrades to 0 when the source is absent.
     $mem = 0; $util = 0; $power = 0.0; $temp = 0
     $amd = Get-AmdSmiMetricSnapshot
     if ($amd) {
@@ -403,53 +374,9 @@ function Get-GpuSnapshotLinux {
         $power = [double]$amd.power_w
         $temp = [int]$amd.temp_c
     }
-    if ($script:_rtFile -and (Test-Path $script:_rtFile)) {
-        try {
-            $line = Get-Content -LiteralPath $script:_rtFile -Tail 4 -ErrorAction SilentlyContinue |
-                    Select-String -Pattern '\bvram\b' | Select-Object -Last 1
-            if ($line) {
-                $t = $line.Line
-                if ($mem -le 0 -and $t -match 'vram\s+[\d.]+%\s+([\d.]+)mb') { $mem  = [int][double]$Matches[1] }
-                if ($util -le 0 -and $t -match '\bgpu\s+([\d.]+)%')          { $util = [int][double]$Matches[1] }
-            }
-        } catch { }
-    }
     if ($power -le 0) { $power = Get-LinuxGpuPowerW }
     if ($temp -le 0)  { $temp  = Get-LinuxGpuTempC }
     return @{ mem_mib = $mem; power_w = $power; temp_c = $temp; util_pct = $util }
-}
-
-function Get-LinuxGpuVramFresh {
-    # One-shot radeontop read of VRAM-used (MiB) for the hottest-moment
-    # snapshot. The streamed dump file (Start-LinuxGpuMonitor) block-buffers its
-    # writes, so on a fast bench it can lag several seconds and the tail still
-    # shows the idle baseline when the model is already resident on the GPU.
-    # nvidia-smi on Windows is instant and accurate; this gives Linux the same
-    # fidelity at the one moment it matters. Costs ~2s (radeontop's first sample
-    # has a register-read warmup), called once per run at the post-bench peak.
-    # Returns -1 when unavailable so the caller keeps the streamed value.
-    if (-not $script:IsLin) { return -1 }
-    $amd = Get-AmdSmiMetricSnapshot
-    if ($amd) { return [int]$amd.mem_mib }
-    if (-not $script:HasRadeontop) { return -1 }
-    try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName  = 'radeontop'
-        $psi.Arguments = '-d - -l 2 -i 0.3'   # 2 dumps to stdout, then self-exit
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError  = $true
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow  = $true
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $out = $p.StandardOutput.ReadToEnd()
-        $p.StandardError.ReadToEnd() | Out-Null
-        if (-not $p.WaitForExit(4000)) { try { $p.Kill() } catch { } }
-        $last = $out -split "`n" | Select-String -Pattern '\bvram\b' | Select-Object -Last 1
-        if ($last -and $last.Line -match 'vram\s+[\d.]+%\s+([\d.]+)mb') {
-            return [int][double]$Matches[1]
-        }
-    } catch { }
-    return -1
 }
 
 function Invoke-MacScalar {

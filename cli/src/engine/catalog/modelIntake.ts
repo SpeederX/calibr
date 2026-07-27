@@ -1,6 +1,5 @@
-// Per-model intake in TS — the lean replacement for the per-entry
-// Invoke-Discover + Invoke-Plan re-run in catalog mode. For one catalog entry it
-// composes: ensure the file is present (download when missing), read the local
+// Per-model intake in TypeScript. For one catalog entry it ensures the file is
+// present (downloading when missing), then reads the local
 // GGUF header, verify its signature against the remote header (always-on
 // anti-tampering), and assemble the model metadata record that the planner
 // consumes. All I/O is injected so the logic is unit-tested without disk or
@@ -13,7 +12,7 @@ import {
   type GgufHeaderMetadata,
 } from "../discover/ggufMetadata.js";
 
-// ---- filename identity (ports discover.ps1 Get-ModelMetadata parsing) -------
+// ---- canonical filename identity parsing -----------------------------------
 
 export interface ModelIdentity {
   model: string;
@@ -33,8 +32,8 @@ const VARIANT_PATTERNS: RegExp[] = [
   /^(.+?)[.\-](BF16|F16|F32|MXFP4)$/i,
 ];
 
-// baseName = file name without the .gguf extension (shard handling is the
-// PowerShell discover's job for now; intake targets single-file catalog models).
+// baseName = file name without the .gguf extension. Catalog intake targets
+// single-file entries; local discovery handles shard grouping.
 export function parseModelIdentity(baseName: string): ModelIdentity {
   let model = baseName;
   let variant = "unknown";
@@ -256,7 +255,7 @@ export interface IntakeDeps {
 
 export interface IntakePayload {
   entry: CatalogEntryInput;
-  /** Root that contains target_dir (scan_paths[0] or -Destination). */
+  /** Root that contains target_dir (the selected model folder). */
   destRoot: string;
 }
 

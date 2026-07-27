@@ -5,8 +5,8 @@ import {
   buildMoeProbeArgs,
   calibrateMoe,
   estimateInitialCpuMoe,
+  validateMoeCalibrationPayload,
 } from "../dist/engine/planning/moeCalibration.js";
-import { validateMoeCalibrationPayload } from "../dist/engine/bridge/planningOps.js";
 
 const metadata = {
   size_mib: 6000,

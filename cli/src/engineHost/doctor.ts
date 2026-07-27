@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CALIBR_DATA_DIR } from "./paths.js";
-import { captureEngine } from "./psProcess.js";
+import { captureDoctor } from "./doctorProcess.js";
 
 export type DoctorCheck = "ok" | "warning" | "fail" | "missing" | "skipped";
 
@@ -61,9 +61,9 @@ export function hasCommand(cmd: string): boolean {
 
 /** Run `doctor -Json` and parse the contract. Resolves with an error string on failure. */
 export async function runDoctor(extended: boolean): Promise<{ report?: DoctorReport; error?: string }> {
-  const args = ["doctor", "-Json"];
+  const args = ["-Json"];
   if (extended) args.push("-Extended");
-  const { code, stdout, stderr } = await captureEngine(args);
+  const { code, stdout, stderr } = await captureDoctor(args);
   const text = stdout.trim();
   if (!text) return { error: stderr.trim() || `doctor exited with code ${code} and no output` };
   try {
@@ -83,9 +83,9 @@ export async function runDoctor(extended: boolean): Promise<{ report?: DoctorRep
 /** Run `doctor -Export` (always extended) to a known path and return it. */
 export async function exportDoctor(extended: boolean): Promise<{ path?: string; error?: string }> {
   const path = join(CALIBR_DATA_DIR, "doctor-report.json");
-  const args = ["doctor", "-Export", "-ExportPath", path];
+  const args = ["-Export", "-ExportPath", path];
   if (extended) args.push("-Extended");
-  const { code, stderr } = await captureEngine(args);
+  const { code, stderr } = await captureDoctor(args);
   if (existsSync(path)) return { path };
   return { error: stderr.trim() || `export failed (exit ${code})` };
 }

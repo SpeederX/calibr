@@ -37,8 +37,7 @@
   ],
   "os": [
     "win32",
-    "linux",
-    "darwin"
+    "linux"
   ],
   "scripts": {
     "build": "tsc",

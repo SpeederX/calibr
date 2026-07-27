@@ -1,5 +1,5 @@
 import { createServer } from "node:net";
-import { collectMetricSample, type MetricSample } from "../bench/metricsPoller.js";
+import { collectGpuMemoryUsedMib } from "../bench/metricsPoller.js";
 import { estimateOffloadCliff, type OffloadProbeObservation } from "./offloadPlanner.js";
 import { runLoadProbe, type LoadProbePayload, type LoadProbeResult } from "./offloadProbe.js";
 import type { GgufWeightMetadata } from "./offloadEstimator.js";
@@ -14,6 +14,7 @@ export interface MoeCalibrationPayload {
   timeoutMs: number;
   vramTotalMib: number;
   vramBudgetMib: number;
+  signal?: AbortSignal;
   metadata: GgufWeightMetadata;
   planning?: {
     runtimeReserveMib?: number;
@@ -26,6 +27,21 @@ export interface MoeCalibrationPayload {
     maxReadySamples?: number;
     sampleIntervalMs?: number;
   };
+}
+
+/** Validate the calibration inputs before starting load probes. */
+export function validateMoeCalibrationPayload(payload: Partial<MoeCalibrationPayload>): string | null {
+  if (!payload.executable) return "missing executable";
+  if (!payload.modelPath) return "missing modelPath";
+  if (!Array.isArray(payload.baseArgs)) return "baseArgs must be an array";
+  if (!Number.isFinite(payload.contextSize) || Number(payload.contextSize) <= 0) return "contextSize must be positive";
+  if (!payload.kvType) return "missing kvType";
+  if (!Number.isFinite(payload.vramTotalMib) || Number(payload.vramTotalMib) <= 0) return "vramTotalMib must be positive";
+  if (!Number.isFinite(payload.vramBudgetMib) || Number(payload.vramBudgetMib) <= 0) return "vramBudgetMib must be positive";
+  if (Number.isFinite(payload.vramTotalMib) && Number(payload.vramBudgetMib) > Number(payload.vramTotalMib)) {
+    return "vramBudgetMib must not exceed vramTotalMib";
+  }
+  return null;
 }
 
 export interface MoeProbeResult extends LoadProbeResult {
@@ -51,7 +67,7 @@ export interface MoeCalibrationResult {
 }
 
 export interface MoeCalibrationDeps {
-  collectBaseline?: () => Promise<MetricSample>;
+  collectBaseline?: () => Promise<{ gpu_mem_mib: number }>;
   findPort?: () => Promise<number>;
   runProbe?: (payload: LoadProbePayload) => Promise<LoadProbeResult>;
   onProbe?: (event: {
@@ -183,7 +199,9 @@ export async function calibrateMoe(
   payload: MoeCalibrationPayload,
   deps: MoeCalibrationDeps = {},
 ): Promise<MoeCalibrationResult> {
-  const baselineSample = await (deps.collectBaseline ?? (() => collectMetricSample(0, "nvidia-smi", () => new Date(), true)))();
+  if (payload.signal?.aborted) throw payload.signal.reason ?? new Error("MoE calibration aborted");
+  const baselineSample = await (deps.collectBaseline
+    ?? (async () => ({ gpu_mem_mib: await collectGpuMemoryUsedMib() })))();
   const baseline = Number.isFinite(baselineSample.gpu_mem_mib) ? Math.max(0, baselineSample.gpu_mem_mib) : null;
   const budgetCap = Math.max(0, Math.floor(payload.vramBudgetMib));
   const structural = estimateInitialCpuMoe(
@@ -206,6 +224,7 @@ export async function calibrateMoe(
   });
 
   while (!cliff.complete && cliff.next_probe_layers !== null && probes.length < maxProbeCount) {
+    if (payload.signal?.aborted) throw payload.signal.reason ?? new Error("MoE calibration aborted");
     const expertGpuLayers = cliff.next_probe_layers;
     const nCpuMoe = expertCount - expertGpuLayers;
     const port = await findPort();
@@ -227,6 +246,7 @@ export async function calibrateMoe(
       stableToleranceMib: payload.planning?.stableToleranceMib,
       maxReadySamples: payload.planning?.maxReadySamples,
       sampleIntervalMs: payload.planning?.sampleIntervalMs,
+      signal: payload.signal,
     });
     deps.onProbe?.({
       current: probes.length + 1,

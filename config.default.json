@@ -1,13 +1,13 @@
 {
   "$schema_version": 1,
-  "_comment": "calibr default config. DO NOT EDIT: create ./config.json with your overrides and run '.\\calibr.ps1 init' to populate hardware detection.",
+  "_comment": "calibr default config. DO NOT EDIT: use the app or create ./config.json with local overrides; Guided Run hydrates missing hardware fields.",
 
   "llama_server_exe": null,
-  "_comment_exe": "Absolute path to the llama-server binary ('llama-server.exe' on Windows, 'llama-server' on Linux; a CUDA build is recommended on NVIDIA). If null, the tool tries to auto-detect it on PATH and in sibling folders of scan_paths.",
+  "_comment_exe": "Absolute path to the llama-server binary ('llama-server.exe' on Windows, 'llama-server' on Linux). Guided Run requires an NVIDIA CUDA build; Vulkan, Metal, HIP/SYCL, and CPU-only builds are rejected. If null, the tool tries to auto-detect it on PATH and in sibling folders of scan_paths.",
 
   "llama_cpp": {
     "preferred_build": null,
-    "_comment_preferred_build": "Optional llama.cpp release tag used by auto-fetch when no build is typed for the current run. Format: bNNNN. If a guided download uses an explicit build, calibr saves it here."
+    "_comment_preferred_build": "Optional llama.cpp release tag used by auto-fetch when no build is typed for the current run. Format: b<number>, for example b10103. If a guided download uses an explicit build, calibr saves it here."
   },
 
   "scan_paths": [],
@@ -48,7 +48,7 @@
     "warmup": true,
     "_comment_warmup": "Run one small completion with identical prompt and cache_prompt=true before the real bench, to compile CUDA graphs for all batch sizes in use. Without this the first run has a 10-20s compile penalty that pollutes prompt_per_second.",
     "runs_per_config": 3,
-    "_comment_runs": "Number of times each configuration is benched. The top-level result records the median for varying metrics (prompt_tps, eval_tps, vram_peak_mib, shared_peak_mib, wddm_vram_saturation); raw per-run values live in a `runs` array. Set to 1 to disable variance reduction (the pre-v1.1.0 behavior). The CLI flag -Runs N overrides this for a single invocation."
+    "_comment_runs": "Number of times each configuration is benched. The top-level result records the median for varying metrics (prompt_tps, eval_tps, vram_peak_mib, shared_peak_mib, wddm_vram_saturation); raw per-run values live in a `runs` array. Set to 1 to disable variance reduction (the pre-v1.1.0 behavior). Guided Run can override this value for the current session."
   },
 
   "preferences": {

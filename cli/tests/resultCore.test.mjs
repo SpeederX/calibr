@@ -1,9 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
 import {
   aggregateBenchResult,
   buildReportRows,
@@ -15,6 +11,7 @@ import {
   getFailureReason,
   inferFitStatus,
   median,
+  optimizeModelTargetFingerprint,
   parseLlamaServerStderr,
   runStats,
   validateGuidedLayer2PolicyInputAgainstRows,
@@ -22,7 +19,7 @@ import {
 import {
   buildGuidedWinnerCandidatesFromRows,
   handleResultCorePayload,
-} from "../dist/engine/bridge/resultOps.js";
+} from "../dist/engine/results/reportData.js";
 
 function item(overrides = {}) {
   return {
@@ -56,6 +53,21 @@ function item(overrides = {}) {
     predicted_n_cpu_moe: 24,
     verified_n_cpu_moe: 25,
     first_spill_n_cpu_moe: 24,
+    diagnostic_source_id: "qwen3.5-9b-q4km__ctx16384_q8",
+    benchmark_scope: "optimize-model",
+    target_context_tokens: 65536,
+    target_context_provenance: "guided-run-explicit",
+    target_parallelism: 1,
+    target_parallelism_provenance: "guided-run-explicit",
+    target_workload_kind: "kv-fill",
+    target_tokens: 65000,
+    target_tokens_provenance: "guided-run-explicit",
+    target_minimum_observed_tokens: 64000,
+    target_minimum_observed_tokens_provenance: "guided-run-explicit",
+    target_primary_kv_profile: "q8_0",
+    target_primary_kv_profile_provenance: "guided-run-explicit",
+    placement_kv_profile: "q8_0",
+    target_fingerprint: "preserved-campaign-fingerprint",
     model_path: "C:\\models\\qwen.gguf",
     mmproj_path: null,
     extra_args: "--ctx-size 16384 --gpu-layers 99 --cache-type-k q8_0",
@@ -168,6 +180,21 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.kv_fill_target_tokens, 49152);
   assert.equal(result.conditional_kind, "kv_rescue");
   assert.equal(result.conditional_source_id, "qwen3.5-9b-q4km__ctx16384_q8_primary");
+  assert.equal(result.diagnostic_source_id, "qwen3.5-9b-q4km__ctx16384_q8");
+  assert.equal(result.benchmark_scope, "optimize-model");
+  assert.equal(result.target_context_tokens, 65536);
+  assert.equal(result.target_context_provenance, "guided-run-explicit");
+  assert.equal(result.target_parallelism, 1);
+  assert.equal(result.target_parallelism_provenance, "guided-run-explicit");
+  assert.equal(result.target_workload_kind, "kv-fill");
+  assert.equal(result.target_tokens, 65000);
+  assert.equal(result.target_tokens_provenance, "guided-run-explicit");
+  assert.equal(result.target_minimum_observed_tokens, 64000);
+  assert.equal(result.target_minimum_observed_tokens_provenance, "guided-run-explicit");
+  assert.equal(result.target_primary_kv_profile, "q8_0");
+  assert.equal(result.target_primary_kv_profile_provenance, "guided-run-explicit");
+  assert.equal(result.placement_kv_profile, "q8_0");
+  assert.equal(result.target_fingerprint, "preserved-campaign-fingerprint");
   assert.equal(result.metric_schema_version, 13);
   assert.equal(result.planning_mode, "adaptive-offload");
   assert.equal(result.calibration_id, "cal-123");
@@ -211,6 +238,11 @@ test("aggregateBenchResult preserves vanilla control provenance", () => {
   assert.equal(result.control_kind, "vanilla");
   assert.equal(result.row_role, "raw_control");
   assert.equal(result.extra_args, "");
+});
+
+test("optimizeModelTargetFingerprint mirrors the PowerShell canonical target contract", () => {
+  const fingerprint = optimizeModelTargetFingerprint(item(), "best-balanced-config", "fast-chat");
+  assert.equal(fingerprint, "5a90061f7fc42e5e5e31941d9ce83496c1c377efbeb1bf424a736fdd796acc95");
 });
 
 test("aggregateBenchResult sums measured duration and energy across repetitions", () => {
@@ -667,76 +699,6 @@ test("aggregateBenchResult does not infer linkage for legacy items", () => {
   assert.equal(result.conditional_source_id, null);
 });
 
-function runDispatcher(op, payload) {
-  const dir = mkdtempSync(join(tmpdir(), "calibr-dispatcher-result-"));
-  const payloadPath = join(dir, "payload.json");
-  writeFileSync(payloadPath, JSON.stringify({ bridge: 1, op, payload }), "utf8");
-  try {
-    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "bridge", "dispatcherCli.js"), "--json-file", payloadPath], {
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(proc.status, 0);
-    return JSON.parse(proc.stdout.trim());
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-test("dispatcher reads a JSON-file result.aggregate payload", () => {
-  const out = runDispatcher("result.aggregate", {
-    item: item(),
-    cfg: cfg(),
-    runs: [run(0, 7000, 30, 410, 46), run(1, 7200, 50, 430, 64), run(2, 7100, 40, 420, 55)],
-  });
-  assert.equal(out.ok, true);
-  assert.equal(out.result.ok, true);
-  assert.equal(out.result.result.eval_tps, 55);
-  assert.equal(out.result.result.first_eval_tps, 46);
-});
-
-test("dispatcher returns bulk report fields for existing result JSONs via result.report-fields", () => {
-  const out = runDispatcher("result.report-fields", {
-    vramTotalMib: 8192,
-    results: [{
-      prompt_n: 80,
-      prompt_tps: 100,
-      eval_n: 128,
-      eval_tps: 50,
-      vram_peak_mib: 2000,
-      extra_args: "--ctx-size 16384 --gpu-layers 99",
-      runs: [{ eval_tps: 45 }, { eval_tps: 50 }, { eval_tps: 55 }],
-    }],
-  });
-  assert.equal(out.ok, true);
-  assert.equal(out.result.ok, true);
-  assert.equal(out.result.result[0].headroom_mib, 6192);
-  assert.equal(out.result.result[0].first_eval_tps, 45);
-});
-
-test("dispatcher resolves the context floor via result.context-floor (the bridge PowerShell calls)", () => {
-  const recommendationCfg = {
-    recommendation: {
-      context_floor_presets: { low: 8192, medium: 16384, high: 32768 },
-      context_floor_default: "medium",
-    },
-  };
-  const byDefault = runDispatcher("result.context-floor", { cfg: recommendationCfg });
-  assert.equal(byDefault.ok, true);
-  assert.equal(byDefault.result.ok, true);
-  assert.deepEqual(byDefault.result.result, { tokens: 16384, provenance: "preset:medium" });
-
-  const byPreset = runDispatcher("result.context-floor", { cfg: recommendationCfg, contextFloorPreset: "high" });
-  assert.deepEqual(byPreset.result.result, { tokens: 32768, provenance: "preset:high" });
-
-  const byTokens = runDispatcher("result.context-floor", { cfg: recommendationCfg, contextFloorTokens: 24576 });
-  assert.deepEqual(byTokens.result.result, { tokens: 24576, provenance: "manual" });
-
-  const noFloor = runDispatcher("result.context-floor", { cfg: {} });
-  assert.equal(noFloor.ok, true);
-  assert.equal(noFloor.result.ok, true);
-  assert.equal(noFloor.result.result, null);
-});
 
 test("diagnostic report payload marks recommendation as not evaluated", () => {
   const out = handleResultCorePayload({
@@ -824,15 +786,13 @@ test("newly reachable categories are accepted by the bridge guard instead of fal
   }
 });
 
-test("dispatcher accepts experimental-frontier end-to-end and reaches a real frontier decision", () => {
+test("report payload accepts experimental-frontier and reaches a real frontier decision", () => {
   // experimental-frontier does not require target context/parallelism/
   // workload constraints (see CATEGORY_DEFINITIONS), so this fallback path
   // can reach a genuine winner-policy decision -- not just invalid_constraints
-  // -- once the bridge accepts the category. Exercised through the compiled
-  // dispatcher CLI (subprocess boundary), the same path PowerShell's
-  // Invoke-TsBridge uses.
+  // -- once the report-data path accepts the category.
   const session = { bench_session_id: "session-frontier", bench_session_started_at: "2026-07-20T10:00:00.000Z" };
-  const out = runDispatcher("result.report-payload", {
+  const out = handleResultCorePayload({ action: "report-payload",
     cfg: cfg(),
     results: [{
       id: "big-baseline",
@@ -853,8 +813,7 @@ test("dispatcher accepts experimental-frontier end-to-end and reaches a real fro
     recommendationSession: session,
   });
   assert.equal(out.ok, true);
-  assert.equal(out.result.ok, true);
-  const decision = out.result.result.policyDecision;
+  const decision = out.result.policyDecision;
   assert.equal(decision.category, "experimental-frontier");
   assert.equal(decision.status, "frontier-observed");
   assert.equal(decision.reason, "frontier_observed");
@@ -863,7 +822,7 @@ test("dispatcher accepts experimental-frontier end-to-end and reaches a real fro
   assert.equal(decision.candidates[0].eligible, true);
 });
 
-test("dispatcher links latest-session report candidates only by explicit IDs via result.report-payload", () => {
+test("report payload links latest-session candidates only by explicit IDs", () => {
   const currentSession = {
     bench_session_id: "session-new",
     bench_session_started_at: "2026-07-14T10:00:00.000Z",
@@ -884,7 +843,7 @@ test("dispatcher links latest-session report candidates only by explicit IDs via
     extra_args: "--ctx-size 65536 --parallel 1 --gpu-layers 99 --cache-type-k q8_0 --cache-type-v q8_0",
     ...overrides,
   });
-  const out = runDispatcher("result.report-payload", {
+  const out = handleResultCorePayload({ action: "report-payload",
     cfg: cfg(),
     vramTotalMib: 8192,
     recommendationCategory: "right-sized",
@@ -910,16 +869,15 @@ test("dispatcher links latest-session report candidates only by explicit IDs via
     ],
   });
   assert.equal(out.ok, true);
-  assert.equal(out.result.ok, true);
-  assert.equal(out.result.result.policyDecision.reason, "invalid_constraints");
-  assert.equal(out.result.result.policyDecision.candidates.length, 1);
-  assert.equal(out.result.result.policyDecision.candidates[0].candidate.runConfigId, "new-config");
-  assert.equal(out.result.result.policyDecision.candidates[0].candidate.baseline.id, "new-baseline");
-  assert.equal(out.result.result.policyDecision.candidates[0].candidate.workloads["kv-fill:32000"].id, "new-fill");
-  assert.deepEqual(out.result.result.policyDecision.session, currentSession);
+  assert.equal(out.result.policyDecision.reason, "invalid_constraints");
+  assert.equal(out.result.policyDecision.candidates.length, 1);
+  assert.equal(out.result.policyDecision.candidates[0].candidate.runConfigId, "new-config");
+  assert.equal(out.result.policyDecision.candidates[0].candidate.baseline.id, "new-baseline");
+  assert.equal(out.result.policyDecision.candidates[0].candidate.workloads["kv-fill:32000"].id, "new-fill");
+  assert.deepEqual(out.result.policyDecision.session, currentSession);
 });
 
-test("dispatcher report payload accepts a complete explicit best-balanced inventory via result.report-payload", () => {
+test("report payload accepts a complete explicit best-balanced inventory", () => {
   const session = {
     bench_session_id: "balanced-session",
     bench_session_started_at: "2026-07-14T11:00:00.000Z",
@@ -1005,7 +963,7 @@ test("dispatcher report payload accepts a complete explicit best-balanced invent
     vram_process_peak_mib: 6500,
     ram_used_peak_mib: 13000,
   });
-  const out = runDispatcher("result.report-payload", {
+  const out = handleResultCorePayload({ action: "report-payload",
     cfg: cfg(),
     vramTotalMib: 8192,
     recommendationSession: session,
@@ -1017,15 +975,14 @@ test("dispatcher report payload accepts a complete explicit best-balanced invent
     },
   });
   assert.equal(out.ok, true);
-  assert.equal(out.result.ok, true);
-  assert.equal(out.result.result.policyDecision.reason, "ambiguous_balanced_tradeoff");
-  assert.equal(out.result.result.policyDecision.balancedFrontier.length, 2);
+  assert.equal(out.result.policyDecision.reason, "ambiguous_balanced_tradeoff");
+  assert.equal(out.result.policyDecision.balancedFrontier.length, 2);
   assert.deepEqual(
-    out.result.result.policyDecision.balancedFrontier.map((entry) => entry.candidate.runConfigId).sort(),
+    out.result.policyDecision.balancedFrontier.map((entry) => entry.candidate.runConfigId).sort(),
     ["cfg-left", "cfg-right"],
   );
-  assert.equal(out.result.result.policyDecision.balancedFrontier[0].balancedAxes.targetPreparationSource, "kv_fill_ms");
-  assert.deepEqual(out.result.result.policyDecision.session, session);
+  assert.equal(out.result.policyDecision.balancedFrontier[0].balancedAxes.targetPreparationSource, "kv_fill_ms");
+  assert.deepEqual(out.result.policyDecision.session, session);
 });
 function layer2AdapterFixture(path = "C:/models/model-a.gguf") {
   const common = {
@@ -1150,6 +1107,22 @@ test("Layer 2 report input validation rejects metric, path, and workload tamperi
     assert.equal(report.ok, false, label);
     assert.match(report.error, /guided Layer 2 policy input provenance mismatch/, label);
   }
+});
+
+test("Layer 2 provenance disambiguates repeated result IDs by exact benchmark session", () => {
+  const fixture = layer2AdapterFixture();
+  const repeatedLater = fixture.rows.map((row) => ({
+    ...row,
+    bench_session_id: "deep-model-a-later",
+    bench_session_started_at: "2026-07-15T10:00:00.000Z",
+  }));
+  assert.deepEqual(
+    validateGuidedLayer2PolicyInputAgainstRows(
+      fixture.input,
+      [...fixture.rows, ...repeatedLater],
+    ),
+    { ok: true },
+  );
 });
 
 test("Layer 2 exact paths keep POSIX case sensitivity and Windows case folding", () => {

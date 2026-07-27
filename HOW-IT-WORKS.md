@@ -12,34 +12,48 @@ journeys.
 Ink CLI / guided run
         |
         v
-TypeScript policy + EngineAdapter
+TypeScript policy + workflow
         |
-        +-- TypeScript: lifecycle, repeated runs, HTTP/SSE, metrics,
-        |                aggregation, live/result views
-        |
-        `-- PowerShell adapter/fallback
-             |-- platform/config/catalog operations
-             |-- discovery and sweep expansion
-             |-- non-CUDA fallback execution
-             `-- report file emission
+        `-- Node `all` / `report` / exact-result `rerun`
+             |-- CUDA support gate and explicit unsupported-backend stop
+             |-- hardware/config hydration and llama.cpp setup
+             |-- local/catalog discovery, planning, and rotation
+             |-- campaign scheduling, lifecycle, HTTP/SSE, and telemetry
+             `-- cache/results, policy, reports, and live/result views
 ```
 
-The CLI invokes the raw `all` verb once. `engine/workflow.ps1` coordinates the
-internal stages. Direct PowerShell verbs remain available for maintainers,
-headless experiments, diagnostics, and resuming a specific artifact boundary.
+The CLI expresses one `all` operation and the Node workflow owns it end to end:
+setup, discovery, planning, catalog intake/retention, ordered campaign
+execution, cache reuse, result persistence, adaptive stops, conditional and
+dynamic rescues, failure-action pruning, and report publication. It invokes the
+Node per-config coordinator only for rows it actually runs. Guided Run
+currently supports NVIDIA CUDA builds. Vulkan, Metal, HIP, SYCL, CPU-only, and
+uninspectable builds stop explicitly as unsupported before discovery, planning,
+or benchmarking; they never select a second workflow implementation.
 
-PowerShell reaches migrated TypeScript logic through one versioned bridge:
-`engine/bridge.ps1` resolves `cli/dist/engine/bridge/dispatcherCli.js` once
-(overridable with `CALIBR_TS_DISPATCHER`) and every call exchanges a
-`{bridge: 1, op, payload}` request for a `{bridge: 1, ok, result|error}`
-response. Long-running ops keep their file-based event/status protocols.
-Per-feature kill-switch environment variables and the per-call-site
-fallback-to-PowerShell or throw semantics are unchanged.
+The Results screen's `r` action is also Node-owned. It reloads the selected
+stored row's exact model path, arguments, and workload construction, creates a
+fresh benchmark session, and overwrites that row with fresh measurements. It
+does not rediscover, replan, run diagnostic expansion, or publish a report.
+It also bypasses campaign eligibility, pruning, and rescue expansion: the
+selected stored row runs once even when it was originally a conditional rescue
+or a non-baseline optimize-model workload.
+
+PowerShell has three isolated compatibility responsibilities, none of which is
+an engine or backend fallback:
+
+- `doctor.ps1` hosts the existing diagnostic JSON/export contract;
+- Windows file and folder pickers use the system WinForms dialog;
+- the Windows sampler reads process and WDDM/performance counters.
+
+The Node workflow does not inherit legacy bridge environment switches. Removing
+or replacing one helper cannot change campaign ownership.
 
 ## Guided workflow
 
 1. **Resolve setup**
-   - select or download `llama-server`;
+   - select a local `llama-server` or download a compatible official NVIDIA
+     CUDA build; auto-fetch never falls back to Vulkan or CPU;
    - detect hardware;
    - choose a local model folder or catalog scope;
    - apply run count, benchmark scope, cleanup, and polling policies;
@@ -232,8 +246,8 @@ hardware sampler. They force `--fit off`, disable warmup and prompt-cache
 retention, wait for stable ready-state memory, then stop without inference.
 The generated benchmark configs also use `--fit off`, preventing llama.cpp
 from silently changing the allocation that planning selected. If the adapter
-or required GGUF metadata is unavailable, PowerShell reports and uses the
-explicit conservative fallback.
+or required GGUF metadata is unavailable, the Node planner records and uses
+the explicit conservative fallback.
 
 ## llama.cpp argument compatibility
 
@@ -308,6 +322,13 @@ exact session ID/start it just produced and validated. `optimize-model` also
 uses `selection_mode = guided-inventory` and accepts only the exact inventory
 session, even when another result has a later timestamp.
 
+The diagnostic report keeps aggregate fields for every retained historical
+row, but it does not embed every raw sample from every run. Only the selected
+report session retains compact run timelines; those timelines keep the
+relevant latency/KV-fill phases, project the display fields, and downsample to
+at most 240 regularly spaced samples plus the final sample. Result JSON files
+remain complete. Report V2 omits run and telemetry blocks entirely.
+
 Context candidates may define K and V cache types independently. The legacy
 single `kv` field remains shorthand for a symmetric pair. The canonical
 policy assigns the pair to its most conservative quality bucket and orders
@@ -327,10 +348,10 @@ The stage modules are useful implementation boundaries:
 
 | Internal module | Responsibility | Durable output |
 |---|---|---|
-| `discover.ps1` | inspect model files and normalize metadata | `data/catalog.json` |
-| `plan.ps1` | expand models into candidate run configs | `data/plan.json` |
-| `bench.ps1` + TS coordinator | execute and measure configs | `data/results/*.json` |
-| `report.ps1` + TS result policy | build reports and persist the canonical decision | `data/report-v2.html`, `data/report.html`, `data/recommendation.json`; one recommended launcher only for a unique configuration winner |
+| Node discovery | inspect model files and normalize metadata | `data/catalog.json` |
+| Node planner | expand models into candidate run configs | `data/plan.json` |
+| Node campaign + coordinator | schedule, execute, and measure configs | `data/results/*.json` |
+| Node publisher + result policy | build reports and persist the canonical decision | `data/report-v2.html`, `data/report.html`, `data/recommendation.json`; one recommended launcher only for a unique configuration winner |
 
 These boundaries provide resume, cache, auditability, and focused tests. They
 do not imply that users should manually run four commands.
@@ -363,6 +384,17 @@ leaves the KV-fill unconfirmed; V1 does not invent an implicit
 target-versus-cache tolerance. Diagnostic workloads are never launcher
 winners.
 
+The optional warm-up and KV prefix-fill requests remain non-streaming. Their
+local HTTP transport uses the benchmark's configured request deadline as the
+authoritative deadline, without a shorter independent response-header cutoff.
+The measured request remains on the streaming SSE path.
+
+On Windows, the Node CUDA coordinator still delegates its process and
+WDDM/system counter reads to a small PowerShell sampler. This is a telemetry
+compatibility boundary, not campaign orchestration: replacing it requires
+proving that localized counter names, units, cadence, and unavailable-value
+semantics remain identical.
+
 Recommendation evidence is stricter than a diagnostic anchor. Every run config
 that remains structurally eligible under the selected target must have the
 required workload measurement. An anchor-only curve cannot establish that
@@ -372,8 +404,8 @@ as inferior.
 
 Guided run exposes this as `benchmark scope`. `baseline` keeps the fast path.
 `baseline + load curves` maps to the prefill/KV diagnostic workload sweep.
-`exhaustive` also passes `-FullSpeedCurve`, preserving the complete baseline
-GPU/CPU allocation curve instead of stopping after the measured speed peak
+`exhaustive` preserves the complete baseline GPU/CPU allocation curve instead
+of stopping after the measured speed peak
 starts descending. It still measures only the baseline on those run configs;
 it does not run the selected target workload for each one. These three
 diagnostic scopes publish measurements and reports with
@@ -392,7 +424,7 @@ metrics. `data/optimize-model-inventory.json` records the planned `2R` surface,
 status of every row, session/build provenance, and the target fingerprint used
 to reject stale or mixed evidence.
 
-`compare-models` is a Guided multi-stage orchestration rather than one raw
+`compare-models` is a Guided multi-stage orchestration rather than one Node
 workflow call. It first runs a target-aligned shallow `all` campaign. Every
 exact model path/variant that reaches the selected eval floor is shortlisted
 inside its capability group, then receives a fresh deep `all` campaign in
@@ -413,9 +445,11 @@ skips the optional warm-up so the measured request still starts cold.
 
 ## Memory and fit
 
-Windows/NVIDIA uses system-level dedicated VRAM plus WDDM shared-memory
-deltas. Linux/AMD can use GTT via `radeontop`. NVIDIA/Linux generally fails
-cleanly on OOM. Per-process VRAM is not claimed when the platform cannot
+Supported Guided Run execution uses NVIDIA CUDA. Windows/NVIDIA uses
+system-level dedicated VRAM plus WDDM shared-memory deltas; NVIDIA/Linux
+generally fails cleanly on OOM. Doctor can also observe Linux/AMD GTT via
+`radeontop`, but that diagnostic capability does not constitute Guided
+Run backend support. Per-process VRAM is not claimed when the platform cannot
 attribute it reliably.
 
 System RAM pressure and process residency are separate. `ram_used_peak_mib`
@@ -429,24 +463,17 @@ eval-floor profiles reuse the decode-usability boundaries: `crawl > 0`,
 and `ultra-fast >= 100` eval tokens/s. `unusable` is not an eligible floor.
 Guided Run preselects `chat` for a new targeted session and records it
 explicitly. New `optimize-model` sessions also preselect experimental
-`best-balanced-config`; users can switch the category before launch. All
-seven categories are selectable from the raw `calibr` command line via
-`-RecommendationCategory`; Guided Run's wizard offers six of them --
+`best-balanced-config`; users can switch the category before launch. Guided
+Run's wizard offers the six categories with a meaningful current scope:
 `optimize-model` cycles `best-balanced-config`, `fastest-usable-eval`,
 `right-sized`, `best-long-context`, and `lowest-memory-usable-chat`;
 `compare-models` uses `best-balanced-model`. `experimental-frontier` is
-deliberately excluded from the wizard's cycle:
-`engine/bench.ps1`'s `Initialize-OptimizeModelInventory` hard-throws unless
-an `optimize-model` session resolves to exactly one `model_path`/variant, so
-within the wizard's only Layer-1 category-selecting flow every candidate the
-category would rank shares one capability value -- its "maximize total GGUF
-parameters" objective is structurally a no-op there, and unlike
-`right-sized` it has no secondary tie-break axis to fall back on (`winner`
-is always `null` by policy design; see `winnerPolicy.ts`'s
-`CATEGORY_DEFINITIONS.experimental-frontier.claim_gate`). It remains fully
-reachable via `-RecommendationCategory experimental-frontier` against a real
-multi-model catalog/preset scope on the raw CLI, where the ranking is
-meaningful.
+retained as a result-policy taxonomy but is not offered by the current UI.
+An `optimize-model` session resolves to exactly one `model_path`/variant, so
+every candidate shares one capability value: its "maximize total GGUF
+parameters" objective would be a no-op there and, unlike `right-sized`, it has
+no secondary tie-break axis (`winner` is always `null` by policy design; see
+`winnerPolicy.ts`'s `CATEGORY_DEFINITIONS.experimental-frontier.claim_gate`).
 `fastest-usable-eval` ranks target-eligible candidates by
 measured target eval. Experimental
 `right-sized` first maximizes capability using total GGUF parameters, then
@@ -484,9 +511,9 @@ emits no global model winner or launcher across classes.
 
 Experimental `best-long-context` ranks target-eligible candidates by their validated run-config context in tokens. Eligibility is the same as `fastest-usable-eval`. Ties on equal context across different models return `ambiguous_top_candidates`; equal context within the same model breaks on the higher measured target eval.
 
-Experimental `lowest-memory-usable-chat` minimizes memory via an exact Pareto frontier over three axes: attributable VRAM, `ram_used_peak_mib`, and shared-allocation class. Eval is a constraint only, not an objective or tie-break. Run-config context must be at least the resolved context floor: an explicit `-ContextFloorTokens` value, else a named `-ContextFloor <low|medium|high>` preset, else the configured `recommendation.context_floor_default` resolved against `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768), else no floor at all. `cli/src/engine/results/contextFloor.ts` is the single reader of those two config keys in the codebase; `engine/bench.ps1` reaches it through the TS bridge (`result.context-floor`) rather than reimplementing the preset table in PowerShell. An unresolved floor is a valid, floor-free run -- it is never invented. A singleton frontier wins; multiple non-dominated alternatives return `no-winner / ambiguous_memory_tradeoff`.
+Experimental `lowest-memory-usable-chat` minimizes memory via an exact Pareto frontier over three axes: attributable VRAM, `ram_used_peak_mib`, and shared-allocation class. Eval is a constraint only, not an objective or tie-break. Run-config context must be at least the resolved context floor: an explicit token value, else a named preset, else the configured `recommendation.context_floor_default` resolved against `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768), else no floor at all. `cli/src/engine/results/contextFloor.ts` is the single resolver. An unresolved floor is a valid, floor-free run -- it is never invented. A singleton frontier wins; multiple non-dominated alternatives return `no-winner / ambiguous_memory_tradeoff`.
 
-Guided Run's wizard surfaces this as a "context floor" row, visible only when the selected category is `lowest-memory-usable-chat` (`GuidedRunView.tsx`, indented under the recommendation/eval-floor rows). It cycles the preset names returned by `contextFloor.ts`'s `contextFloorPresetNames()` (never a hardcoded `low`/`medium`/`high`) plus a `manual` option; landing on `manual` opens the shared `TargetNumberInputView` for an explicit token count rather than a second numeric editor. The row starts on `contextFloorDefaultPresetName()`'s result. `guidedRunReducer.ts`'s `ContextFloorSelection` is a preset-XOR-manual discriminated union (mirroring `LlamaDecisionLike`), so `buildAllArgs()` can only ever emit one of `-ContextFloor <name>` / `-ContextFloorTokens <N>` from it -- the "both set" state the PS side rejects is unrepresentable in the wizard, not merely unvalidated. The selection persists as `session.contextFloorSelection`, the same `onSessionChange` path every sibling wizard field uses.
+Guided Run's wizard surfaces this as a "context floor" row, visible only when the selected category is `lowest-memory-usable-chat` (`GuidedRunView.tsx`, indented under the recommendation/eval-floor rows). It cycles the preset names returned by `contextFloor.ts`'s `contextFloorPresetNames()` (never a hardcoded `low`/`medium`/`high`) plus a `manual` option; landing on `manual` opens the shared `TargetNumberInputView` for an explicit token count rather than a second numeric editor. The row starts on `contextFloorDefaultPresetName()`'s result. `guidedRunReducer.ts`'s `ContextFloorSelection` is a preset-XOR-manual discriminated union (mirroring `LlamaDecisionLike`), so a conflicting preset-plus-manual state is unrepresentable. The selection persists as `session.contextFloorSelection`, the same `onSessionChange` path every sibling wizard field uses.
 
 `experimental-frontier` is a diagnostic category that identifies the largest-capability configuration that technically runs. It accepts `crawl` decode, does not require target workload coverage, and returns `frontier-observed` — never `winner_selected` or a launcher. The claim states the configuration runs technically, not that it is recommended.
 
@@ -508,15 +535,16 @@ key removes that override and restores the default.
 ## Main files
 
 ```text
-cli/                    TypeScript CLI and migrated runtime logic
-cli/src/engine/bridge/  op registry + dispatcher for the PS-to-TS bridge
+cli/                    TypeScript CLI and runtime logic
+cli/src/engine/bench/   campaign, per-config execution, HTTP, and telemetry
+cli/src/engine/workflow/
+                        active Node Guided Run orchestration and support gate
 cli/src/reportV2/       modular TypeScript/CSS source for Report V2
 cli/scripts/build-report-v2.mjs
                         standalone Report V2 template builder
-engine/bridge.ps1       single PowerShell entry to the TS dispatcher
-engine/workflow.ps1     unified raw workflow orchestration
-engine/*.ps1            adapter, platform, and internal stage modules
-calibr.ps1              raw engine entrypoint
+doctor.ps1              narrow portable Doctor compatibility host
+engine/{doctor,platform,config,llama}.ps1
+                        retained Doctor-only modules
 report.template.html    self-contained diagnostics report
 report.v2.template.html generated self-contained dashboard report
 data/                   results, recommendation, and campaign inventories
@@ -526,8 +554,7 @@ The Report V2 source is type-checked separately and bundled with esbuild into
 one offline HTML template. CSS, JavaScript, and the report-sized brand assets
 are inlined, so opening the generated report does not require a local server or
 cross-origin file access. The generated template is checked in for the
-PowerShell adapter and npm package; edit the modular source, not the generated
-bundle.
+npm package; edit the modular source, not the generated bundle.
 
 The report exposes per-model diagnostics and, for targeted scopes, a canonical
 session recommendation and its linked measured rows. Visual references under

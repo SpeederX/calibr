@@ -1,3 +1,13 @@
+import {
+  Agent as HttpAgent,
+  request as httpRequest,
+  type IncomingMessage,
+} from "node:http";
+import {
+  Agent as HttpsAgent,
+  request as httpsRequest,
+} from "node:https";
+
 export interface ChatCompletionRequestOptions {
   prompt: string;
   maxTokens: number;
@@ -183,7 +193,43 @@ function finiteNumber(value: unknown): number | null {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  const parts: string[] = [];
+  const seen = new Set<object>();
+  let current: unknown = error;
+
+  for (let depth = 0; current !== undefined && current !== null && depth < 5; depth += 1) {
+    if (typeof current !== "object") {
+      const detail = String(current).trim();
+      if (detail && !parts.includes(detail)) parts.push(detail);
+      break;
+    }
+    if (seen.has(current)) break;
+    seen.add(current);
+
+    const record = current as Record<string, unknown>;
+    const message =
+      current instanceof Error
+        ? current.message
+        : typeof record.message === "string"
+          ? record.message
+          : "";
+    const code =
+      typeof record.code === "string" && record.code.trim()
+        ? record.code.trim()
+        : "";
+    const name =
+      current instanceof Error
+        ? current.name
+        : typeof record.name === "string"
+          ? record.name
+          : "";
+    const label = message.trim() || name.trim() || "unknown error";
+    const detail = `${code ? `[${code}] ` : ""}${label}`.slice(0, 500);
+    if (!parts.includes(detail)) parts.push(detail);
+    current = record.cause;
+  }
+
+  return (parts.length > 0 ? parts.join("; caused by ") : String(error)).slice(0, 1500);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -232,6 +278,80 @@ async function responseText(response: {
 function defaultFetch<T>(): T | undefined {
   return globalThis.fetch as unknown as T | undefined;
 }
+
+const nonStreamingHttpAgent = new HttpAgent({ keepAlive: true });
+const nonStreamingHttpsAgent = new HttpsAgent({ keepAlive: true });
+
+function incomingBody(response: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    response.on("data", (chunk: Buffer | Uint8Array | string) => {
+      chunks.push(
+        typeof chunk === "string"
+          ? Buffer.from(chunk)
+          : Buffer.isBuffer(chunk)
+            ? chunk
+            : Buffer.from(chunk),
+      );
+    });
+    response.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    response.once("error", reject);
+    response.once("aborted", () => {
+      const error = new Error("response aborted before completion");
+      Object.assign(error, { code: "ECONNRESET" });
+      reject(error);
+    });
+  });
+}
+
+// Node's bundled fetch/Undici has an independent response-header timeout that
+// can expire before the benchmark's configured deadline. The local
+// non-streaming llama-server requests use node:http instead, so the existing
+// AbortController is the single authoritative request deadline.
+const nativeNonStreamingFetch: FetchLike = async (url, init) => {
+  const target = new URL(url);
+  if (target.protocol !== "http:" && target.protocol !== "https:") {
+    throw new Error(`unsupported completion URL protocol: ${target.protocol}`);
+  }
+
+  return new Promise<FetchResponseLike>((resolve, reject) => {
+    const headers = {
+      ...init.headers,
+      "accept-encoding": "identity",
+      "content-length": String(Buffer.byteLength(init.body)),
+    };
+    const onResponse = (response: IncomingMessage): void => {
+      const body = incomingBody(response);
+      const status = response.statusCode ?? 0;
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => JSON.parse(await body),
+        text: async () => body,
+      });
+    };
+    const requestOptions = {
+      method: init.method,
+      headers,
+      signal: init.signal,
+    };
+    const request =
+      target.protocol === "https:"
+        ? httpsRequest(
+            target,
+            { ...requestOptions, agent: nonStreamingHttpsAgent },
+            onResponse,
+          )
+        : httpRequest(
+            target,
+            { ...requestOptions, agent: nonStreamingHttpAgent },
+            onResponse,
+          );
+
+    request.once("error", reject);
+    request.end(init.body);
+  });
+};
 
 export async function eraseLlamaSlot(
   baseUrl: string,
@@ -284,7 +404,7 @@ export function metricsFromLlamaTimings(
     prompt_ms: promptMs === null ? null : round(promptMs, 2),
     eval_n: predictedN,
     // llama.cpp can report sentinel-level throughput when a response emits too
-    // few tokens to time. Mirror the PowerShell guard before reporting it.
+    // few tokens to time. Preserve the established guard before reporting it.
     eval_tps:
       predictedN !== null &&
       predictedN >= 2 &&
@@ -397,15 +517,15 @@ function firstEventTimestamp(
   return events.find((event) => event.kind === kind)?.at_ms ?? null;
 }
 
-function tokenIntervals(events: StreamTelemetryEvent[]): number[] {
+function tokenIntervals(samples: LlamaTimings[]): number[] {
   const intervals: number[] = [];
-  for (let index = 1; index < events.length; index += 1) {
-    const previous = events[index - 1].timings;
-    const current = events[index].timings;
-    const previousN = finiteNumber(previous?.predicted_n) ?? 0;
-    const currentN = finiteNumber(current?.predicted_n) ?? 0;
-    const previousMs = finiteNumber(previous?.predicted_ms) ?? 0;
-    const currentMs = finiteNumber(current?.predicted_ms) ?? 0;
+  for (let index = 1; index < samples.length; index += 1) {
+    const previous = samples[index - 1];
+    const current = samples[index];
+    const previousN = finiteNumber(previous.predicted_n) ?? 0;
+    const currentN = finiteNumber(current.predicted_n) ?? 0;
+    const previousMs = finiteNumber(previous.predicted_ms) ?? 0;
+    const currentMs = finiteNumber(current.predicted_ms) ?? 0;
     const deltaN = currentN - previousN;
     const deltaMs = currentMs - previousMs;
 
@@ -416,6 +536,7 @@ function tokenIntervals(events: StreamTelemetryEvent[]): number[] {
 
 function deriveStreamMetrics(
   events: StreamTelemetryEvent[],
+  decodeTimingSamples: LlamaTimings[],
   ttfhMs: number | null,
   totalMs: number,
   timings: LlamaTimings | null,
@@ -428,21 +549,19 @@ function deriveStreamMetrics(
       .filter((value): value is number => value !== null)
       .sort((left, right) => left - right)[0] ?? null;
 
-  const timedEvents = events.filter(
-    (event) =>
-      finiteNumber(event.timings?.predicted_n) !== null &&
-      finiteNumber(event.timings?.predicted_ms) !== null,
+  // llama-server can carry the preceding request's timings on a
+  // prompt_progress frame. Decode metrics use only timing samples from this
+  // request's non-progress frames; those frames can legitimately have no text.
+  const firstToken = decodeTimingSamples.find(
+    (sample) => finiteNumber(sample.predicted_n) === 1,
   );
-  const firstToken = timedEvents.find(
-    (event) => finiteNumber(event.timings?.predicted_n) === 1,
-  );
-  const lastToken = timedEvents.at(-1);
-  const firstN = finiteNumber(firstToken?.timings?.predicted_n) ?? 0;
-  const firstMs = finiteNumber(firstToken?.timings?.predicted_ms) ?? 0;
-  const lastN = finiteNumber(lastToken?.timings?.predicted_n) ?? 0;
-  const lastMs = finiteNumber(lastToken?.timings?.predicted_ms) ?? 0;
+  const lastToken = decodeTimingSamples.at(-1);
+  const firstN = finiteNumber(firstToken?.predicted_n) ?? 0;
+  const firstMs = finiteNumber(firstToken?.predicted_ms) ?? 0;
+  const lastN = finiteNumber(lastToken?.predicted_n) ?? 0;
+  const lastMs = finiteNumber(lastToken?.predicted_ms) ?? 0;
 
-  const intervals = tokenIntervals(timedEvents);
+  const intervals = tokenIntervals(decodeTimingSamples);
   const deliveryGaps = events
     .filter((event) => event.kind === "reasoning" || event.kind === "answer")
     .map((event) => event.delivery_gap_ms)
@@ -451,9 +570,9 @@ function deriveStreamMetrics(
         value !== null && value !== undefined && Number.isFinite(value),
     );
 
-  const prefillMs =
-    finiteNumber(firstToken?.timings?.prompt_ms) ??
-    finiteNumber(timings?.prompt_ms);
+  // Final stream timings belong to the measured request. Do not take prompt
+  // time from a token sample because progress frames may expose stale state.
+  const prefillMs = finiteNumber(timings?.prompt_ms);
   const intervalP95 = percentile(intervals, 0.95);
   const gapMedian = percentile(deliveryGaps, 0.5);
   const gapP95 = percentile(deliveryGaps, 0.95);
@@ -475,7 +594,9 @@ function deriveStreamMetrics(
     server_ttft_ms:
       firstToken && prefillMs !== null ? round(prefillMs + firstMs, 2) : null,
     tpot_ms:
-      lastN > firstN ? round((lastMs - firstMs) / (lastN - firstN), 3) : null,
+      firstToken && lastN > firstN
+        ? round((lastMs - firstMs) / (lastN - firstN), 3)
+        : null,
     itl_p95_ms: intervalP95 === null ? null : round(intervalP95, 3),
     delivery_gap_median_ms: gapMedian === null ? null : round(gapMedian, 2),
     delivery_gap_p95_ms: gapP95 === null ? null : round(gapP95, 2),
@@ -492,8 +613,7 @@ function deriveStreamMetrics(
 export async function runNonStreamingChatCompletion(
   options: RunNonStreamingChatCompletionOptions,
 ): Promise<NonStreamingChatCompletionResult> {
-  const fetchImpl = options.fetchImpl ?? defaultFetch<FetchLike>();
-  if (!fetchImpl) throw new Error("fetch is not available in this runtime");
+  const fetchImpl = options.fetchImpl ?? nativeNonStreamingFetch;
 
   const nowMs = options.nowMs ?? Date.now;
   const started = nowMs();
@@ -566,7 +686,12 @@ export function analyzeChatCompletionStream(
         contentChunkCount += 1;
         firstContentAt ??= chunk.atMs;
       }
-      timings = extractTimings(event.value) ?? timings;
+      // llama-server can emit the preceding KV-fill request's timings on a
+      // trailing prompt_progress frame. Those frames are telemetry, not the
+      // completion's final timings.
+      if (!extractPromptProgress(event.value)) {
+        timings = extractTimings(event.value) ?? timings;
+      }
     }
   }
 
@@ -710,6 +835,7 @@ export async function runStreamingChatCompletion(
       typeof TextDecoder === "undefined" ? null : new TextDecoder();
     const chunks: TimedStreamChunk[] = [];
     const telemetryEvents: StreamTelemetryEvent[] = [];
+    const decodeTimingSamples: LlamaTimings[] = [];
     let buffer = "";
     let eventIndex = 0;
     let streamOpened = false;
@@ -743,6 +869,13 @@ export async function runStreamingChatCompletion(
             timings,
             prompt_progress: promptProgress,
           });
+        } else if (
+          finiteNumber(timings?.predicted_n) !== null &&
+          finiteNumber(timings?.predicted_ms) !== null
+        ) {
+          // Keep timing-only frames: llama-server may emit the first decoded
+          // token with content:null. They are metric inputs, not UI telemetry.
+          decodeTimingSamples.push(timings as LlamaTimings);
         }
 
         const deltas = extractTextDeltas(parsed.value);
@@ -796,6 +929,7 @@ export async function runStreamingChatCompletion(
     const analyzed = analyzeChatCompletionStream(chunks, 0);
     const latency = deriveStreamMetrics(
       telemetryEvents,
+      decodeTimingSamples,
       ttfhMs,
       totalMs,
       analyzed.timings,

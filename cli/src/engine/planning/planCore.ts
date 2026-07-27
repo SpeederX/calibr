@@ -1,6 +1,12 @@
 import type { GgufBlockTensorBytes } from "./offloadEstimator.js";
 import { inferRowRole, type RowRole } from "../rowRole.js";
 import { freemem } from "node:os";
+import { resolve } from "node:path";
+import {
+  adaptivePlacementValues,
+  applyAdaptiveCalibrationProvenance,
+  type AdaptivePlanProvenance,
+} from "./adaptiveCalibrationPlan.js";
 
 export interface PlanMeta {
   path: string;
@@ -36,11 +42,16 @@ export interface PlanConfig {
     cpu_cores_physical?: number | null;
     cpu_threads_logical?: number | null;
     system_ram_available_mib?: number | null;
+    gpu_name?: string | null;
+    vram_total_mib?: number | null;
+    vram_budget_source?: string | null;
   };
   planning?: {
     overhead_mib?: number | null;
     moecpu_sweep?: number[] | null;
     offload_sweep?: number[] | null;
+    offload_planning?: Record<string, unknown> | null;
+    moe_planning?: Record<string, unknown> | null;
     kv_rescue?: {
       enabled?: boolean | null;
       min_context_tokens?: number | null;
@@ -55,7 +66,8 @@ export interface PlanConfig {
       context_reserve_tokens?: number | null;
     } | null;
   };
-  bench?: { n_predict?: number | null };
+  bench?: { n_predict?: number | null; wait_sec_ready?: number | null };
+  llama_server_exe?: string | null;
   context_candidates?: ContextCandidate[] | null;
   max_context_cap?: number | null;
   base_args?: string | null;
@@ -85,6 +97,10 @@ export interface Preset {
 
 export interface PlanOptions {
   model?: string | null;
+  /** One exact local GGUF path, used by optimize-model and local planning. */
+  modelPath?: string | null;
+  /** Exact local GGUF paths, available only to compare-models planning. */
+  modelPaths?: string[] | null;
   level?: string | null;
   contextSizes?: number[] | null;
   presetMaxCtx?: number | null;
@@ -94,6 +110,61 @@ export interface PlanOptions {
   optimizeTarget?: OptimizeModelPlanTarget | null;
   compareTarget?: CompareModelsPlanTarget | null;
   q4RescueSupported?: boolean;
+  /** Resolved by the live planner before this pure function is called. */
+  adaptiveCalibrations?: Record<string, AdaptivePlanProvenance>;
+  adaptiveSupportsFit?: boolean;
+  /** When supplied by the live capability check, applies the MoE capability gate. */
+  adaptiveSupportsMoe?: boolean;
+}
+
+function exactModelPaths(opts: PlanOptions, compareMode: boolean): string[] {
+  const modelPath = opts.modelPath?.trim() ?? "";
+  const modelPaths = (opts.modelPaths ?? []).map((path) => path.trim()).filter(Boolean);
+  if (modelPath && modelPaths.length > 0) {
+    throw new Error("modelPath and modelPaths cannot be used together");
+  }
+  if (modelPaths.length > 0 && !compareMode) {
+    throw new Error("modelPaths is available only for compare-models planning");
+  }
+  return modelPath ? [modelPath] : modelPaths;
+}
+
+function hasSelectedModelPath(meta: PlanMeta, exactPaths: readonly string[]): boolean {
+  if (exactPaths.length === 0) return true;
+  try {
+    const candidate = resolve(meta.path);
+    return exactPaths.some((path) => {
+      const requested = resolve(path);
+      return process.platform === "win32"
+        ? candidate.toLowerCase() === requested.toLowerCase()
+        : candidate === requested;
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Apply the model gates that precede adaptive calibration:
+ * model-name regex, exact local path(s), then the catalog-backed level gate.
+ * Both live calibration and final plan expansion must consume this selection.
+ */
+export function selectPlanCatalog(
+  catalog: readonly PlanMeta[],
+  modelsCatalog: readonly CatalogEntry[],
+  presets: Readonly<Record<string, Preset>>,
+  opts: PlanOptions = {},
+): PlanMeta[] {
+  const selectedPaths = exactModelPaths(opts, opts.benchmarkScope === "compare-models");
+  const modelPattern = opts.model ? new RegExp(opts.model, "i") : null;
+  const levelMap = getCatalogLevelMap([...modelsCatalog], { ...presets });
+  return catalog.filter((meta) => {
+    if (modelPattern && !modelPattern.test(meta.model)) return false;
+    if (!hasSelectedModelPath(meta, selectedPaths)) return false;
+    const name = baseName(meta.path).toLowerCase();
+    const level = name && levelMap[name] ? levelMap[name] : null;
+    return !opts.level || level === opts.level;
+  });
 }
 
 export interface CompareModelsPlanTarget {
@@ -168,6 +239,19 @@ export interface PlanItem {
   target_primary_kv_profile?: string | null;
   target_primary_kv_profile_provenance?: string | null;
   placement_kv_profile?: string | null;
+  planning_mode?: string | null;
+  calibration_id?: string | null;
+  predicted_fit_layers?: number | null;
+  verified_fit_layers?: number | null;
+  first_spill_layers?: number | null;
+  structural_n_cpu_moe?: number | null;
+  predicted_n_cpu_moe?: number | null;
+  verified_n_cpu_moe?: number | null;
+  first_spill_n_cpu_moe?: number | null;
+  fit_offset?: number | null;
+  probe_count?: number | null;
+  calibration_cache_hit?: boolean | null;
+  calibration_cache_age_hours?: number | null;
 }
 
 function asInt(value: unknown, fallback = 0): number {
@@ -186,7 +270,7 @@ function hasFlag(args: string, flag: string): boolean {
   return args.split(/\s+/).includes(flag);
 }
 
-interface MmapPlanPolicy {
+export interface MmapPlanPolicy {
   baseArgs: string;
   mode: PlanItem["mmap_mode"];
   reason: string | null;
@@ -194,7 +278,7 @@ interface MmapPlanPolicy {
   ramAvailableBeforeLoadMib: number | null;
 }
 
-function modelBaseArgs(
+export function modelBaseArgs(
   meta: Pick<PlanMeta, "path" | "size_mib" | "mmproj_mib">,
   base: string,
   ramAvailableBeforeLoadMib: number,
@@ -227,6 +311,24 @@ function modelBaseArgs(
     nommapRequiredMib,
     ramAvailableBeforeLoadMib,
   };
+}
+
+/**
+ * The base string used by invokePlan before its per-model mmap policy.
+ * Keeping this public lets live calibration use precisely the argv that the
+ * generated plan will later run, including the automatic thread settings.
+ */
+export function plannerBaseArgs(cfg: PlanConfig): string {
+  const threads = cfg.hardware?.cpu_cores_physical
+    ? ` --threads ${cfg.hardware.cpu_cores_physical} --threads-batch ${cfg.hardware.cpu_threads_logical ?? cfg.hardware.cpu_cores_physical}`
+    : "";
+  return `${cfg.base_args ?? ""}${threads}`;
+}
+
+/** The contemporaneous host-RAM input shared by planning and live calibration. */
+export function plannerRamAvailableBeforeLoadMib(cfg: PlanConfig): number {
+  return asInt(cfg.hardware?.system_ram_available_mib)
+    || Math.trunc(freemem() / 1024 / 1024);
 }
 
 export function contextCandidateKv(candidate: {
@@ -581,10 +683,12 @@ export function invokePlan(
   const compareMode = opts.benchmarkScope === "compare-models";
   const optimizeTarget = optimizeMode ? validateOptimizeTarget(opts.optimizeTarget, cfg) : null;
   const compareTarget = compareMode ? validateCompareTarget(opts.compareTarget) : null;
+  const selectedCatalog = selectPlanCatalog(catalog, modelsCatalog, presets, opts);
   if (optimizeMode) {
-    if (!opts.model) throw new Error("optimize-model requires one selected model");
-    const pattern = new RegExp(opts.model, "i");
-    const targets = new Set(catalog.filter((meta) => pattern.test(meta.model)).map((meta) => `${meta.path}\u0000${meta.variant}`));
+    if (!opts.model && !opts.modelPath && !(opts.modelPaths?.length)) {
+      throw new Error("optimize-model requires one selected model");
+    }
+    const targets = new Set(selectedCatalog.map((meta) => `${meta.path}\u0000${meta.variant}`));
     if (targets.size !== 1) {
       throw new Error(`optimize-model requires exactly one model path/variant; resolved ${targets.size}`);
     }
@@ -595,12 +699,8 @@ export function invokePlan(
     globalCtxCap = opts.presetMaxCtx;
   }
 
-  const threads = cfg.hardware?.cpu_cores_physical
-    ? ` --threads ${cfg.hardware.cpu_cores_physical} --threads-batch ${cfg.hardware.cpu_threads_logical ?? cfg.hardware.cpu_cores_physical}`
-    : "";
-  const base = `${cfg.base_args ?? ""}${threads}`;
-  const ramAvailableBeforeLoadMib = asInt(cfg.hardware?.system_ram_available_mib)
-    || Math.trunc(freemem() / 1024 / 1024);
+  const base = plannerBaseArgs(cfg);
+  const ramAvailableBeforeLoadMib = plannerRamAvailableBeforeLoadMib(cfg);
   const levelMap = getCatalogLevelMap(modelsCatalog, presets);
   const contextMap = getCatalogMaxContextMap(modelsCatalog);
 
@@ -624,19 +724,27 @@ export function invokePlan(
   }
 
   const plan: PlanItem[] = [];
-  for (const meta of catalog) {
-    if (opts.model && !new RegExp(opts.model, "i").test(meta.model)) continue;
-
-    const sweep = getSweepKind(meta, cfg);
+  for (const meta of selectedCatalog) {
+    let sweep = getSweepKind(meta, cfg);
+    const adaptive = opts.adaptiveCalibrations?.[meta.path];
+    const unsupportedMoe = meta.is_moe && opts.adaptiveSupportsMoe === false;
+    // The offload calibration can prove that full residency is safe, in which
+    // case the live planner changes the sweep to context.
+    if (!meta.is_moe && adaptive?.calibration?.calibrated === true
+      && (adaptive.calibration.mode === "context" || adaptive.calibration.mode === "offload")) {
+      sweep = adaptive.calibration.mode;
+    }
     const name = baseName(meta.path).toLowerCase();
     const level = name && levelMap[name] ? levelMap[name] : null;
-    if (opts.level && level !== opts.level) continue;
 
     const perModelCap = name && contextMap[name] ? contextMap[name] : asInt(meta.gguf_context_length);
     const mmapPolicy = modelBaseArgs(meta, base, ramAvailableBeforeLoadMib, asInt(cfg.hardware?.vram_driver_usable_mib ?? cfg.hardware?.vram_budget_mib));
     const perModelBase = mmapPolicy.baseArgs;
-    const suffix = perModelBase ? ` ${perModelBase}` : "";
+    const fitArg = adaptive?.calibration?.calibrated === true && opts.adaptiveSupportsFit === true ? " --fit off" : "";
+    const suffix = `${perModelBase ? ` ${perModelBase}` : ""}${fitArg}`;
+    const modelPlanStart = plan.length;
     if (optimizeTarget) {
+      if (unsupportedMoe) throw new Error("optimize-model requires llama-server --n-cpu-moe support for MoE models");
       if (!testCtxAllowedForModel(optimizeTarget.contextTokens, globalCtxCap, perModelCap)) {
         throw new Error(`target context ${optimizeTarget.contextTokens} exceeds the selected model or session cap`);
       }
@@ -644,11 +752,15 @@ export function invokePlan(
       if (sweep === "context") {
         placementSpecs.push({ args: "--gpu-layers 99", label: "resident_ngl_99" });
       } else if (sweep === "moe-cpu") {
-        for (const value of cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]) {
+        for (const value of (adaptive
+          ? adaptivePlacementValues("moe-cpu", adaptive.calibration)
+          : (cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]))) {
           placementSpecs.push({ args: `--gpu-layers 99 --n-cpu-moe ${value}`, label: `ncpumoe_${value}` });
         }
       } else {
-        for (const value of cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]) {
+        for (const value of (adaptive
+          ? adaptivePlacementValues("offload", adaptive.calibration)
+          : (cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]))) {
           placementSpecs.push({ args: `--gpu-layers ${value}`, label: `ngl_${value}` });
         }
       }
@@ -672,10 +784,15 @@ export function invokePlan(
         ));
       };
       for (const spec of placementSpecs) addPlacement(spec);
+      if (adaptive) for (const item of plan.slice(modelPlanStart)) {
+        applyAdaptiveCalibrationProvenance(item, adaptive);
+      }
       continue;
     }
-    const modelPlanStart = plan.length;
     plan.push(newPlanItem(meta, sweep, level, "", "vanilla_llama_cpp", {}, "vanilla"));
+    // Retain only the vanilla control when the selected
+    // llama-server cannot express MoE CPU-expert placement.
+    if (unsupportedMoe) continue;
     if (sweep === "context") {
       let modelCandidates = !ctxOverride && perModelCap > 0
         ? ctxCandidates.map((candidate) => candidate.ctx === perModelCap
@@ -745,7 +862,9 @@ export function invokePlan(
       const includeCtxInLabel = Boolean(ctxOverride) || strategyContexts.length > 1;
       for (const candidate of strategyContexts) {
         const kv = contextCandidateKv(candidate);
-        for (const n of cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]) {
+        for (const n of (adaptive
+          ? adaptivePlacementValues("moe-cpu", adaptive.calibration)
+          : (cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]))) {
           const label = `${includeCtxInLabel ? `ctx=${candidate.ctx}_` : ""}ncpumoe_${n}`;
           const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --n-cpu-moe ${n} --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
           plan.push(newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy));
@@ -756,7 +875,9 @@ export function invokePlan(
       const includeCtxInLabel = Boolean(ctxOverride) || strategyContexts.length > 1;
       for (const candidate of strategyContexts) {
         const kv = contextCandidateKv(candidate);
-        for (const n of cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]) {
+        for (const n of (adaptive
+          ? adaptivePlacementValues("offload", adaptive.calibration)
+          : (cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]))) {
           const label = `${includeCtxInLabel ? `ctx=${candidate.ctx}_` : ""}ngl_${n}`;
           const args = `--ctx-size ${candidate.ctx} --gpu-layers ${n} --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
           plan.push(newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy));
@@ -765,6 +886,9 @@ export function invokePlan(
     }
     if (compareTarget) {
       for (const item of plan.slice(modelPlanStart)) applyCompareTarget(item, compareTarget);
+    }
+    if (adaptive) {
+      for (const item of plan.slice(modelPlanStart)) applyAdaptiveCalibrationProvenance(item, adaptive);
     }
   }
   return plan;

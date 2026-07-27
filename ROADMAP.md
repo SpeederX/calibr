@@ -20,8 +20,10 @@ git show 0d73f11:ROADMAP.md
 Phase 1 is the installable Node.js + Ink CLI with guided run, local/catalog
 model intake, benchmark execution, and report inspection.
 
-PowerShell remains the raw engine adapter and fallback while TypeScript absorbs
-the pieces that need better UX, portability, telemetry, and testability.
+Supported execution is entirely Node-owned and unsupported backends stop
+explicitly. PowerShell is confined to the current Doctor compatibility host
+and the Windows dialog/counter helpers; replacing those requires preserving
+their visible or measurement contracts.
 
 Later phases are conditional:
 
@@ -45,7 +47,7 @@ Focus:
 - NVIDIA usable VRAM budget from driver `FB Reserved`;
 - confidence, noise, and claim-gating rules;
 - raw control vs fair/diagnostic rows, with clear row roles;
-- report memory footprint reduction, especially PowerShell report generation;
+- report memory footprint reduction;
 - updated README / METRICS / HOW-IT-WORKS once the policy stabilizes.
 
 Exit criteria:
@@ -61,8 +63,8 @@ Exit criteria:
 
 ## 0.1.9 — guided-run scope and advanced control polish
 
-Goal: make guided run flexible enough for real users without forcing raw
-PowerShell flags.
+Goal: make guided run flexible enough for real users without hidden maintenance
+interfaces.
 
 Focus:
 
@@ -78,7 +80,7 @@ Focus:
 Exit criteria:
 
 - users can express the common benchmark scopes from guided run;
-- raw flags are no longer required for normal local-folder or catalog runs;
+- the app exposes every supported local-folder and catalog run control;
 - preflight explains model count, config count, expected runtime, downloads, and
   likely disk/memory pressure.
 

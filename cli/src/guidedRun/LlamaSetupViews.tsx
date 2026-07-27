@@ -28,7 +28,7 @@ export function LlamaSourceView({ cursor, onCursorChange, onChooseDownload, onCh
   });
 
   const sourceRows = [
-    "download official llama.cpp",
+    "download official NVIDIA CUDA llama.cpp",
     "scan existing llama-server",
     "back",
   ];
@@ -66,15 +66,15 @@ export function LlamaDownloadVersionView({ value, error, onChange, onSubmit, onB
     if (key.escape) { onBack(); return; }
     if (key.return) { onSubmit(); return; }
     if (key.backspace || key.delete) { onChange(value.slice(0, -1)); return; }
-    if (input && /^[bB0-9]+$/.test(input)) { onChange((value + input).slice(0, 5)); }
+    if (input && /^[bB0-9]+$/.test(input)) { onChange((value + input).slice(0, 11)); }
   });
 
   return (
     <Box flexDirection="column">
-      <Text bold color="cyan">download llama.cpp</Text>
+      <Text bold color="cyan">download NVIDIA CUDA llama.cpp</Text>
       <Box marginTop={1} flexDirection="column">
         <Text>build tag: <Text color="cyan">{value || "(latest)"}</Text></Text>
-        <Text dimColor>Enter bNNNN or NNNN, 1-4 digits. Leave empty for latest.</Text>
+        <Text dimColor>Enter b&lt;number&gt; or digits only. Leave empty for latest.</Text>
         {error && <Text color="red">{error}</Text>}
       </Box>
       <Box marginTop={1}><Text dimColor>type build | enter continue | backspace edit | esc back</Text></Box>
@@ -135,7 +135,7 @@ export function LlamaNoLocalView({ onDownload, onCancel }: LlamaNoLocalViewProps
       <Text bold color="yellow">no local llama-server found</Text>
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>calibr did not find llama-server on PATH, in its llama-bin folder, or nearby folders.</Text>
-        <Text>Press <Text color="cyan">enter</Text> to download official llama.cpp, or <Text color="cyan">q</Text> to go back.</Text>
+        <Text>Press <Text color="cyan">enter</Text> to download official NVIDIA CUDA llama.cpp, or <Text color="cyan">q</Text> to go back.</Text>
       </Box>
     </Box>
   );

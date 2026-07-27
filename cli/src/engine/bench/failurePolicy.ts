@@ -53,7 +53,7 @@ export interface RuntimeFailure {
 export interface FailureClassificationInput {
   ok?: boolean | null;
   ready?: boolean | null;
-  readinessReason?: "ready" | "timeout" | "exited" | null;
+  readinessReason?: "ready" | "timeout" | "exited" | "aborted" | null;
   error?: string | null;
   stderr?: string | null;
   fitStatus?: string | null;
@@ -229,6 +229,10 @@ function classifyFailure(
     };
   }
 
+  if (input.readinessReason === "aborted") {
+    return { cause: "user_cancelled", phase: "readiness" };
+  }
+
   if (
     /user cancel|cancelled by user|canceled by user|SIGINT|SIGTERM/i.test(
       combined,
@@ -261,7 +265,7 @@ function classifyFailure(
   }
 
   if (
-    /timed? ?out|operation was aborted|AbortError|headers timeout|body timeout/i.test(
+    /timed? ?out|operation was aborted|AbortError|headers timeout|body timeout|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT/i.test(
       combined,
     )
   ) {

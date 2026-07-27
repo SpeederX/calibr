@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { computeGgufHeaderMetadata, compareGgufSignature, isUnreadableGguf } from "../dist/engine/discover/ggufMetadata.js";
 
-// Mirrors the offset-delta sizing of engine/discover.ps1 Get-GgufHeaderMetadata:
+// Locks the established offset-delta tensor sizing contract:
 // each tensor's bytes = gap to the next tensor's offset (last -> file end), split
 // into global / expert / per-block.
 test("computeGgufHeaderMetadata splits global/expert/per-block bytes via offset deltas", () => {

@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildOffloadProbeArgs, calibrateOffload } from "../dist/engine/planning/offloadCalibration.js";
-import { validateOffloadCalibrationPayload } from "../dist/engine/bridge/planningOps.js";
+import { buildOffloadProbeArgs, calibrateOffload, validateOffloadCalibrationPayload } from "../dist/engine/planning/offloadCalibration.js";
 
 const MiB = 1024 * 1024;
 const metric = (gpu = 500) => ({

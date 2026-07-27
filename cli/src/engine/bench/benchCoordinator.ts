@@ -6,10 +6,11 @@ import {
   runFromPayload,
   type BenchRunnerDeps,
   type BenchRunnerOutput,
-} from "../bridge/benchOps.js";
+} from "./benchRunner.js";
 import { collectMetricSample, type MetricSample } from "./metricsPoller.js";
 import {
   aggregateBenchResult,
+  benchItemProvenance,
   deriveStorageDiagnostics,
   finalizeBenchRun,
   getFailureReason,
@@ -45,6 +46,8 @@ export interface BenchCoordinatorPayload {
   runs: number;
   minimalPolling?: boolean;
   eventFile: string;
+  /** Keep an existing campaign event stream and append this config's events. */
+  appendEvents?: boolean;
   logFile: string;
   parentPid?: number;
   session?: ResultCoreSession;
@@ -69,11 +72,20 @@ export interface CoordinatorDeps {
   now?: () => Date;
   clockMs?: () => number;
   inspectLlama?: (executable: string) => LlamaCapabilities;
+  abortSignal?: AbortSignal;
 }
 
 const sleepDefault = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 const activeChildren = new Set<ChildProcess>();
+
+function throwIfCoordinatorAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  throw reason instanceof Error
+    ? reason
+    : new Error(typeof reason === "string" ? reason : "bench campaign aborted");
+}
 
 export interface ProductionStreamState {
   inferencePhase:
@@ -202,7 +214,8 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function splitArgs(value: string | undefined): string[] {
+/** Tokenization used for the argv passed to llama-server by the Node runner. */
+export function splitArgs(value: string | undefined): string[] {
   const input = String(value ?? "");
   const args: string[] = [];
   let current = "";
@@ -572,6 +585,7 @@ function failureResult(
 ): Record<string, unknown> {
   const result = {
     ...item,
+    ...benchItemProvenance(item),
     ...run,
     ok: false,
     bench_session_id: session?.bench_session_id || "unknown",
@@ -743,7 +757,7 @@ function finalizeRunAttempt(options: {
   stderr: string;
   executable: string;
   args: string[];
-  readinessReason: "ready" | "timeout" | "exited" | null;
+  readinessReason: "ready" | "timeout" | "exited" | "aborted" | null;
   attemptIndex: number;
   maxAttempts: number;
 }): BenchRun {
@@ -984,6 +998,7 @@ async function runOne(
   try {
     readiness = await waitReady(baseUrl, timeoutMs, 250, {
       isExited: () => child.exitCode !== null || spawnError !== null,
+      abortSignal: deps.abortSignal,
     });
   } catch (error) {
     const message = `server readiness check failed: ${errorMessage(error)}`;
@@ -1239,8 +1254,9 @@ export async function runBenchCoordinator(
   payload: BenchCoordinatorPayload,
   deps: CoordinatorDeps = {},
 ): Promise<BenchCoordinatorOutput> {
+  throwIfCoordinatorAborted(deps.abortSignal);
   mkdirSync(dirname(payload.eventFile), { recursive: true });
-  writeFileSync(payload.eventFile, "", "utf8");
+  if (!payload.appendEvents) writeFileSync(payload.eventFile, "", "utf8");
   writeFileSync(payload.logFile, "", "utf8");
   const runs: BenchRun[] = [];
   const attempts: BenchRun[] = [];
@@ -1280,9 +1296,11 @@ export async function runBenchCoordinator(
     const maxAttempts = 3;
     let effectivePayload = payload;
     for (let i = 0; i < count; i++) {
+      throwIfCoordinatorAborted(deps.abortSignal);
       if (count > 1) emit(payload.eventFile, `  run ${i + 1}/${count}`);
       let completed = false;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        throwIfCoordinatorAborted(deps.abortSignal);
         if (attempt > 1)
           emit(payload.eventFile, `  retry ${attempt}/${maxAttempts}`);
         const run = await runAttemptSafely(
@@ -1293,6 +1311,7 @@ export async function runBenchCoordinator(
           attempt,
           maxAttempts,
         );
+        throwIfCoordinatorAborted(deps.abortSignal);
         attempts.push(run);
         if (run.ok === true) {
           runs.push(run);
@@ -1305,6 +1324,7 @@ export async function runBenchCoordinator(
             "  mmap rescue: no-mmap load OOM, retrying same config with mmap",
           );
           effectivePayload = mmapRescuePayload(effectivePayload, run);
+          throwIfCoordinatorAborted(deps.abortSignal);
           const rescueRun = await runAttemptSafely(
             effectivePayload,
             i,
@@ -1313,6 +1333,7 @@ export async function runBenchCoordinator(
             attempt,
             maxAttempts,
           );
+          throwIfCoordinatorAborted(deps.abortSignal);
           attempts.push(rescueRun);
           if (rescueRun.ok === true) {
             runs.push(rescueRun);
@@ -1375,6 +1396,7 @@ export async function runBenchCoordinator(
         };
       }
     }
+    throwIfCoordinatorAborted(deps.abortSignal);
     const result = aggregateBenchResult({
       item: effectivePayload.item,
       cfg: effectivePayload.cfg,

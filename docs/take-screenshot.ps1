@@ -8,7 +8,7 @@ $out = Join-Path $PSScriptRoot "report-complete.png"
 $temp = Join-Path $env:TEMP "calibr-report-all-sessions.html"
 
 if (-not (Test-Path $report)) {
-    throw "report.html not found at $report. Run '.\calibr.ps1 report' first."
+    throw "report.html not found at $report. Publish a report from the calibr results view first."
 }
 
 $edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"

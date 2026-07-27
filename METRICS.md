@@ -98,11 +98,10 @@ from an explicit token count (provenance `manual`), else a named preset
 (provenance `preset:<name>`, from `recommendation.context_floor_presets`),
 else the configured `recommendation.context_floor_default` resolved against
 those same presets. `cli/src/engine/results/contextFloor.ts` is the single
-reader of both config keys; `engine/bench.ps1` writes the resolved pair into
-`policy_contract.constraints` at inventory time by calling that resolver
-through the TS bridge rather than reimplementing the preset table. When
-nothing resolves, both fields are `null` -- this is a valid, unconstrained
-run, not a missing-input error: `validateGuidedWinnerConstraints` only
+resolver and the Node campaign writes the resolved pair into
+`policy_contract.constraints` at inventory time. When nothing resolves, both
+fields are `null` -- this is a valid, unconstrained run, not a missing-input
+error: `validateGuidedWinnerConstraints` only
 requires provenance when a floor token count is actually present, and other
 categories ignore both fields entirely.
 
@@ -425,7 +424,11 @@ server_ttft_ms = prompt_ms + predicted_ms at predicted_n = 1
 
 This is available only when the installed llama-server build emits a timing
 sample for the first decoded token. calibr leaves it null rather than deriving
-it from client delivery timestamps.
+it from client delivery timestamps. Decode timing samples and final
+`prompt_ms` come only from non-`prompt_progress` frames in the measured
+request. `prompt_progress` remains useful live telemetry, but cannot supply
+official TTFT, TPOT, ITL, or prefill timing because llama-server can attach the
+preceding request's timing state to those frames.
 
 ### `eval_tps`
 

@@ -2,7 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
 import { render } from "ink-testing-library";
-import { Layer2PolicySummary, policySummary } from "../dist/resultMenu/ResultView.js";
+import {
+  Layer2PolicySummary,
+  policySummary,
+  resultRerunRequest,
+} from "../dist/resultMenu/ResultView.js";
 
 const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
@@ -48,6 +52,13 @@ test("crawl policy summaries preserve the exclusive floor operator", () => {
     category: "right-sized",
     constraints: { evalFloorProfile: "crawl", evalFloorTps: 0 },
   }), /crawl > 0 tok\/s/);
+});
+
+test("the Results rerun action enters the dedicated Node command boundary", () => {
+  assert.deepEqual(resultRerunRequest({ id: "row-1" }), {
+    args: ["rerun", "-Id", "row-1", "-Force"],
+    label: "rerun row-1",
+  });
 });
 
 test("Layer 2 results summarize exact winners, alternatives, and no-winner classes", async () => {

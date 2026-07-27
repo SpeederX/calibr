@@ -21,7 +21,6 @@ import {
   CALIBR_LOCAL_CFG,
   CALIBR_LOGS_DIR,
   CALIBR_PLAN,
-  CALIBR_PS1,
   CALIBR_RECOMMENDATION,
   CALIBR_REPORT,
   CALIBR_REPORT_V2,
@@ -62,8 +61,11 @@ import {
 } from "./engineHost/catalogData.js";
 export * from "./engineHost/catalogData.js";
 export * from "./engineHost/engineEnv.js";
-import { captureEngine } from "./engineHost/psProcess.js";
-export * from "./engineHost/psProcess.js";
+export * from "./engineHost/processCommon.js";
+export * from "./engineHost/nodeProcess.js";
+export * from "./engineHost/guidedProcess.js";
+export * from "./engine/setup/llamaSetup.js";
+export * from "./engine/setup/hardwareDetection.js";
 export * from "./engineHost/doctor.js";
 export * from "./engineHost/systemOpeners.js";
 

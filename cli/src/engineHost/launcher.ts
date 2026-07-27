@@ -16,8 +16,8 @@ export interface LlamaServerCandidate {
 export function normalizeLlamaBuildInput(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return "";
-  if (/^\d{1,4}$/.test(trimmed)) return `b${trimmed}`;
-  if (/^b\d{1,4}$/i.test(trimmed)) return `b${trimmed.slice(1)}`;
+  if (/^\d{1,10}$/.test(trimmed)) return `b${trimmed}`;
+  if (/^b\d{1,10}$/i.test(trimmed)) return `b${trimmed.slice(1)}`;
   return null;
 }
 

@@ -238,12 +238,10 @@ Recommendation categories are:
 New Guided `optimize-model` sessions preselect `best-balanced-config`; users
 may switch to `fastest-usable-eval`, `right-sized`, `best-long-context`, or
 `lowest-memory-usable-chat`. Guided `compare-models` uses
-`best-balanced-model`. `experimental-frontier` is not offered by the wizard:
-`optimize-model` sessions are constrained to exactly one `model_path`/variant
-(see `Initialize-OptimizeModelInventory` in `engine/bench.ps1`), so its
-cross-candidate capability ranking would be a no-op there; it remains
-selectable via `-RecommendationCategory experimental-frontier` on the raw
-CLI against a multi-model scope.
+`best-balanced-model`. `experimental-frontier` remains a result-policy
+taxonomy but is not offered by the current UI: `optimize-model` sessions are
+constrained to exactly one `model_path`/variant, so its cross-candidate
+capability ranking would be a no-op there.
 
 `crawl`, `slow`, `chat`, `fast-chat`, `coding-agent`, and
 `ultra-fast` are eval-floor profiles, not categories. They reuse the
@@ -257,7 +255,7 @@ in the policy input.
 
 A configurable minimum context-token threshold for `lowest-memory-usable-chat` eligibility. Configured via `recommendation.context_floor_presets` (low=8192, medium=16384, high=32768) and `context_floor_default` in `config.default.json`. The resolved value and its provenance (`preset:<name>` or `manual`) travel in the policy input. A run config with context below the resolved floor is ineligible (`context_below_floor`).
 
-Resolution rule, in order: an explicit token count (`-ContextFloorTokens`, provenance `manual`) beats a named preset (`-ContextFloor <low|medium|high>`, provenance `preset:<name>`) beats the configured `context_floor_default` resolved against the same presets beats no floor at all. `cli/src/engine/results/contextFloor.ts` is the single reader of `context_floor_presets` / `context_floor_default` in the codebase; PowerShell (`engine/bench.ps1`) reaches it through the TS bridge instead of reimplementing the preset table. An unresolved floor is a valid, floor-free run, not an error, unless the caller explicitly requested a preset or token count that failed to resolve.
+Resolution rule, in order: an explicit manual token count (provenance `manual`) beats a named preset (provenance `preset:<name>`) beats the configured `context_floor_default` resolved against the same presets, which beats no floor at all. `cli/src/engine/results/contextFloor.ts` is the single resolver of `context_floor_presets` / `context_floor_default`. An unresolved floor is a valid, floor-free run, not an error, unless the caller explicitly requested a preset or token count that failed to resolve.
 
 For capability ordering, `total_params_b` is derived from GGUF tensor
 shapes and must carry `total_params_source`. MoE
@@ -359,8 +357,10 @@ increment.
 
 ### Shared allocation
 
-GPU-addressable system memory above the pre-run baseline. On Windows this is
-WDDM shared memory; on supported AMD/Linux setups it is GTT.
+GPU-addressable system memory above the pre-run baseline. On supported
+Windows/NVIDIA Guided Run setups this is WDDM shared memory. Doctor's AMD/Linux
+diagnostic adapters can expose GTT, but that does not imply Guided Run backend
+support.
 
 ### Saturation
 

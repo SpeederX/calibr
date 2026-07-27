@@ -1,5 +1,5 @@
 import { createServer } from "node:net";
-import { collectMetricSample, type MetricSample } from "../bench/metricsPoller.js";
+import { collectGpuMemoryUsedMib } from "../bench/metricsPoller.js";
 import { estimateInitialOffload, type GgufWeightMetadata } from "./offloadEstimator.js";
 import { buildOffloadBenchmarkCandidates, estimateOffloadCliff, type OffloadProbeObservation } from "./offloadPlanner.js";
 import { runLoadProbe, type LoadProbePayload, type LoadProbeResult } from "./offloadProbe.js";
@@ -18,6 +18,7 @@ export interface OffloadCalibrationPayload {
   vramBudgetMib: number;
   sharedConfirmMib?: number;
   parentPid?: number;
+  signal?: AbortSignal;
   metadata: GgufWeightMetadata;
   planning?: {
     runtimeReserveMib?: number;
@@ -28,6 +29,25 @@ export interface OffloadCalibrationPayload {
     maxReadySamples?: number;
     sampleIntervalMs?: number;
   };
+}
+
+/** Validate the calibration inputs before starting load probes. */
+export function validateOffloadCalibrationPayload(payload: Partial<OffloadCalibrationPayload>): string | null {
+  if (!payload.executable) return "missing executable";
+  if (!payload.modelPath) return "missing modelPath";
+  if (!Array.isArray(payload.baseArgs)) return "baseArgs must be an array";
+  if (!Number.isFinite(payload.contextSize) || Number(payload.contextSize) <= 0) return "contextSize must be positive";
+  if (!payload.kvType) return "missing kvType";
+  if (!Number.isFinite(payload.timeoutMs) || Number(payload.timeoutMs) <= 0) return "timeoutMs must be positive";
+  if (!Number.isFinite(payload.vramTotalMib) || Number(payload.vramTotalMib) <= 0) return "vramTotalMib must be positive";
+  if (!Number.isFinite(payload.vramBudgetMib) || Number(payload.vramBudgetMib) <= 0) return "vramBudgetMib must be positive";
+  if (Number.isFinite(payload.vramTotalMib) && Number(payload.vramBudgetMib) > Number(payload.vramTotalMib)) {
+    return "vramBudgetMib must not exceed vramTotalMib";
+  }
+  if (!payload.metadata || !Number.isFinite(payload.metadata.gguf_block_count) || Number(payload.metadata.gguf_block_count) <= 0) {
+    return "metadata.gguf_block_count must be positive";
+  }
+  return null;
 }
 
 export interface OffloadCalibrationResult {
@@ -48,7 +68,7 @@ export interface OffloadCalibrationResult {
 }
 
 export interface OffloadCalibrationDeps {
-  collectBaseline?: () => Promise<MetricSample>;
+  collectBaseline?: () => Promise<{ gpu_mem_mib: number }>;
   findPort?: () => Promise<number>;
   runProbe?: (payload: LoadProbePayload) => Promise<LoadProbeResult>;
   onProbe?: (event: {
@@ -130,8 +150,10 @@ export async function calibrateOffload(
   deps: OffloadCalibrationDeps = {},
 ): Promise<OffloadCalibrationResult> {
   const blockCount = Math.max(0, Math.trunc(payload.metadata.gguf_block_count ?? 0));
+  if (payload.signal?.aborted) throw payload.signal.reason ?? new Error("offload calibration aborted");
   if (blockCount === 0) return failedResult(payload, "GGUF block count unavailable", null);
-  const baselineSample = await (deps.collectBaseline ?? (() => collectMetricSample(0, "nvidia-smi", () => new Date(), true)))();
+  const baselineSample = await (deps.collectBaseline
+    ?? (async () => ({ gpu_mem_mib: await collectGpuMemoryUsedMib() })))();
   const baseline = Number.isFinite(baselineSample.gpu_mem_mib) ? Math.max(0, baselineSample.gpu_mem_mib) : null;
   const budgetCap = Math.max(0, Math.floor(payload.vramBudgetMib));
   const available = Math.max(0, budgetCap - (baseline ?? 0));
@@ -154,6 +176,7 @@ export async function calibrateOffload(
   });
 
   while (!cliff.complete && cliff.next_probe_layers !== null && probes.length < maxProbeCount) {
+    if (payload.signal?.aborted) throw payload.signal.reason ?? new Error("offload calibration aborted");
     const port = await findPort();
     const requested = cliff.next_probe_layers;
     deps.onProbe?.({
@@ -174,6 +197,7 @@ export async function calibrateOffload(
       stableToleranceMib: payload.planning?.stableToleranceMib,
       maxReadySamples: payload.planning?.maxReadySamples,
       sampleIntervalMs: payload.planning?.sampleIntervalMs,
+      signal: payload.signal,
     });
     deps.onProbe?.({
       current: probes.length + 1,

@@ -121,6 +121,28 @@ test("runLoadProbe reports readiness failure and still stops the process", async
   assert.equal(result.fit_under_vram_budget, false);
   assert.match(result.error, /did not become ready.*exited/);
 });
+
+test("runLoadProbe propagates cancellation and stops the active probe server", async () => {
+  const controller = new AbortController();
+  let stopped = 0;
+  await assert.rejects(runLoadProbe({
+    executable: "llama-server", args: [], baseUrl: "http://127.0.0.1:18080",
+    timeoutMs: 1000, requestedLayers: 10, vramTotalMib: 8192, vramBudgetMib: 7782,
+    signal: controller.signal,
+  }, {
+    spawnServer: () => fakeChild(stderr),
+    waitReady: async (_baseUrl, _timeoutMs, _pollIntervalMs, deps) => {
+      assert.equal(deps.abortSignal, controller.signal);
+      controller.abort("cancelled during calibration");
+      return { ready: false, loadMs: 1, reason: "aborted" };
+    },
+    collectSample: async () => metric(700),
+    stopServer: () => { stopped += 1; },
+    sleep: async () => {},
+  }), /cancelled during calibration/);
+  assert.ok(stopped >= 1);
+});
+
 test("validateLoadProbePayload rejects incomplete and unsafe contracts", () => {
   assert.equal(validateLoadProbePayload({}), "missing executable");
   assert.equal(validateLoadProbePayload({

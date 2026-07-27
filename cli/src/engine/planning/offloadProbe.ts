@@ -17,6 +17,7 @@ export interface LoadProbePayload {
   stableToleranceMib?: number;
   maxReadySamples?: number;
   sampleIntervalMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface LoadProbeResult {
@@ -118,6 +119,13 @@ function maxMetric(samples: MetricSample[], select: (sample: MetricSample) => nu
   return values.length > 0 ? Math.max(...values) : null;
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  if (signal.reason instanceof Error) throw signal.reason;
+  throw new Error(typeof signal.reason === "string" && signal.reason.trim()
+    ? signal.reason : "load probe aborted");
+}
+
 export async function runLoadProbe(payload: LoadProbePayload, deps: LoadProbeDeps = {}): Promise<LoadProbeResult> {
   const collect = deps.collectSample ?? ((pid: number) => collectMetricSample(pid, "nvidia-smi", () => new Date(), true));
   const waitReady = deps.waitReady ?? waitForServerReady;
@@ -131,17 +139,25 @@ export async function runLoadProbe(payload: LoadProbePayload, deps: LoadProbeDep
   let loadMs: number | null = null;
   let error: string | null = null;
   const readySamples: MetricSample[] = [];
+  let abortProbe: (() => void) | null = null;
 
   try {
+    throwIfAborted(payload.signal);
     child = (deps.spawnServer ?? ((executable, args) => spawn(executable, args, {
       windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
     })))(payload.executable, payload.args);
     activeLoadProbeChildren.add(child);
+    abortProbe = (): void => {
+      if (child) stopServer(child);
+    };
+    payload.signal?.addEventListener("abort", abortProbe, { once: true });
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
     const readiness = await waitReady(payload.baseUrl, payload.timeoutMs, 250, {
       isExited: () => child?.exitCode !== null,
+      abortSignal: payload.signal,
     });
+    throwIfAborted(payload.signal);
     ready = readiness.ready;
     loadMs = readiness.loadMs;
     if (!ready) error = `server did not become ready (${readiness.reason})`;
@@ -151,14 +167,17 @@ export async function runLoadProbe(payload: LoadProbePayload, deps: LoadProbeDep
       const stableCount = Math.max(1, Math.trunc(payload.stableSampleCount ?? 3));
       const tolerance = Math.max(0, payload.stableToleranceMib ?? 16);
       for (let i = 0; i < maxSamples; i += 1) {
+        throwIfAborted(payload.signal);
         readySamples.push(await collect(child.pid ?? 0).catch(() => fallbackSample()));
         if (memorySamplesStable(readySamples, stableCount, tolerance)) break;
         if (i + 1 < maxSamples) await sleep(payload.sampleIntervalMs ?? 200);
       }
     }
   } catch (probeError) {
+    if (payload.signal?.aborted) throw probeError;
     error = probeError instanceof Error ? probeError.message : String(probeError);
   } finally {
+    if (abortProbe) payload.signal?.removeEventListener("abort", abortProbe);
     if (child) {
       try {
         stopServer(child);

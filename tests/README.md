@@ -15,7 +15,7 @@ From the project root:
 Or filter by file substring:
 
 ```powershell
-.\tests\run-tests.ps1 -Filter unit\bench
+.\tests\run-tests.ps1 -Filter unit\doctor
 .\tests\run-tests.ps1 -Filter config
 ```
 
@@ -24,8 +24,7 @@ Or filter by file substring:
 | Path | What it covers |
 |------|----------------|
 | `harness.ps1` | Tiny `Describe / It / Assert-*` harness. Dot-sourced by every `*.Tests.ps1`. |
-| `unit/*.Tests.ps1` | Unit tests mirrored to engine modules: config, discover, catalog, plan, bench, report, commands. |
-| `integration/*.Tests.ps1` | Command-level tests that spawn `calibr.ps1` as a real subprocess. |
+| `unit/*.Tests.ps1` | Unit tests for Doctor's retained config loader, platform probes, llama discovery/inspection, and report parsers. |
 | `static/*.Tests.ps1` | Static consistency checks for bundled catalogs / preset data. |
 | `smoke/*.mjs` | Node helpers and demos used by report/CLI smoke paths. |
 | `run-tests.ps1` | Recursive discovery + runner. Each `*.Tests.ps1` runs in its own subprocess to keep global state isolated. |
@@ -34,10 +33,11 @@ Or filter by file substring:
 
 1. Create `<Topic>.Tests.ps1` under the matching responsibility folder.
 2. Top of file:
+
    ```powershell
    . "$PSScriptRoot\..\harness.ps1"
-   . "$PSScriptRoot\..\..\calibr.ps1"   # only for unit tests; the dot-source
-                                          # guard skips the dispatch
+   # Loads the retained doctor modules; the dot-source guard skips execution.
+   . "$PSScriptRoot\..\..\doctor.ps1"
    ```
 3. Use `Describe` / `It` blocks with `Assert-Equal`, `Assert-True`,
    `Assert-False`, `Assert-Throws`.

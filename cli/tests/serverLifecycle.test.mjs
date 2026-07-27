@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { spawn } from "node:child_process";
 import {
+  superviseServer,
   validateLifecyclePayload,
   waitForServerReady,
 } from "../dist/engine/bench/serverLifecycle.js";
@@ -46,7 +46,7 @@ test("validateLifecyclePayload rejects incomplete payloads", () => {
   }), "missing executable");
 });
 
-test("waitForServerReady distinguishes ready, timeout and process exit", async () => {
+test("waitForServerReady distinguishes ready, timeout, process exit, and cancellation", async () => {
   let now = 0;
   let calls = 0;
   const ready = await waitForServerReady("http://127.0.0.1:1", 1000, 100, {
@@ -71,13 +71,19 @@ test("waitForServerReady distinguishes ready, timeout and process exit", async (
     isExited: () => true,
   });
   assert.equal(exited.reason, "exited");
+
+  const controller = new AbortController();
+  controller.abort("cancelled");
+  const aborted = await waitForServerReady("http://127.0.0.1:1", 200, 100, {
+    abortSignal: controller.signal,
+  });
+  assert.equal(aborted.reason, "aborted");
 });
 
-test("dispatcher's server.lifecycle owns start, readiness and explicit stop", async () => {
+test("superviseServer owns start, readiness and explicit stop", async () => {
   const root = mkdtempSync(join(tmpdir(), "calibr-lifecycle-"));
   const port = await freePort();
   const fakeServer = join(root, "fake-server.mjs");
-  const payloadPath = join(root, "payload.json");
   const statusFile = join(root, "status.json");
   const stopFile = join(root, "stop");
   const stdoutFile = join(root, "stdout.log");
@@ -97,25 +103,16 @@ test("dispatcher's server.lifecycle owns start, readiness and explicit stop", as
     const stop = () => server.close(() => process.exit(0));
     process.on("SIGTERM", stop); process.on("SIGINT", stop);
   `, "utf8");
-  writeFileSync(payloadPath, JSON.stringify({
-    bridge: 1,
-    op: "server.lifecycle",
-    payload: {
-      executable: process.execPath,
-      args: [fakeServer, "--port", String(port)],
-      baseUrl: `http://127.0.0.1:${port}`,
-      timeoutMs: 3000,
-      pollIntervalMs: 50,
-      statusFile,
-      stopFile,
-      stdoutFile,
-      stderrFile,
-    },
-  }), "utf8");
-
-  const supervisor = spawn(process.execPath, ["dist/engine/bridge/dispatcherCli.js", "--json-file", payloadPath], {
-    cwd: process.cwd(),
-    windowsHide: true,
+  const supervisor = superviseServer({
+    executable: process.execPath,
+    args: [fakeServer, "--port", String(port)],
+    baseUrl: `http://127.0.0.1:${port}`,
+    timeoutMs: 3000,
+    pollIntervalMs: 50,
+    statusFile,
+    stopFile,
+    stdoutFile,
+    stderrFile,
   });
   try {
     const ready = await waitForStatus(statusFile, ["ready"]);
@@ -124,12 +121,9 @@ test("dispatcher's server.lifecycle owns start, readiness and explicit stop", as
     writeFileSync(stopFile, "stop", "utf8");
     const final = await waitForStatus(statusFile, ["stopped"]);
     assert.equal(final.state, "stopped");
-    const exitCode = supervisor.exitCode !== null
-      ? supervisor.exitCode
-      : await new Promise((resolve) => supervisor.once("close", resolve));
-    assert.equal(exitCode, 0);
+    const finalStatus = await supervisor;
+    assert.equal(finalStatus.state, "stopped");
   } finally {
-    if (supervisor.exitCode === null) supervisor.kill();
     rmSync(root, { recursive: true, force: true });
   }
 });

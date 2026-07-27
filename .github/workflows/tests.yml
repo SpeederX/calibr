@@ -12,12 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The PowerShell engine shells out to the compiled TypeScript sidecars
-      # (cli/dist/*.js) for the bench/report math. The `report` command no
-      # longer carries a PowerShell fallback (report policy moved to
-      # resultCore.ts), so the integration tests need a built cli/dist or
-      # report.html is never generated. Build it first so CI exercises the
-      # real TypeScript path rather than a fallback.
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -25,13 +19,13 @@ jobs:
           cache: npm
           cache-dependency-path: cli/package-lock.json
 
-      - name: Build TypeScript engine sidecars
+      - name: Test TypeScript runtime and installed package
         working-directory: cli
         run: |
           npm ci
-          npm run build
+          npm test
 
-      - name: Run unit + integration tests
+      - name: Run retained Doctor module tests
         shell: pwsh
         run: |
           ./tests/run-tests.ps1
@@ -43,15 +37,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Parse calibr.ps1
+      - name: Parse Doctor PowerShell boundary
         shell: pwsh
         run: |
-          $errs = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            "$PWD/calibr.ps1", [ref]$null, [ref]$errs
-          ) | Out-Null
-          if ($errs) {
-            $errs | ForEach-Object { Write-Error $_ }
-            exit 1
+          $files = @(
+            "$PWD/doctor.ps1",
+            "$PWD/engine/config.ps1",
+            "$PWD/engine/doctor.ps1",
+            "$PWD/engine/llama.ps1",
+            "$PWD/engine/platform.ps1"
+          )
+          foreach ($file in $files) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $file, [ref]$null, [ref]$errs
+            ) | Out-Null
+            if ($errs) {
+              $errs | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
           }
           Write-Host "OK"

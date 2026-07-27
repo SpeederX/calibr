@@ -134,8 +134,8 @@ function readDiscoveredModelNames(): string[] {
 }
 
 // Three phases:
-//   form        - user toggles options for `calibr all`
-//   gate        - shown only when -DownloadSamples is on; pre-flight
+//   form        - user selects Guided Run options
+//   gate        - shown only for catalog downloads; pre-flight
 //                 disk-space check the user must accept
 //   cachePrompt - shown only when result JSONs exist in data/results/;
 //                 user picks 'use cache' / 're-run all' / 'cancel'
@@ -273,7 +273,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   });
   // Custom selection (CustomScopeView or multi-tier scope selector) writes its
   // result here; when set, buildArgs ignores the named preset and passes
-  // -CatalogId with the comma-list of picked catalog ids.
+  // an exact comma-list of picked catalog ids.
   const [customIds, setCustomIds] = useState<string>(session?.customIds ?? "");
   const [customModelPaths, setCustomModelPaths] = useState<string[] | null>(session?.customModelPaths ?? null);
   const [customCtxSizes, setCustomCtxSizes] = useState<number[] | null>(session?.customCtxSizes ?? null);
@@ -548,7 +548,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     { kind: "cancel"   as const, label: "  cancel" },
   ];
 
-  // Build args. rerunAll toggles -Force; chosen after the cache prompt
+  // Build child-workflow args. rerunAll forces fresh work after the cache prompt
   // (or unconditionally false if the cache is empty and the prompt is skipped).
   const contextSizesForRun = targetedScope && optimizeTarget
     ? [optimizeTarget.contextTokens]
@@ -945,7 +945,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         message: "guided run > llama.cpp > download rejected: invalid build tag",
         details: { input: llamaVersionInput },
       });
-      setPhase({ kind: "llamaDownloadVersion", error: "Use bNNNN or NNNN (1-4 digits), or leave empty for latest." });
+      setPhase({ kind: "llamaDownloadVersion", error: "Use b<number> or digits only, or leave empty for latest." });
       return;
     }
     const decision: LlamaDecision = { kind: "download", build };

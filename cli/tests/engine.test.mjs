@@ -53,6 +53,29 @@ test("download footprint separates total transfer from peak disk working-set", (
   });
 });
 
+test("llama.cpp build input accepts current five-digit build tags", () => {
+  assert.equal(engine.normalizeLlamaBuildInput("10103"), "b10103");
+  assert.equal(engine.normalizeLlamaBuildInput("b10103"), "b10103");
+});
+
+test("config reads fail closed for malformed existing files", () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-config-read-"));
+  try {
+    const missing = join(root, "missing.json");
+    const malformed = join(root, "malformed.json");
+    const nonObject = join(root, "array.json");
+    writeFileSync(malformed, "{\"broken\":");
+    writeFileSync(nonObject, "[]");
+
+    assert.deepEqual(engine.readConfigJson(missing, true), {});
+    assert.throws(() => engine.readConfigJson(missing), /Config file not found/);
+    assert.throws(() => engine.readConfigJson(malformed, true), /Invalid JSON in config file/);
+    assert.throws(() => engine.readConfigJson(nonObject, true), /must contain one JSON object/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("catalog download plan counts only missing or mismatched files as transfer", () => {
   const root = mkdtempSync(join(tmpdir(), "calibr-download-plan-"));
   try {

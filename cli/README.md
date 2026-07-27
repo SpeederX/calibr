@@ -7,8 +7,9 @@ prompt speed, real VRAM, power, and shared allocation. Shared allocation is
 evidence; spill, paging, or unsafe claims require target-workload,
 allocation-failure, or storage evidence.
 
-The CLI wraps the existing PowerShell engine and gives you a navigable
-console UI for guided setup/runs and for browsing measured configurations.
+The TypeScript CLI owns guided setup, supported benchmark runs, reports, and
+browsing measured configurations. There is no second workflow implementation
+or backend fallback.
 Guided run emits a canonical decision for the selected scope. Single-model
 scopes may produce at most one global launcher. Their category is explicit:
 `fastest-usable-eval`, experimental `right-sized`, or experimental
@@ -51,52 +52,38 @@ README.
 
 ## Requirements
 
-- **Windows 10 / 11**, **Linux**, or **experimental macOS / Metal.** On Windows the engine uses Windows-only
-  perf counters (`Get-Counter \GPU Adapter Memory(*)\Shared Usage`) to detect
-  silent WDDM paging. On AMD/Linux, `radeontop` exposes the equivalent GTT
-  spill signal; on NVIDIA/Linux, OOMs are clean and there is no silent spill to
-  detect. On macOS, memory is unified and Metal support is experimental.
-- **PowerShell:** Windows PowerShell 5.1 (ships with Windows) on Windows, or
-  [**PowerShell Core (`pwsh`)**](https://github.com/PowerShell/PowerShell) on
-  Linux/macOS — the CLI spawns `pwsh` there.
+- **Windows 10 / 11 + NVIDIA CUDA**, or **Linux + NVIDIA CUDA.** Other
+  backends are detected and rejected explicitly before discovery, planning, or
+  benchmarking.
 - **Node.js 18 or newer.**
-- A working **llama.cpp** build with `llama-server` (`.exe` on Windows).
-  `guided run` and `init` can auto-fetch an official llama.cpp release when it
-  is missing; use **configure llama path** only for custom builds or offline
-  setups.
-- An **NVIDIA GPU** for the headline use case. CPU-only and other backends
-  bench fine, but the WDDM-paging heuristic is NVIDIA + Windows shaped. On
-  **AMD Linux**, install `radeontop` + `mesa-utils` for VRAM + utilization
-  metrics (else temperature-only). On ROCm-class AMD GPUs, `amd-smi` is used
-  when present for richer live metrics.
+- A working CUDA **llama.cpp** build with `llama-server` (`.exe` on Windows).
+  Guided Run setup can auto-fetch a compatible official NVIDIA CUDA release
+  when it is missing; it never falls back to Vulkan or CPU. Use **configure
+  llama path** only for custom builds or offline setups.
+- **PowerShell** is still used by the current doctor helper and, on Windows,
+  by native file dialogs plus the process/WDDM telemetry sampler. It does not
+  own a benchmark workflow.
 
 ### Linux dependencies
 
-`pwsh` is required on Linux. The npm package installs the Node CLI, but the
-engine still runs through PowerShell Core.
+The supported Linux/NVIDIA CUDA Guided workflow runs in Node. `pwsh` is needed
+only for the current Doctor helper.
 
 | Dependency | Required? | Used for | Typical package |
 |---|---:|---|---|
-| `pwsh` | yes | run `calibr.ps1` from the CLI | `powershell` (see PowerShell install docs) |
+| `pwsh` | only for Doctor | current portable diagnostic helper | `powershell` (see PowerShell install docs) |
 | `llama-server` | yes, auto/manual | llama.cpp inference backend | auto-fetched llama.cpp release or custom build |
 | `tar` | yes for auto-fetch on Linux | extract official `.tar.gz` llama.cpp archives | usually preinstalled |
 | `bash`, `chmod` | yes for `install` / launchers | `~/.local/bin/calibr` wrapper and `.sh` launchers | usually preinstalled |
 | `xdg-open` | optional | open the HTML report from the CLI | `xdg-utils` |
 | `lspci` | optional | GPU-name fallback | `pciutils` |
 | `nvidia-smi` | optional, NVIDIA | NVIDIA VRAM / power / temp / utilization metrics | NVIDIA driver |
-| `amd-smi` | optional, AMD dedicated | ROCm-class AMD VRAM / power / temp / utilization metrics | ROCm / amd-smi |
-| `radeontop` | optional, AMD | AMD VRAM-used / utilization / GTT spill metrics | `radeontop` |
-| `glxinfo` | optional, AMD | AMD VRAM-total detection | `mesa-utils` |
-
-For AMD/Vulkan troubleshooting, `vulkaninfo` from `vulkan-tools` is the quick
-way to check whether Vulkan sees real hardware or only `llvmpipe`.
+| `amd-smi`, `radeontop`, `glxinfo` | Doctor diagnostics only | unsupported AMD backend inspection | distribution-specific |
 
 ### macOS / Metal dependencies
 
-This path is experimental. Install Node.js 18+, npm, PowerShell Core (`pwsh`),
-and use a local llama.cpp build with `llama-server` plus the Metal backend.
-`doctor` detects Apple GPUs via `system_profiler`, CPU/RAM via
-`sysctl`/`vm_stat`, and reports unified memory separately from desktop VRAM.
+macOS/Metal is not currently supported by Guided Run. Doctor diagnostics do
+not constitute product support.
 
 ## Quickstart
 
@@ -114,8 +101,8 @@ A typical first session:
 
 1. **configure llama path** if you already know the exact custom build you want.
    Otherwise skip it: if `llama_server_exe` is missing, **guided run** asks
-   whether to download official llama.cpp (latest, or a typed `bNNNN` build) or
-   scan existing local `llama-server` binaries. One local binary is selected
+   whether to download official NVIDIA CUDA llama.cpp (latest, or a typed
+   `b<number>` build) or scan existing local `llama-server` binaries. One local binary is selected
    automatically; multiple binaries open a picker. Typed build tags are saved
    as the preferred auto-fetch build, and **configure llama path** can reuse or
    delete cached auto-fetched builds.
@@ -131,8 +118,10 @@ A typical first session:
    estimates the full pending transfer.
 3. **results** - browse measured rows and the latest canonical decision. Press
    `enter` to drill into per-config detail, `o` to open Report V2 in your
-   browser, `r` to re-run the selected config with `-Force`, or `q` to go
-   back. The CLI falls back to the legacy report when Report V2 is unavailable.
+   browser, `r` to re-run the selected config with fresh measurements through
+   the Node coordinator, or `q` to go back. Re-run executes that exact stored
+   row once; it does not rediscover, replan, or expand the campaign. The CLI
+   falls back to the legacy report when Report V2 is unavailable.
 
 Once the starter run works, repeat `guided run` and switch `scope` to
 `middle`, `high`, `ultra`, or `all` for a broader recommendation set. The
@@ -238,7 +227,7 @@ calibr-data/
 If you run from a checkout of the
 [main repo](https://github.com/SpeederX/calibr), data lives under
 `<repo>/data/` instead — the CLI auto-detects which mode you are in by
-looking for `calibr.ps1` walking up from itself.
+walking up to the repository's required Node assets.
 
 To override either path:
 
@@ -257,22 +246,18 @@ Its default is `<CURRENT_PATH>`.
 The main menu is product-facing. **Guided run** is the normal path: setup,
 model selection, benchmark, cleanup, report.
 
-### Legacy / Deprecated Advanced Commands
+The supported interfaces are inside the console:
 
-The individual engine verbs still exist for development and debugging, but
-they are no longer promoted in the main menu. Prefer **guided run** unless you
-are diagnosing the engine directly:
+- **guided run** owns setup, discovery, planning, benchmark execution,
+  retention, and report publication;
+- **results** browses reports, logs, and exact Node-owned reruns;
+- **configure llama path** manages custom or downloaded llama.cpp builds;
+- **help → doctor** checks CPU/GPU/OS and dependencies and can export a
+  redacted diagnostic bundle.
 
-| Verb | What it does |
-|---|---|
-| `init` | Detect hardware, auto-fetch llama.cpp if requested, write `config.json` with sane defaults. |
-| `discover` | Scan `scan_paths` for `*.gguf`, build the model catalog. |
-| `plan` | Expand the catalog into bench configurations, sweeping the right dimension per model (context / MoE-cpu / offload). |
-| `bench` | Run each pending plan entry and write a result JSON per config. Guided run exposes `cleanup` and `keep-all`; raw keep-top values are deferred and keep all files until canonical ordered retention is implemented. |
-| `report` | Build Report V2 plus the legacy dashboard, persist the explicit canonical decision, and emit at most one `recommended` launcher for eligible single-model policy results. Layer 2 emits none. |
-| `all` | discover → plan → bench → report, end to end. With `catalog: on`, fetches the curated set first; with auto-fetch on, downloads llama.cpp when setup is incomplete. |
-| `status` | Print current config + counts (also shown as a card in the menu). |
-| `doctor` | Sanity-check the system: CPU/GPU/OS + every dependency, each with a status (ok/warn/fail/missing/skipped) and the exact fix. `-Export` writes a redacted JSON bundle to attach to an issue; `-Extended` keeps full logs. In the TUI it lives under `help` → `doctor` with navigable rows. |
+The package command accepts only `--help` and `--version` outside the
+interactive console. The retired stage verbs are not a parallel maintainer
+engine.
 
 ## Status keybinds
 
@@ -302,28 +287,24 @@ are diagnosing the engine directly:
   policy isolates capability groups when given complete input, but Guided run
   does not publish partial class decisions after incomplete shallow evidence or
   a failed/uncapturable deep stage.
-- **Spill detection depends on platform/tooling.** Windows/NVIDIA uses WDDM
-  shared-memory counters. AMD/Linux uses GTT from `radeontop` when installed.
-  NVIDIA/Linux usually fails cleanly at OOM, so there is no silent spill signal
-  to detect. macOS/Metal is experimental and has unified memory, not a separate
-  WDDM/GTT-style spill counter.
+- **Guided Run currently supports NVIDIA CUDA only.** Windows uses WDDM
+  shared-memory counters; NVIDIA/Linux usually fails cleanly at OOM. AMD GTT
+  and macOS unified-memory probes remain Doctor diagnostics and do not imply
+  backend support.
 - **Windows/NVIDIA per-process VRAM is not reliable under WDDM.** NVML /
   `nvidia-smi` may show `N/A` for process memory even when `llama-server` is
   visible, so calibr reports system-level VRAM baseline/peak and marks high
   baseline usage as possible benchmark pollution. Baseline percentage is
   `VRAM used before the run / total VRAM * 100`; memory charts subtract that
   baseline from the system peak to estimate benchmark VRAM.
-- **`discover` pairs mmproj by directory.** If two model variants live
+- **Local discovery pairs mmproj by directory.** If two model variants live
   in the same folder and physically share one `mmproj-*.gguf` file but
   the projector is only valid for one of them (different vision
   `n_embd`), bench will fail at load on the other. The curated samples
   set keeps Gemma 4 E2B and E4B in separate folders for this reason;
   for your own models, keep each multimodal variant in its own
-  subfolder. `discover` now emits a `WARNING` whenever it sees one
+  subfolder. Discovery emits a `WARNING` whenever it sees one
   mmproj paired with multiple distinct text models.
-- **No re-run-single-config from the results screen** yet. Use the
-  bench screen with a tight `-Model` filter and `-Force` instead.
-
 ## Links
 
 - Main repo, engine source, contributor docs:
@@ -341,11 +322,11 @@ npm test             # install smoke test: npm pack -> install in tempdir -> ass
 ```
 
 The `npm test` command exercises the full publish path: it runs
-`npm pack` (which copies `calibr.ps1` and `engine/*.ps1` into the package via
-the prepack script), installs the tarball into a clean temp dir, and asserts the
-bundled engine resolves to the right paths and `readStatus()` loads
-the bundled default config. Anything that breaks packaging fails the
-smoke test before it can ship.
+`npm pack` (which copies Node assets plus the narrow Doctor host/modules via the
+prepack script), installs the tarball into a clean temp dir, and asserts the
+bundled assets resolve to the right paths, the retired raw entrypoint is
+absent, and `readStatus()` loads the bundled default config. Anything that
+breaks packaging fails the smoke test before it can ship.
 
 ## Release
 

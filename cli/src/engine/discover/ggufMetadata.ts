@@ -1,9 +1,7 @@
-// GGUF header metadata via @huggingface/gguf. Reproduces, field-for-field, the
-// hand-rolled parser in engine/discover.ps1 (Get-GgufHeaderMetadata): the same
-// offset-delta tensor sizing and the same global / expert / per-block byte
-// split that the offload + MoE planners depend on. Keeping the math identical
-// is the whole point, so the byte computation is a pure function cross-validated
-// against the PowerShell parser on real GGUFs.
+// GGUF header metadata via @huggingface/gguf. Preserves the established
+// offset-delta tensor sizing and global / expert / per-block byte split used
+// by the offload and MoE planners. The byte computation remains a pure
+// function cross-validated against real GGUF fixtures.
 
 import { gguf } from "@huggingface/gguf";
 import { statSync } from "node:fs";

@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import {
   analyzeChatCompletionStream,
   buildChatCompletionRequest,
@@ -11,6 +13,21 @@ import {
 
 async function* streamParts(parts) {
   for (const part of parts) yield part;
+}
+
+async function listenOnLoopback(server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("test server did not expose a TCP port");
+  }
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function closeServer(server) {
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(resolve));
 }
 
 test("buildChatCompletionRequest mirrors the llama.cpp chat endpoint shape", () => {
@@ -180,6 +197,76 @@ test("runNonStreamingChatCompletion reports transport errors", async () => {
   assert.equal(result.metrics.prompt_tps, null);
 });
 
+test("runNonStreamingChatCompletion preserves nested transport cause codes", async () => {
+  const cause = Object.assign(new Error("Headers Timeout Error"), {
+    code: "UND_ERR_HEADERS_TIMEOUT",
+  });
+  const result = await runNonStreamingChatCompletion({
+    baseUrl: "http://127.0.0.1:18080",
+    request: buildChatCompletionRequest({ prompt: "hello", maxTokens: 16 }),
+    nowMs: () => 100,
+    fetchImpl: async () => {
+      throw new TypeError("fetch failed", { cause });
+    },
+  });
+
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /fetch failed/);
+  assert.match(result.error ?? "", /UND_ERR_HEADERS_TIMEOUT/);
+  assert.match(result.error ?? "", /Headers Timeout Error/);
+});
+
+test("default non-streaming transport accepts delayed response headers within the configured deadline", async (t) => {
+  const server = createServer((request, response) => {
+    request.resume();
+    setTimeout(() => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        timings: {
+          prompt_n: 4,
+          prompt_per_second: 10,
+          prompt_ms: 20,
+          predicted_n: 2,
+          predicted_per_second: 25,
+          predicted_ms: 80,
+        },
+      }));
+    }, 75);
+  });
+  const baseUrl = await listenOnLoopback(server);
+  t.after(() => closeServer(server));
+
+  const result = await runNonStreamingChatCompletion({
+    baseUrl,
+    request: buildChatCompletionRequest({ prompt: "hello", maxTokens: 1 }),
+    timeoutMs: 500,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.metrics.prompt_tps, 10);
+  assert.equal(result.metrics.eval_tps, 25);
+  assert.ok(result.total_request_ms >= 50);
+  assert.ok(result.total_request_ms < 500);
+});
+
+test("default non-streaming transport uses the configured request deadline", async (t) => {
+  const server = createServer((request) => request.resume());
+  const baseUrl = await listenOnLoopback(server);
+  t.after(() => closeServer(server));
+
+  const started = Date.now();
+  const result = await runNonStreamingChatCompletion({
+    baseUrl,
+    request: buildChatCompletionRequest({ prompt: "hello", maxTokens: 1 }),
+    timeoutMs: 100,
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 0);
+  assert.match(result.error ?? "", /ABORT_ERR|aborted/i);
+  assert.ok(Date.now() - started < 1000);
+});
+
 test("runStreamingChatCompletion times first response/content and assembles streamed text", async () => {
   const calls = [];
   const contentEvents = [];
@@ -304,6 +391,56 @@ test("runStreamingChatCompletion separates server timing from client delivery", 
   assert.equal(result.latency.delivery_gap_p95_ms, 10);
   assert.equal(result.latency.delivery_gap_max_ms, 10);
   assert.equal(result.latency.e2e_latency_ms, 80);
+});
+
+test("runStreamingChatCompletion keeps measured timings after stale KV-fill progress", async () => {
+  const result = await runStreamingChatCompletion({
+    baseUrl: "http://127.0.0.1:18080",
+    request: buildChatCompletionRequest({ prompt: "hi", maxTokens: 4 }),
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      body: streamParts([
+        'data: {"choices":[{"delta":{"content":null}}],"prompt_progress":{"total":4087,"processed":4087,"time_ms":914.53},"timings":{"prompt_ms":914.53,"predicted_n":1,"predicted_ms":0.2}}\n\n',
+        'data: {"choices":[{"delta":{"content":null}}],"timings":{"prompt_ms":162.07,"prompt_per_second":75,"predicted_n":1,"predicted_ms":5.2,"predicted_per_second":192.3}}\n\n',
+        'data: {"choices":[{"delta":{"content":"a"}}],"timings":{"prompt_ms":162.07,"prompt_per_second":75,"predicted_n":2,"predicted_ms":10.4,"predicted_per_second":192.3}}\n\n',
+        'data: {"choices":[{"delta":{"content":"bc"}}],"timings":{"prompt_ms":162.07,"prompt_per_second":75,"predicted_n":4,"predicted_ms":20.8,"predicted_per_second":192.3}}\n\n',
+        'data: {"choices":[{"delta":{"content":null}}],"prompt_progress":{"total":4087,"processed":4087,"time_ms":914.53},"timings":{"prompt_ms":914.53,"prompt_per_second":4.47,"predicted_n":1,"predicted_ms":0.2,"predicted_per_second":5000}}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+    }),
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.latency.server_prefill_ms, 162.07);
+  assert.equal(result.latency.server_ttft_ms, 167.27);
+  assert.equal(result.latency.tpot_ms, 5.2);
+  assert.equal(result.latency.itl_p95_ms, 5.2);
+  assert.equal(result.metrics.prompt_tps, 75);
+  assert.equal(result.metrics.eval_tps, 192.3);
+});
+
+test("runStreamingChatCompletion leaves TTFT and TPOT null without a measured first-token sample", async () => {
+  const result = await runStreamingChatCompletion({
+    baseUrl: "http://127.0.0.1:18080",
+    request: buildChatCompletionRequest({ prompt: "hi", maxTokens: 3 }),
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      body: streamParts([
+        'data: {"choices":[{"delta":{"content":null}}],"prompt_progress":{"total":4087,"processed":4087,"time_ms":914.53},"timings":{"prompt_ms":914.53,"predicted_n":1,"predicted_ms":0.2}}\n\n',
+        'data: {"choices":[{"delta":{"content":null}}],"timings":{"prompt_ms":162.07,"predicted_n":2,"predicted_ms":10.4}}\n\n',
+        'data: {"choices":[{"delta":{"content":"a"}}],"timings":{"prompt_ms":162.07,"predicted_n":3,"predicted_ms":15.6}}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+    }),
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.latency.server_prefill_ms, 162.07);
+  assert.equal(result.latency.server_ttft_ms, null);
+  assert.equal(result.latency.tpot_ms, null);
+  assert.equal(result.latency.itl_p95_ms, 5.2);
 });
 
 test("runStreamingChatCompletion reports HTTP errors", async () => {

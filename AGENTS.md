@@ -10,22 +10,27 @@ calibr is an installable Node.js + Ink CLI. The primary user journey is
 `guided run`: choose llama.cpp, choose local or catalog models, select scope
 and policies, run the benchmark, and inspect the results/report.
 
-The migration from the original PowerShell application is well advanced:
+Guided Run currently supports NVIDIA CUDA llama.cpp builds on Windows and
+Linux. It has one implementation:
 
-- TypeScript owns the interactive CLI, guided-run policy, llama-server
-  lifecycle on the CUDA path, repeated-run coordination, HTTP benchmark
-  sequence, streaming telemetry, metric derivation, result aggregation, and
-  CLI result views.
-- PowerShell remains the portable engine adapter and fallback. It owns
-  configuration/platform probes, model discovery, sweep expansion, catalog
-  download/rotation, report file emission, non-CUDA fallback paths, and the raw
-  maintenance interface.
-- `engine/workflow.ps1` is the unified raw workflow invoked by guided run.
-  `discover.ps1`, `plan.ps1`, `bench.ps1`, and `report.ps1` are internal stage
-  modules with separate artifacts; they are not the primary UX.
+- TypeScript owns the interactive CLI, guided-run policy, every supported
+  workflow, hardware/config hydration, llama-server setup
+  and lifecycle, local discovery, sweep expansion, catalog download/rotation,
+  campaign scheduling and result/cache persistence, repeated-run coordination,
+  HTTP benchmark sequence, streaming telemetry, metric derivation, report
+  publication, result aggregation, and CLI result views.
+- An unsupported or uninspectable backend must stop with an explicit
+  platform/backend-not-supported result. Guided Run must never fall back to a
+  second PowerShell implementation.
+- PowerShell remains only behind the current Doctor compatibility host and,
+  on Windows, the file-dialog and process/WDDM counter helpers. It does not
+  own discovery, planning, benchmarking, reporting, or any fallback workflow.
+- `cli/src/engine/workflow/guidedWorkflowHost.ts` is the active Guided Run host.
+  The durable catalog, plan, result, and report artifacts are Node-owned
+  implementation boundaries, not separate command-line products.
 
-Do not describe the product as a set of four commands. The raw commands exist
-for maintainers, diagnostics, CI, and resumable/headless work.
+Do not describe the product as a set of four commands. The supported product is
+the interactive Node CLI; resumability comes from its durable artifacts.
 
 ## Operating principles
 
@@ -121,9 +126,10 @@ Later phases are conditional, not scheduled:
 1. a local HTTP/backend boundary when multiple clients justify it;
 2. a web UI only after that API exists and has a demonstrated need.
 
-Do not scaffold NestJS or Angular ahead of those decisions. Continue moving
-PowerShell responsibilities only when there is a concrete product,
-cross-platform, testability, or performance reason.
+Do not scaffold NestJS or Angular ahead of those decisions. Continue replacing
+the remaining Doctor, dialog, and Windows-counter PowerShell helpers only when
+their visible behavior and measurement contracts can be preserved. Do not add
+new PowerShell ownership or use it to expand Guided Run support.
 
 ## Documentation coordination
 

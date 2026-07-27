@@ -23,7 +23,7 @@ export interface ServerLifecyclePayload {
 }
 
 export type ServerLifecycleState =
-  "started" | "ready" | "timeout" | "exited" | "stopped" | "error";
+  "started" | "ready" | "timeout" | "exited" | "stopped" | "aborted" | "error";
 
 export interface ServerLifecycleStatus {
   state: ServerLifecycleState;
@@ -40,12 +40,13 @@ export interface ReadinessDeps {
   nowMs?: () => number;
   sleep?: (ms: number) => Promise<void>;
   isExited?: () => boolean;
+  abortSignal?: AbortSignal;
 }
 
 export interface ServerReadinessResult {
   ready: boolean;
   loadMs: number;
-  reason: "ready" | "timeout" | "exited";
+  reason: "ready" | "timeout" | "exited" | "aborted";
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 250;
@@ -111,6 +112,13 @@ export async function waitForServerReady(
   const modelsUrl = `${normalizeBaseUrl(baseUrl)}/v1/models`;
 
   while (nowMs() - started < timeoutMs) {
+    if (deps.abortSignal?.aborted) {
+      return {
+        ready: false,
+        loadMs: nowMs() - started,
+        reason: "aborted",
+      };
+    }
     if (deps.isExited?.()) {
       return {
         ready: false,
@@ -125,6 +133,8 @@ export async function waitForServerReady(
       Math.max(1, intervalMs * 2),
     );
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+    const abortRequest = (): void => controller.abort(deps.abortSignal?.reason);
+    deps.abortSignal?.addEventListener("abort", abortRequest, { once: true });
 
     try {
       const response = await fetchImpl(modelsUrl, {
@@ -142,6 +152,7 @@ export async function waitForServerReady(
       // The server is still starting or closed the probe connection.
     } finally {
       clearTimeout(timer);
+      deps.abortSignal?.removeEventListener("abort", abortRequest);
     }
 
     await sleep(intervalMs);

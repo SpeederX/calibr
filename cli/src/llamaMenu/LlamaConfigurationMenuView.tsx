@@ -25,9 +25,9 @@ type Phase =
   | { kind: "saved"; newPath: string };
 
 /**
- * Form to update config.json's `llama_server_exe` without rewriting the
- * rest of the config (which `init -Force` would do). Windows gets a native
- * file dialog; POSIX terminals get a typed path prompt. The picked path is
+ * Form to update config.json's `llama_server_exe` without rewriting the rest
+ * of the config. Windows gets a native file dialog; POSIX terminals get a
+ * typed path prompt. The picked path is
  * shown on a confirm screen so the user can back out if they grabbed the
  * wrong file.
  *
@@ -294,7 +294,7 @@ export function LlamaConfigurationMenuView({ onCancel }: Props) {
       </Box>
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>↑/↓ move · enter activates · q/esc back</Text>
-        <Text dimColor>tip: 'init -Force' re-scans PATH automatically; this screen lets you point at a specific build.</Text>
+        <Text dimColor>tip: Guided Run can scan PATH automatically; this screen pins a specific build.</Text>
       </Box>
     </Box>
   );

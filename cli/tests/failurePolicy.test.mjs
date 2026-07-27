@@ -57,6 +57,22 @@ test("retries a diagnostic timeout, then prunes larger targets after exhaustion"
   assert.equal(third?.retry_exhausted, true);
 });
 
+test("classifies a preserved Undici header-timeout code as a diagnostic timeout", () => {
+  const failure = classifyRuntimeFailure({
+    ok: false,
+    ready: true,
+    error: "fetch failed; caused by [UND_ERR_HEADERS_TIMEOUT] Headers Timeout Error",
+    workloadKind: "kv-fill",
+    attempt: 3,
+    maxAttempts: 3,
+  });
+
+  assert.equal(failure?.cause, "request_timeout");
+  assert.equal(failure?.phase, "kv_fill");
+  assert.equal(failure?.action, "skip_larger_targets");
+  assert.equal(failure?.retry_exhausted, true);
+});
+
 test("does not infer OOM from shared allocation alone", () => {
   const failure = classifyRuntimeFailure({
     ok: false,
@@ -73,6 +89,17 @@ test("aborts on persistence failures", () => {
     error: "ENOSPC: no space left on device while writing result",
   });
   assert.equal(failure?.cause, "persistence_error");
+  assert.equal(failure?.action, "abort_benchmark");
+});
+
+test("classifies an aborted readiness probe as user cancellation", () => {
+  const failure = classifyRuntimeFailure({
+    ok: false,
+    ready: false,
+    readinessReason: "aborted",
+  });
+  assert.equal(failure?.cause, "user_cancelled");
+  assert.equal(failure?.phase, "readiness");
   assert.equal(failure?.action, "abort_benchmark");
 });
 

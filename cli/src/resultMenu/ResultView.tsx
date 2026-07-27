@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Box, Text, useInput } from "ink";
 import {
   classifyResult,
+  guidedRerunArgs,
   getSharedThreshold,
   groupByModel,
   openReport,
@@ -18,6 +19,16 @@ import { normalizeExactModelPath } from "../engine/results/winnerPolicy.js";
 interface Props {
   onExit: () => void;
   onRun?: (args: string[], label: string) => void;
+}
+
+export function resultRerunRequest(result: Pick<Result, "id">): {
+  args: string[];
+  label: string;
+} {
+  return {
+    args: guidedRerunArgs(result.id),
+    label: `rerun ${result.id}`,
+  };
 }
 
 function fmtTps(n?: number): string {
@@ -358,7 +369,7 @@ export function ResultView({ onExit, onRun }: Props) {
 
   const tryOpenReport = () => {
     const ok = openReport();
-    setNotice(ok ? "opened report in your default browser" : "no report yet — run `report` from the main menu");
+    setNotice(ok ? "opened report in your default browser" : "no report yet — complete a Guided Run first");
   };
 
   useInput((input, key) => {
@@ -370,7 +381,8 @@ export function ResultView({ onExit, onRun }: Props) {
       const ordered = sortDrillConfigs(drill.configs, threshold);
       const selected = ordered[detailCursor];
       if ((input === "r" || input === "R") && selected && onRun) {
-        onRun(["bench", "-Id", selected.id, "-Force"], `bench -Id ${selected.id} -Force`);
+        const request = resultRerunRequest(selected);
+        onRun(request.args, request.label);
         return;
       }
       if (key.upArrow || input === "k") setDetailCursor(c => Math.max(0, c - 1));
@@ -612,7 +624,7 @@ function DetailView({
         </Box>
       )}
       {notice && <Box marginTop={1}><Text color="cyan">{notice}</Text></Box>}
-      {canRun && <Box marginTop={1}><Text color="cyan">r re-run selected config with -Force</Text></Box>}
+      {canRun && <Box marginTop={1}><Text color="cyan">r re-run selected config in Node with fresh measurements</Text></Box>}
       <Box marginTop={1}>
         <Text dimColor>↑/↓ move · o open report · ←/esc/q back to leaderboard</Text>
       </Box>

@@ -1,10 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
-import { runFromPayload } from "../dist/engine/bridge/benchOps.js";
+import { runFromPayload } from "../dist/engine/bench/benchRunner.js";
 
 async function* streamParts(parts) {
   for (const part of parts) yield part;
@@ -243,33 +239,39 @@ test("runFromPayload fills KV then measures a cached-prefix stream", async () =>
   assert.ok(out.kv_fill_ms >= 0);
 });
 
-test("dispatcher reads a bench.run payload from --json-file as UTF-8 JSON and delivers a domain failure, not a transport error", () => {
-  const dir = mkdtempSync(join(tmpdir(), "calibr-dispatcher-bench-"));
-  const payloadPath = join(dir, "payload.json");
-  writeFileSync(payloadPath, JSON.stringify({
-    bridge: 1,
-    op: "bench.run",
-    payload: {
-      baseUrl: "http://127.0.0.1:1",
-      prompt: "ciao",
-      maxTokens: 1,
+test("runFromPayload preserves a KV-fill transport timeout cause and stops before the measured stream", async () => {
+  let streamed = false;
+  const workloadFetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (url.endsWith("/apply-template")) {
+      return { ok: true, status: 200, json: async () => ({ prompt: body.messages[0].content }) };
+    }
+    const count = String(body.content).trim().split(/\s+/).filter(Boolean).length;
+    return { ok: true, status: 200, json: async () => ({ tokens: Array.from({ length: count }, (_, i) => i) }) };
+  };
+  const cause = Object.assign(new Error("Headers Timeout Error"), {
+    code: "UND_ERR_HEADERS_TIMEOUT",
+  });
+  const out = await runFromPayload({
+    baseUrl: "http://127.0.0.1:18080",
+    prompt: "baseline",
+    maxTokens: 8,
+    workloadKind: "kv-fill",
+    kvFillTargetTokens: 128,
+  }, {
+    workloadFetchImpl,
+    fetchImpl: async () => {
+      throw new TypeError("fetch failed", { cause });
     },
-  }), "utf8");
+    streamFetchImpl: async () => {
+      streamed = true;
+      throw new Error("measured stream should not run");
+    },
+  });
 
-  try {
-    const proc = spawnSync(process.execPath, [join(process.cwd(), "dist", "engine", "bridge", "dispatcherCli.js"), "--json-file", payloadPath], {
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    // Domain failure (ok:false) still writes the envelope to stdout and
-    // exits 0 - exit 2 is reserved for the dispatcher failing before it can
-    // emit a response at all.
-    assert.equal(proc.status, 0);
-    const out = JSON.parse(proc.stdout.trim());
-    assert.equal(out.ok, true);
-    assert.equal(out.result.ok, false);
-    assert.notEqual(out.result.error, "invalid payload json");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  assert.equal(out.ok, false);
+  assert.match(out.error ?? "", /^KV fill failed: fetch failed/);
+  assert.match(out.error ?? "", /UND_ERR_HEADERS_TIMEOUT/);
+  assert.match(out.error ?? "", /Headers Timeout Error/);
+  assert.equal(streamed, false);
 });

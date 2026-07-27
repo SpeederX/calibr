@@ -391,8 +391,8 @@ test("targeted scopes require and emit recommendation arguments", () => {
 // wizard's own selectable set. experimental-frontier (also landed by that
 // branch) is deliberately NOT part of RECOMMENDATION_CATEGORY_VALUES -- see
 // the comment on that constant and the final report for this branch:
-// engine/bench.ps1's Initialize-OptimizeModelInventory hard-requires exactly
-// one model_path/variant per optimize-model session, so the category's only
+// optimize-model inventory requires exactly one model_path/variant per
+// session, so the category's only
 // axis (maximize total GGUF parameters across candidates) is structurally a
 // no-op in the only wizard flow that could host it. It remains reachable
 // via -RecommendationCategory experimental-frontier against a real

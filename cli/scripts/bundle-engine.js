@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Copies the PowerShell engine (calibr.ps1 + engine/*.ps1) and its default config into
-// cli/engine/ so that `npm publish` bundles them alongside dist/.
+// Copies Node-required assets and the narrow PowerShell doctor boundary into
+// cli/engine/ so an installed package retains its portable doctor.
 // Runs automatically before `npm pack` / `npm publish` (via prepack).
-import { copyFileSync, mkdirSync, existsSync, statSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, existsSync, statSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,7 +13,6 @@ const engineDir = join(cliRoot, "engine");
 const engineModulesDir = join(repoRoot, "engine");
 
 const sources = [
-  { src: join(repoRoot, "calibr.ps1"), required: true },
   { src: join(repoRoot, "config.default.json"), required: true },
   // models_catalog.json drives the curated download catalog and the CLI's
   // pre-bench disk-space gate (downloadFootprintBytes / readModelCatalog).
@@ -21,21 +20,15 @@ const sources = [
   // default_bench_presets.json: shipped hardware-tier presets
   // (low/middle/high/all) that the CLI's GuidedRunView preset row reads.
   { src: join(repoRoot, "default_bench_presets.json"), required: true },
-  // report.template.html: required by `calibr report` (Invoke-Report reads
-  // it from $CALIBR_ROOT = the directory holding calibr.ps1). Without
-  // bundling it, `report` throws "Missing report.template.html" on a
-  // fresh npm install.
+  // report.template.html: required by the Node report publisher.
   { src: join(repoRoot, "report.template.html"), required: true },
-  // V2 is emitted alongside the established report so the decision-first
-  // surface can evolve without removing the existing diagnostic report.
+  // V2 is emitted alongside the diagnostic report.
   { src: join(repoRoot, "report.v2.template.html"), required: true },
 ];
 
-const engineModules = existsSync(engineModulesDir)
-  ? readdirSync(engineModulesDir)
-      .filter(name => name.endsWith(".ps1"))
-      .map(name => ({ src: join(engineModulesDir, name), required: true }))
-  : [];
+const doctorHost = join(repoRoot, "doctor.ps1");
+const doctorModules = ["platform.ps1", "config.ps1", "llama.ps1", "doctor.ps1"]
+  .map(name => ({ src: join(engineModulesDir, name), required: true }));
 
 for (const { src, required } of sources) {
   if (!existsSync(src)) {
@@ -50,21 +43,20 @@ for (const { src, required } of sources) {
     process.exit(1);
   }
 }
-if (!existsSync(engineModulesDir) || !statSync(engineModulesDir).isDirectory()) {
-  console.error(`bundle-engine: missing required engine module directory: ${engineModulesDir}`);
-  process.exit(1);
-}
-if (engineModules.length === 0) {
-  console.error(`bundle-engine: no engine/*.ps1 modules found in ${engineModulesDir}`);
-  process.exit(1);
-}
-for (const { src } of engineModules) {
+for (const { src } of [{ src: doctorHost }, ...doctorModules]) {
   if (!existsSync(src) || !statSync(src).isFile()) {
     console.error(`bundle-engine: invalid engine module: ${src}`);
     process.exit(1);
   }
 }
 
+// `cli/engine` is generated package staging, never a source directory. Rebuild
+// it from an exact allowlist so retired or locally generated files cannot leak
+// into `npm pack`.
+if (resolve(engineDir) !== resolve(cliRoot, "engine")) {
+  throw new Error(`bundle-engine: refusing to clean unexpected staging path: ${engineDir}`);
+}
+rmSync(engineDir, { recursive: true, force: true });
 mkdirSync(engineDir, { recursive: true });
 for (const { src } of sources) {
   if (!existsSync(src)) continue;
@@ -74,10 +66,12 @@ for (const { src } of sources) {
   console.error(`bundle-engine: ${src} -> ${dest}`);
 }
 
+copyFileSync(doctorHost, join(engineDir, "doctor.ps1"));
+console.error(`bundle-engine: ${doctorHost} -> ${join(engineDir, "doctor.ps1")}`);
+
 const bundledModulesDir = join(engineDir, "engine");
-rmSync(bundledModulesDir, { recursive: true, force: true });
 mkdirSync(bundledModulesDir, { recursive: true });
-for (const { src } of engineModules) {
+for (const { src } of doctorModules) {
   const dest = join(bundledModulesDir, src.split(/[\\/]/).pop());
   copyFileSync(src, dest);
   console.error(`bundle-engine: ${src} -> ${dest}`);

@@ -1,6 +1,6 @@
 # Unit tests for platform parser helpers.
 . "$PSScriptRoot\..\harness.ps1"
-. "$PSScriptRoot\..\..\calibr.ps1"
+. "$PSScriptRoot\..\..\doctor.ps1"
 
 Describe "ConvertFrom-AmdSmiMetricJson" {
     It "parses AMD metric JSON with mixed units" {

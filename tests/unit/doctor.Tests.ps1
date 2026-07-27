@@ -1,6 +1,6 @@
 # Unit tests for the doctor module's pure parsers.
 . "$PSScriptRoot\..\harness.ps1"
-. "$PSScriptRoot\..\..\calibr.ps1"
+. "$PSScriptRoot\..\..\doctor.ps1"
 
 Describe "ConvertFrom-UeventDriver" {
     It "extracts the DRIVER= value" {

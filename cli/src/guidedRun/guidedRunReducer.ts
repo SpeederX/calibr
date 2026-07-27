@@ -39,19 +39,12 @@ export const GUIDED_RECOMMENDED_TARGET_PROVENANCE = "guided-run-recommended";
 // 2026-07-25-reachable-categories-and-context-floor.md), then the
 // compare-models-only best-balanced-model last.
 //
-// experimental-frontier (also landed by that branch) is deliberately NOT
-// included here -- see recommendationCategoryLabel's neighboring note and
-// the final report for 2026-07-25-guided-run-category-and-floor-selection.md
-// for the full reasoning. In short: its only possible wizard host is
-// optimize-model, and engine/bench.ps1's Initialize-OptimizeModelInventory
-// hard-throws unless the session resolves to exactly one model_path/variant
-// -- so every candidate the category would ever rank shares one capability
-// value. Its objective (maximize total GGUF parameters across candidates)
-// is structurally a no-op there, and unlike right-sized it has no secondary
-// tie-break axis to fall back on (it also never sets `winner` to anything
-// but null, by design). It stays fully CLI-reachable via
-// -RecommendationCategory experimental-frontier against a multi-model
-// catalog/preset scope, where the ranking is real.
+// experimental-frontier is deliberately NOT included here. Its only possible
+// wizard host would be optimize-model, whose session resolves to exactly one
+// model_path/variant. Every candidate would therefore share one capability
+// value, making the category's "largest model" objective a no-op. The value
+// remains part of the persisted winner-policy taxonomy for compatibility with
+// existing results, but Guided Run does not initiate it.
 export const RECOMMENDATION_CATEGORY_VALUES = [
   "fastest-usable-eval",
   "right-sized",
@@ -460,9 +453,8 @@ export type LlamaDecisionLike =
 // config.recommendation.context_floor_presets, never hardcoded here) or an
 // explicit manual token count. The two are structurally exclusive -- a
 // selection is EITHER a preset OR a manual count, never both at once -- so
-// "both set" is unrepresentable rather than merely unvalidated (the PS side
-// still throws if it ever receives both flags, but buildAllArgs below can
-// only ever emit one of them from this shape). `tokens: null` in the manual
+// "both set" is unrepresentable rather than merely unvalidated: buildAllArgs
+// below can only ever emit one of them from this shape. `tokens: null` in the manual
 // arm means "manual chosen, no value entered/submitted yet" and never
 // reaches buildAllArgs as an emitted flag.
 export const CONTEXT_FLOOR_MANUAL_OPTION = "manual";

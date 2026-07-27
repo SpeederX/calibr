@@ -1,12 +1,11 @@
-# This file is dot-sourced by calibr.ps1. Keep functions script-local aware;
-# command dispatch stays in the root entrypoint.
+# Retained support module loaded by doctor.ps1.
 #
 # `doctor` is the sanity-check / preflight layer. It detects whether calibr can
 # run at all (and whether GPU inference is possible), explains what's missing,
 # and gives the exact remediation per problem. Two output forms share one data
 # contract:
-#   - human checklist  (calibr doctor [-Extended])
-#   - JSON bundle       (calibr doctor -Json | -Export [path])
+#   - human checklist  (direct compatibility-host invocation)
+#   - JSON bundle       (used by the app's Doctor screen and export action)
 # The JSON is what the CLI's DoctorView renders (navigable rows -> remediation)
 # and what users attach to "unable to start" GitHub issues. Remediation strings
 # are NOT generated at runtime: they are the known failure modes encoded here,
@@ -275,7 +274,7 @@ function Get-DoctorDeps {
     if (-not $exe -or -not (Test-Path $exe)) {
         $deps.Add((New-DepResult -Name 'llama-server' -Kind 'runtime' -Required $true -Present $false `
             -Check 'missing' -Detail 'llama-server not configured or not found on disk' `
-            -Remediation 'Download a llama.cpp build (https://github.com/ggml-org/llama.cpp/releases), then: calibr init -LlamaServer <path>'))
+            -Remediation 'Open calibr, choose configure llama path, and select a CUDA llama-server executable.'))
     } else {
         $probe = Invoke-DoctorProbe -FilePath $exe -Arguments @('--version')
         $ver = Get-LlamaServerVersion -Exe $exe
@@ -589,8 +588,8 @@ function Write-DoctorHuman {
     }
     Write-Host ""
     if ($report.overallStatus -ne 'ok') {
-        Write-Host "If a problem above has no fix that resolves it, export the bundle and open an issue:" -ForegroundColor DarkGray
-        Write-Host "  calibr doctor -Export -Extended" -ForegroundColor DarkGray
+        Write-Host "If a problem above has no fix, open Help > Doctor in calibr," -ForegroundColor DarkGray
+        Write-Host "choose 'export sanity check', then attach the bundle to an issue:" -ForegroundColor DarkGray
         Write-Host "  https://github.com/SpeederX/calibr/issues/new" -ForegroundColor DarkGray
         Write-Host ""
     }

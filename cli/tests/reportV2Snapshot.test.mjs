@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   compactReportV2Policy,
   selectReportV2Rows,
-} from "../dist/engine/bridge/resultOps.js";
+} from "../dist/engine/results/reportData.js";
 
 const session = (id, startedAt) => ({
   bench_session_id: id,

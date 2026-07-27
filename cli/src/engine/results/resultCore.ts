@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { deriveMemoryPolicies } from "../bench/memoryPolicy.js";
 import { inferRowRole, type RowRole } from "../rowRole.js";
 import {
@@ -51,6 +52,23 @@ export interface BenchItem {
   verified_n_cpu_moe?: number | null;
   first_spill_n_cpu_moe?: number | null;
   dynamic_plan_reason?: string | null;
+  diagnostic_source_id?: string | null;
+  benchmark_scope?: "optimize-model" | "compare-models" | string | null;
+  target_context_tokens?: number | null;
+  target_context_provenance?: string | null;
+  target_parallelism?: number | null;
+  target_parallelism_provenance?: string | null;
+  target_workload_kind?: "prefill" | "kv-fill" | string | null;
+  target_tokens?: number | null;
+  target_tokens_provenance?: string | null;
+  target_minimum_observed_tokens?: number | null;
+  target_minimum_observed_tokens_provenance?: string | null;
+  target_primary_kv_profile?: string | null;
+  target_primary_kv_profile_provenance?: string | null;
+  placement_kv_profile?: string | null;
+  // Computed once from the campaign-level recommendation category and eval
+  // floor. It is carried by every optimize-model plan item/result.
+  target_fingerprint?: string | null;
   model_path?: string;
   mmproj_path?: string | null;
   extra_args?: string;
@@ -77,6 +95,58 @@ export interface BenchConfig {
   };
   preferences?: {
     vram_usage_warning_pct?: number | null;
+  };
+}
+
+export function optimizeModelTargetFingerprint(
+  item: BenchItem,
+  category: string,
+  evalFloorProfile: string,
+): string {
+  // This ordered payload and SHA-256 encoding define the stable optimize-model
+  // target fingerprint persisted in results.
+  const canonical = {
+    model_path: String(item.model_path ?? ""),
+    variant: String(item.variant ?? ""),
+    category,
+    eval_floor_profile: evalFloorProfile,
+    context_tokens: int(item.target_context_tokens),
+    context_provenance: String(item.target_context_provenance ?? ""),
+    parallelism: int(item.target_parallelism),
+    parallelism_provenance: String(item.target_parallelism_provenance ?? ""),
+    workload_kind: String(item.target_workload_kind ?? ""),
+    target_tokens: int(item.target_tokens),
+    target_tokens_provenance: String(item.target_tokens_provenance ?? ""),
+    minimum_observed_tokens: int(item.target_minimum_observed_tokens),
+    minimum_observed_tokens_provenance: String(item.target_minimum_observed_tokens_provenance ?? ""),
+    primary_kv_profile: String(item.target_primary_kv_profile ?? ""),
+    primary_kv_profile_provenance: String(item.target_primary_kv_profile_provenance ?? ""),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
+}
+
+export function benchItemProvenance(item: BenchItem): Record<string, unknown> {
+  const provenance: Record<string, unknown> = {};
+  if (item.diagnostic_source_id) {
+    provenance.diagnostic_source_id = item.diagnostic_source_id;
+  }
+  if (!item.benchmark_scope) return provenance;
+  return {
+    ...provenance,
+    benchmark_scope: item.benchmark_scope ?? null,
+    target_context_tokens: item.target_context_tokens ?? null,
+    target_context_provenance: item.target_context_provenance ?? null,
+    target_parallelism: item.target_parallelism ?? null,
+    target_parallelism_provenance: item.target_parallelism_provenance ?? null,
+    target_workload_kind: item.target_workload_kind ?? null,
+    target_tokens: item.target_tokens ?? null,
+    target_tokens_provenance: item.target_tokens_provenance ?? null,
+    target_minimum_observed_tokens: item.target_minimum_observed_tokens ?? null,
+    target_minimum_observed_tokens_provenance: item.target_minimum_observed_tokens_provenance ?? null,
+    target_primary_kv_profile: item.target_primary_kv_profile ?? null,
+    target_primary_kv_profile_provenance: item.target_primary_kv_profile_provenance ?? null,
+    placement_kv_profile: item.placement_kv_profile ?? null,
+    target_fingerprint: item.target_fingerprint ?? null,
   };
 }
 
@@ -1033,11 +1103,15 @@ function validateLayer2LinkedRow(
 ): GuidedLayer2InputValidation {
   const id = nonEmptyLayer2Value(embedded.id);
   if (!id) return invalidLayer2Input(`${location}.id is missing`);
+  const embeddedSessionId = nonEmptyLayer2Value(embedded.bench_session_id);
+  const embeddedSessionStartedAt = nonEmptyLayer2Value(embedded.bench_session_started_at);
   const matches = rows.filter((row) => row.id === id
     && nonEmptyLayer2Value(row.run_config_id) === runConfigId
-    && nonEmptyLayer2Value(row.workload_id) === workloadId);
+    && nonEmptyLayer2Value(row.workload_id) === workloadId
+    && nonEmptyLayer2Value(row.bench_session_id) === embeddedSessionId
+    && nonEmptyLayer2Value(row.bench_session_started_at) === embeddedSessionStartedAt);
   if (matches.length !== 1) {
-    return invalidLayer2Input(`${location} must reference exactly one result row by id, run_config_id, and workload_id`);
+    return invalidLayer2Input(`${location} must reference exactly one result row by id, run_config_id, workload_id, and benchmark session`);
   }
   const current = matches[0]! as WinnerPolicyResult;
   if (nonEmptyLayer2Value(embedded.run_config_id) !== runConfigId
@@ -1276,6 +1350,7 @@ export function aggregateBenchResult(payload: {
     verified_n_cpu_moe: item.verified_n_cpu_moe,
     first_spill_n_cpu_moe: item.first_spill_n_cpu_moe,
     dynamic_plan_reason: item.dynamic_plan_reason ?? null,
+    ...benchItemProvenance(item),
     timestamp: first.timestamp,
     run_started_at: runStartedAt,
     run_ended_at: runEndedAt,

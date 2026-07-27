@@ -2,12 +2,9 @@
 // lowest-memory-usable-chat recommendation category (constraints.
 // contextFloorTokens / contextFloorProvenance in winnerPolicy.ts). This is
 // the SINGLE reader of config.recommendation.context_floor_presets /
-// context_floor_default in the whole codebase -- no other module (TypeScript
-// or PowerShell) may re-read or reimplement this table. PowerShell reaches
-// this resolver through the bridge (see resultOps.ts's "context-floor"
-// action) instead of duplicating the preset lookup.
-//
-// See calibr-casebook/plans/2026-07-25-reachable-categories-and-context-floor.md.
+// context_floor_default in the whole codebase -- no other module may re-read
+// or reimplement this table.
+// METRICS.md defines the emitted floor/provenance contract.
 
 export interface ContextFloorResolution {
   tokens: number;

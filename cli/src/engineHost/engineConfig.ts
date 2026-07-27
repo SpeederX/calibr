@@ -1,7 +1,7 @@
 // Config read/merge/set. readJsonSafe is a small shared JSON-file reader
 // used well beyond config (catalog, presets, recommendation, results all
 // read through it) — it lives here because "read a JSON file that might
-// not exist or might be BOM-prefixed PowerShell output" is fundamentally a
+// not exist or might be BOM-prefixed legacy/imported output" is fundamentally a
 // config-reading concern, and every other reader in engineHost/* imports it
 // from this module rather than duplicating it.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -11,12 +11,43 @@ export function readJsonSafe<T>(path: string, fallback: T): T {
   try {
     if (!existsSync(path)) return fallback;
     let raw = readFileSync(path, "utf8");
-    // PowerShell writes JSON with a UTF-8 BOM; JSON.parse rejects it.
+    // Some legacy/imported JSON carries a UTF-8 BOM; JSON.parse rejects it.
     if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
   }
+}
+
+export class ConfigFileError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigFileError";
+  }
+}
+
+/**
+ * Read a config object without turning malformed user input into defaults.
+ * Missing optional files are normal; existing invalid files fail closed.
+ */
+export function readConfigJson(path: string, optional = false): Config {
+  if (!existsSync(path)) {
+    if (optional) return {};
+    throw new ConfigFileError(`Config file not found: '${path}'.`);
+  }
+  let parsed: unknown;
+  try {
+    let raw = readFileSync(path, "utf8");
+    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new ConfigFileError(`Invalid JSON in config file '${path}': ${detail}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConfigFileError(`Config file '${path}' must contain one JSON object.`);
+  }
+  return parsed as Config;
 }
 
 function deepMerge<T extends Record<string, any>>(base: T, over: any): T {
@@ -42,22 +73,26 @@ export interface Config {
   llama_server_exe?: string;
   scan_paths?: string[];
   hardware?: {
+    auto_detect?: boolean;
     vram_total_mib?: number;
     vram_budget_mib?: number;
     vram_driver_usable_mib?: number;
     vram_budget_source?: string;
     fb_reserved_mib?: number;
     gpu_name?: string;
+    gpu_compute_cap?: string;
     gpu_backend_hint?: string;
     memory_unified?: boolean;
     unified_memory_total_mib?: number;
+    cpu_cores_physical?: number;
+    cpu_threads_logical?: number;
   };
   [k: string]: any;
 }
 
 export function loadConfig(): Config {
-  const def = readJsonSafe<Config>(CALIBR_DEFAULT_CFG, {});
-  const loc = readJsonSafe<Config>(CALIBR_LOCAL_CFG, {});
+  const def = readConfigJson(CALIBR_DEFAULT_CFG);
+  const loc = readConfigJson(CALIBR_LOCAL_CFG, true);
   return deepMerge(def, loc);
 }
 
@@ -68,23 +103,10 @@ export function loadConfig(): Config {
  * the engine's deepMerge with config.default.json fills the rest at
  * read time, so the file stays minimal.
  *
- * Two-space indent matches PowerShell's ConvertTo-Json default so a hand
- * edit of the file doesn't look out of place next to an engine-init write.
+ * Two-space indentation keeps app writes friendly to manual edits.
  */
 export function updateLocalConfigField(key: string, value: unknown): void {
-  let parsed: Record<string, unknown> = {};
-  if (existsSync(CALIBR_LOCAL_CFG)) {
-    try {
-      let raw = readFileSync(CALIBR_LOCAL_CFG, "utf8");
-      if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
-      const data = JSON.parse(raw);
-      if (data && typeof data === "object" && !Array.isArray(data)) {
-        parsed = data as Record<string, unknown>;
-      }
-    } catch {
-      parsed = {};
-    }
-  }
+  const parsed = readConfigJson(CALIBR_LOCAL_CFG, true);
   parsed[key] = value;
   writeFileSync(CALIBR_LOCAL_CFG, JSON.stringify(parsed, null, 2), "utf8");
 }

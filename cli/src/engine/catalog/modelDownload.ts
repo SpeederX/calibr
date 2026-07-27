@@ -1,5 +1,5 @@
-// Node download logic for catalog models. Replaces the PowerShell
-// Invoke-HFDownload: authoritative remote size+sha via @huggingface/hub, a
+// Authoritative Node download logic for catalog models: remote size+sha via
+// @huggingface/hub, a
 // `.part` staging file with real HTTP Range resume, integrity verification, and
 // an atomic rename so the final path only ever holds a complete, verified file.
 //

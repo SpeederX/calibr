@@ -454,6 +454,41 @@ test("compare-models keeps the shallow placement sweep target-aligned without ta
   assert.equal(candidates.some((item) => item.conditional_kind === "kv_rescue"), false);
 });
 
+test("exact model paths select only the requested local models, independent of display-name regexes", () => {
+  const compareTarget = {
+    contextTokens: 65536,
+    contextProvenance: "guided-run-explicit",
+    parallelism: 1,
+    parallelismProvenance: "guided-run-explicit",
+    primaryKvProfile: "q8_0",
+    primaryKvProfileProvenance: "guided-run-explicit",
+  };
+  const plan = invokePlan(catalog, cfg, modelsCatalog, presets, {
+    benchmarkScope: "compare-models",
+    modelPaths: ["c:\\MODELS\\qwen3.5-4b-q4km.gguf", catalog[2].path],
+    compareTarget,
+  });
+  assert.deepEqual([...new Set(plan.map((item) => item.model_path))].sort(), [catalog[0].path, catalog[2].path].sort());
+
+  const optimized = invokePlan(catalog, cfg, modelsCatalog, presets, {
+    benchmarkScope: "optimize-model",
+    modelPath: catalog[2].path,
+    optimizeTarget,
+  });
+  assert.ok(optimized.length > 0);
+  assert.ok(optimized.every((item) => item.model_path === catalog[2].path));
+});
+
+test("exact path options retain PowerShell scope and mutual-exclusion guards", () => {
+  assert.throws(() => invokePlan(catalog, cfg, modelsCatalog, presets, {
+    modelPath: catalog[0].path,
+    modelPaths: [catalog[1].path],
+  }), /cannot be used together/);
+  assert.throws(() => invokePlan(catalog, cfg, modelsCatalog, presets, {
+    modelPaths: [catalog[0].path],
+  }), /only for compare-models/);
+});
+
 test("optimize-model plans baseline and exact target for every placement plus conditional q4 rescue", () => {
   const plan = invokePlan(catalog, {
     ...cfg,

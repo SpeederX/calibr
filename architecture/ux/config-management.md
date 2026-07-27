@@ -1,67 +1,34 @@
-# UX flow: config management
+# UX flow: configuration
 
-> Guided preferences are the primary user surface. The commands below describe
-> the advanced raw-engine interface used for maintenance, diagnosis, and
-> automation.
+Guided choices are the primary configuration surface.
 
-The user wants to inspect, change, or auto-detect configuration without
-opening `config.json` in an editor.
+## Product surfaces
 
-## Sub-actions
+- **preferences** persists the baseline-VRAM warning threshold;
+- **configure llama path** selects, types, downloads, reuses, or removes a
+  cached `llama-server` build;
+- **guided run** records model scope, benchmark scope, target policy, run
+  count, retention, and advanced sweep choices for the session;
+- initial Guided Run setup hydrates missing hardware fields without replacing
+  explicit local values.
 
-| Action  | Purpose                                              |
-|---------|------------------------------------------------------|
-| `list`  | Show all keys with type and source (`[default]` / `[local]`) |
-| `get`   | Show one value (or all sub-keys when the key is an object) |
-| `set`   | Override a leaf value, type-coerced from the schema  |
-| `unset` | Remove a local override; default applies again       |
-| `detect`| Re-run the same auto-detection that `init` would do  |
+The package has no parallel `config get/set/detect` command interface.
 
-## Common operations
+## Persistent files
 
-```powershell
-# What's set right now?
-calibr config list
-calibr config get hardware.vram_total_mib
-calibr config get hardware                # whole subtree
+`config.default.json` is the committed schema and default source.
+`config.json` contains local overrides only. At runtime Node deep-merges the
+local object over the defaults, then applies the current Guided Run session
+choices.
 
-# Change something
-calibr config set hardware.vram_budget_mib 8006           # int MiB
-calibr config set bench.warmup false                       # bool
-calibr config set scan_paths "D:\models,E:\cache"          # array via CSV
+The UI writes only fields it owns, preserving unrelated local keys. Contributors
+and advanced users may edit `config.json` directly for options not yet exposed
+by the UI; removing a local key restores the committed default.
 
-# Revert to defaults
-calibr config unset hardware.vram_budget_mib
+## Recovery
 
-# Re-run auto-detect (after switching llama.cpp build, GPU upgrade, etc.)
-calibr config detect llama_server_exe   # interactive picker if multiple
-calibr config detect hardware            # re-detect via nvidia-smi + WMI
-calibr config detect                     # both, in order
-```
-
-## What the user sees
-
-- `list` prints one line per key with the runtime type in parentheses, the
-  source marker (`[local]` in green, `[default]` in gray), and the value.
-- `get` on an object key prints `key (object) [source]` followed by an
-  indented list of sub-keys.
-- `set` writes only the leaf to `config.json`; everything else continues
-  to come from `config.default.json`.
-- `unset` removes the key and prunes empty parent objects so the file
-  stays clean.
-- `detect llama_server_exe` shows numbered candidates and prompts the
-  user to pick one (or auto-picks `[0]` with `-NonInteractive`).
-
-## Discoverability
-
-- `calibr config` (no action) prints a usage banner with the action list.
-- `calibr config <unknown>` prints "Unknown action" + the same banner.
-- `calibr help config` prints the full help with examples.
-
-## Common mistakes the system catches
-
-- `set` on a key not in `config.default.json` → rejected ("Edit the file
-  to add new keys"). Prevents typos from silently burying a flag.
-- `set` on an object (e.g. `set hardware whatever`) → rejected ("set its
-  leaf keys individually").
-- `set bench.warmup notabool` → rejected ("expected bool…").
+- Reopen **configure llama path** after moving or replacing llama.cpp.
+- Guided Run re-detects missing hardware values before planning.
+- Open **help → doctor** for dependency, backend, and build diagnostics.
+- If a manual `config.json` edit is invalid JSON, repair or remove that local
+  file; `config.default.json` must not be edited.

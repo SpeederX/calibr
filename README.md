@@ -11,9 +11,10 @@ candidate models, generates launch configurations, probes real memory fit,
 runs measured `llama-server` workloads, and produces one ready-to-use launcher
 when the selected campaign has a winning eligible configuration.
 
-The best-validated path is NVIDIA CUDA on Windows, including detection of the
-silent WDDM VRAM-to-RAM paging cliff. Linux is supported across NVIDIA, AMD, and
-CPU-only paths. macOS/Metal detection is experimental.
+Guided Run currently supports NVIDIA CUDA on Windows and Linux. Windows support
+includes detection of the silent WDDM VRAM-to-RAM paging cliff. Other backends
+are reported as unsupported in the app; they are never routed to a separate
+benchmark engine.
 
 `calibr` is not a model-quality judge. It recommends from measured fit,
 throughput, headroom, efficiency, and spill behavior on your machine.
@@ -156,22 +157,14 @@ or `lowest-memory-usable-chat`.
   claim states the configuration runs technically, not that it is recommended
   for use.
 
-All seven categories are selectable from the raw `calibr` command line, e.g.
-`calibr all -BenchmarkScope optimize-model -RecommendationCategory
-lowest-memory-usable-chat -EvalFloorProfile chat ...` (`calibr help all`
-lists every flag). Guided Run's wizard offers six of the seven: `optimize-model`
-cycles `best-balanced-config` (its default), `fastest-usable-eval`,
-`right-sized`, `best-long-context`, and `lowest-memory-usable-chat`;
-`compare-models` uses `best-balanced-model`.
-
-`experimental-frontier` is deliberately CLI-only. It ranks candidates by total
-GGUF parameters to find the largest capability that still runs, but every
-`optimize-model` session is constrained to exactly one `model_path`/variant --
-so within the wizard's only category-selecting single-model flow, every
-candidate would share the same capability value and the ranking would be a
-no-op. It stays fully reachable via `-RecommendationCategory
-experimental-frontier` against a multi-model catalog/preset scope on the raw
-CLI, where the ranking is real.
+Guided Run exposes the six product categories that have a meaningful current
+scope: `optimize-model` cycles `best-balanced-config` (its default),
+`fastest-usable-eval`, `right-sized`, `best-long-context`, and
+`lowest-memory-usable-chat`; `compare-models` uses `best-balanced-model`.
+`experimental-frontier` remains a result-policy taxonomy for compatible stored
+evidence, but the current UI does not start that campaign. In the
+single-model `optimize-model` scope every candidate shares one exact model
+capability, so its capability ranking would be a no-op.
 
 When the wizard's recommendation category is `lowest-memory-usable-chat`, a
 "context floor" row appears (indented under the category/eval-floor rows).
@@ -179,16 +172,12 @@ It cycles the preset names read from `config.recommendation.context_floor_preset
 (never a hardcoded `low`/`medium`/`high` -- an added preset appears in the
 wizard for free) plus a `manual` option that opens a numeric entry for an
 explicit absolute token count. The row starts on the configured
-`context_floor_default`. Selecting a preset emits `-ContextFloor <name>`;
-entering a manual value emits `-ContextFloorTokens <N>`; the two are never
-emitted together. The selection persists across Guided Run sessions the same
-way the recommendation category and eval floor do. On the raw CLI, the same
-`lowest-memory-usable-chat` context floor resolves from `-ContextFloor
-<low|medium|high>` (a named `config.recommendation.context_floor_presets`
-entry), `-ContextFloorTokens <N>` (an explicit absolute override, mutually
-exclusive with `-ContextFloor`), or, when neither flag is given, the
-configured `context_floor_default` resolved against those same presets. An
-unresolved floor is a valid, floor-free run — it is never invented.
+`context_floor_default`. Selecting a preset records its name; entering a
+manual value records an explicit absolute token count. Those states are
+mutually exclusive by construction. The selection persists across Guided Run
+sessions the same way the recommendation category and eval floor do. If
+neither selection nor a configured default resolves, the run is valid and
+floor-free; calibr never invents a threshold.
 
 The eval floor is an explicit absolute constraint, not a category. The
 selectable usability profiles are `crawl` (>0 eval tokens/s), `slow` (>=3),
@@ -257,10 +246,10 @@ model names are not capability proxies.
 
 Memory labels are per-row evidence, not absolute hardware guarantees. On
 Windows they use observed WDDM shared-memory growth plus target-workload,
-paging, or failure evidence; on AMD/Linux the equivalent allocation signal is
-GTT when `radeontop` is available. VRAM headroom is evidence and never an
-autonomous veto. Shared-memory growth from a baseline-only run is not by itself
-proof of spill or failure.
+paging, or failure evidence. Doctor can expose AMD/Linux GTT diagnostics
+through `radeontop`, but AMD is not a supported Guided Run backend. VRAM headroom is
+evidence and never an autonomous veto. Shared-memory growth from a baseline-only
+run is not by itself proof of spill or failure.
 See [METRICS.md](METRICS.md) for formulas, clock ownership, eligibility rules,
 and interpretation limits.
 
@@ -303,8 +292,9 @@ campaign cleanup. Catalog-backed `optimize-model` always uses keep-all for the
 selected model.
 
 If `llama-server` is missing, guided run can download a compatible official
-llama.cpp release, scan for existing binaries, or use a manually configured
-build. Auto-fetch can follow the latest release or a pinned `bNNNN` build tag.
+NVIDIA CUDA llama.cpp release, scan for existing binaries, or use a manually
+configured build. Auto-fetch can follow the latest release or a pinned
+`b<number>` build tag and never selects Vulkan or CPU.
 
 The `results` menu separates the model/config leaderboard from retained run
 logs. The Report V2 leaderboard supports three display-only grouping modes:
@@ -319,18 +309,21 @@ per-config details, preview logs, and show the effective launch profile.
 
 | Platform | Status | Main telemetry |
 |---|---|---|
-| Windows 10/11 + NVIDIA | Primary, full feature path | `nvidia-smi` plus the WDDM shared-memory counter |
-| Linux + NVIDIA | Supported | `nvidia-smi`; NVIDIA usually fails cleanly instead of silently spilling |
-| Linux + AMD | Supported, tool-dependent | `amd-smi` when available; `radeontop` for live VRAM, utilization, and GTT; `glxinfo` as a VRAM-total fallback |
-| Linux CPU-only | Supported | System and process telemetry without GPU-specific signals |
-| macOS/Metal | Experimental | `sysctl`, `vm_stat`, and `system_profiler`; real-machine coverage is still limited |
+| Windows 10/11 + NVIDIA CUDA | Supported, primary path | `nvidia-smi` plus the WDDM shared-memory counter |
+| Linux + NVIDIA CUDA | Supported | `nvidia-smi`; NVIDIA usually fails cleanly instead of silently spilling |
+| AMD / Vulkan / HIP | Not supported by Guided Run | Detected and rejected explicitly; Doctor diagnostics are not product support |
+| CPU-only | Not supported by Guided Run | Detected and rejected explicitly |
+| macOS / Metal | Not supported by Guided Run | Future validation remains conditional |
 
-The global CLI requires Node.js 18 or newer. Windows uses PowerShell 5.1 or
-newer; Linux and macOS use PowerShell Core (`pwsh`). A llama.cpp build with
-`llama-server` is required, but guided run can fetch an official build on
-supported platforms.
+The global CLI requires Node.js 18 or newer. Guided Run and report orchestration
+are Node-owned. PowerShell is not a backend fallback; it remains only for
+the current Doctor compatibility host, Windows native file dialogs, and the
+Windows compatibility sampler for process/WDDM counters.
+A CUDA llama.cpp build with `llama-server` is required. Guided Run auto-fetches
+only a compatible official NVIDIA CUDA build on supported platforms; it does
+not fall back to Vulkan or CPU binaries.
 
-Run `calibr doctor` for the exact dependency status and remediation on the
+Open **help → doctor** for the exact dependency status and remediation on the
 current machine. Manual installation details and platform-specific fallbacks
 live in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
@@ -389,9 +382,9 @@ source of truth because the catalog changes faster than this README.
   separately.
 - **Single-GPU planning.** There is no `--tensor-split` campaign planning or
   per-device VRAM tracking yet.
-- **Telemetry varies by platform.** Windows/NVIDIA has the strongest silent
-  spill signal. AMD/Linux depends on `radeontop` for GTT. macOS/Metal uses
-  unified-memory reporting and remains experimental.
+- **Guided Run is CUDA-only today.** Windows/NVIDIA has the strongest silent
+  spill signal; Linux/NVIDIA is supported without WDDM. AMD/Linux GTT and
+  macOS/Metal Doctor diagnostics are not supported Guided Run paths.
 - **Windows process VRAM is not reliably attributable per PID.** Under WDDM,
   `calibr` reports the system-level dedicated-VRAM baseline and peak rather than
   pretending they belong only to `llama-server`.
@@ -406,8 +399,8 @@ source of truth because the catalog changes faster than this README.
 
 ## Documentation
 
-- [HOW-IT-WORKS.md](HOW-IT-WORKS.md): guided-run ownership, engine stages,
-  TypeScript/PowerShell boundaries, workload execution, and output layout.
+- [HOW-IT-WORKS.md](HOW-IT-WORKS.md): guided-run ownership, runtime helper
+  boundaries, workload execution, and output layout.
 - [METRICS.md](METRICS.md): metric formulas, clocks, aggregation, provenance,
   aliases, eligibility, and interpretation limits.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): installation, platform setup,
@@ -431,9 +424,9 @@ runtime report, or a focused fix backed by reproducible logs. Catalog entries
 should use accountable upstreams, correct model limits, and resolvable
 Hugging Face files.
 
-Windows and Linux receive the most day-to-day coverage. Dedicated AMD/ROCm,
-macOS/Metal, ARM, and less common hardware paths especially benefit from
-`calibr doctor -Export` bundles and real-machine validation.
+Windows/NVIDIA CUDA and Linux/NVIDIA CUDA receive the supported-path coverage.
+Doctor bundles from AMD/ROCm, macOS/Metal, ARM, and less common hardware can
+inform future support, but those diagnostics do not make the backend supported.
 
 Before changing benchmark workloads, metric meaning, thresholds, pruning,
 rescue behavior, or winner policy, read the evidence and approval rules in

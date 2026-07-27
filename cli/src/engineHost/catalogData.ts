@@ -55,13 +55,12 @@ function catalogIdGlobs(catalogId: string): RegExp[] {
 export function filterCatalog(entries: CatalogEntry[], opts: { catalogId?: string; model?: string }): CatalogEntry[] {
   return entries.filter(e => {
     if (opts.catalogId) {
-      // Mirror PowerShell -like (case-insensitive glob), including the
-      // engine's comma-separated -CatalogId list.
+      // Use case-insensitive globs, including a comma-separated CatalogId list.
       const patterns = catalogIdGlobs(opts.catalogId);
       if (patterns.length > 0 && !patterns.some(pattern => pattern.test(e.id))) return false;
     }
     if (opts.model) {
-      // Mirror PowerShell -match (case-insensitive regex).
+      // Model filters are case-insensitive regular expressions.
       try { if (!new RegExp(opts.model, "i").test(e.model)) return false; }
       catch { return false; }
     }
@@ -117,7 +116,7 @@ export const CALIBR_USER_PRESETS = join(CALIBR_DATA_DIR, "user_bench_presets.jso
 /**
  * Save (or replace) a named preset in data/user_bench_presets.json. Used by
  * CustomScopeView v2 to persist a model selection (+ optional ctx-size set) for
- * reuse via `all -Preset <name>`. Returns the destination path.
+ * reuse in later Guided Run sessions. Returns the destination path.
  */
 export function saveUserPreset(name: string, ids: string[], contextSizes?: number[]): string {
   let doc: { $schema_version?: number; presets?: Record<string, Preset> } = {};

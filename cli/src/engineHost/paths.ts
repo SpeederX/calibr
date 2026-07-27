@@ -7,43 +7,46 @@ import { fileURLToPath } from "node:url";
 
 // This file lives one directory below where engine.ts used to compute its
 // own __dirname (cli/dist/engineHost/ vs. cli/dist/). CALIBR_CLI_DIST_DIR
-// corrects for that extra nesting so every path derived from "where is this
-// compiled package" still resolves exactly as it did before the split
-// (e.g. the bundled engine root, and engineEnv.ts's bridge dispatcher path).
+// corrects for that extra nesting when locating compiled workflows and assets.
 const hostDirname = dirname(fileURLToPath(import.meta.url));
 export const CALIBR_CLI_DIST_DIR = resolve(hostDirname, "..");
 
-// Locate the PowerShell engine. Two modes:
-//   bundled: running from an npm install — calibr.ps1 sits next to dist/
-//            inside our own package (cli/engine/calibr.ps1).
-//   dev:     running from the repo — walk up until we find calibr.ps1 at
-//            the project root.
+// Locate the shared Node asset root. Two modes:
+//   bundled: assets live in the package's cli/engine directory;
+//   dev: assets live at the repository root.
 // Dev mode takes priority so a developer with a checkout sees their own
 // engine + data even if an older bundled copy exists.
+function hasRequiredNodeAssets(root: string): boolean {
+  return existsSync(join(root, "config.default.json"))
+    && existsSync(join(root, "models_catalog.json"))
+    && existsSync(join(root, "default_bench_presets.json"));
+}
+
+// Node assets define the root; the Doctor host is an auxiliary packaged asset.
 function findEngineLocation(): { root: string; bundled: boolean } {
   const envRoot = process.env.CALIBR_ROOT;
-  if (envRoot && existsSync(join(envRoot, "calibr.ps1"))) {
+  if (envRoot && hasRequiredNodeAssets(envRoot)) {
     return { root: envRoot, bundled: false };
   }
 
   // Walk up first so a repo checkout always wins over the bundled copy.
   let dir = CALIBR_CLI_DIST_DIR;
   for (let i = 0; i < 8; i++) {
-    if (existsSync(join(dir, "calibr.ps1"))) return { root: dir, bundled: false };
+    if (hasRequiredNodeAssets(dir)) return { root: dir, bundled: false };
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
 
   const bundled = resolve(CALIBR_CLI_DIST_DIR, "..", "engine");
-  if (existsSync(join(bundled, "calibr.ps1"))) return { root: bundled, bundled: true };
+  if (hasRequiredNodeAssets(bundled)) return { root: bundled, bundled: true };
 
-  if (existsSync(join(process.cwd(), "calibr.ps1"))) {
+  if (hasRequiredNodeAssets(process.cwd())) {
     return { root: process.cwd(), bundled: false };
   }
 
   throw new Error(
-    "Could not locate calibr.ps1. Set CALIBR_ROOT, run from the project directory, or reinstall calibr."
+    "Could not locate calibr Node assets. Set CALIBR_ROOT, run from the project directory, or reinstall calibr."
   );
 }
 
@@ -70,6 +73,7 @@ function defaultDataDir(): string {
 }
 
 export const CALIBR_ROOT = ENGINE_ROOT;
+export const CALIBR_ASSET_ROOT = ENGINE_ROOT;
 export const CALIBR_BUNDLED = IS_BUNDLED;
 export const CALIBR_DATA_DIR = defaultDataDir();
 mkdirSync(CALIBR_DATA_DIR, { recursive: true });
@@ -91,5 +95,6 @@ export const CALIBR_REPORT_V2 = join(CALIBR_DATA_DIR, "report-v2.html");
 export const CALIBR_RECOMMENDATION = join(CALIBR_DATA_DIR, "recommendation.json");
 export const CALIBR_DEFAULT_CFG = join(ENGINE_ROOT, "config.default.json");
 export const CALIBR_LOCAL_CFG = defaultConfigPath();
-export const CALIBR_PS1 = join(ENGINE_ROOT, "calibr.ps1");
+export const CALIBR_DOCTOR_PS1 = join(ENGINE_ROOT, "doctor.ps1");
+export const CALIBR_NODE_GUIDED_WORKFLOW = join(CALIBR_CLI_DIST_DIR, "engine", "workflow", "guidedWorkflowCli.js");
 export const CALIBR_TRACE_SESSION_ID = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 8)}`;

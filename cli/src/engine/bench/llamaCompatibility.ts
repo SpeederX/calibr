@@ -94,6 +94,22 @@ export function parseLlamaHelp(
   };
 }
 
+/**
+ * llama-server --version is not consistent across upstream builds: some
+ * releases print a numeric version without the release's `b` tag.  The
+ * installed release directory remains trustworthy provenance for calibr's
+ * managed and explicitly selected binaries, so use it only as a fallback.
+ */
+export function inferLlamaServerVersion(
+  versionOutput: string,
+  executable: string,
+): string {
+  const reportedTag = /\bb\d{4,}\b/i.exec(versionOutput)?.[0];
+  if (reportedTag) return reportedTag.toLowerCase();
+  const pathTag = /\bb\d{4,}\b/i.exec(executable)?.[0];
+  return pathTag ? pathTag.toLowerCase() : (versionOutput || "unknown");
+}
+
 export function inspectLlamaServer(executable: string): LlamaCapabilities {
   const help = spawnSync(executable, ["--help"], {
     encoding: "utf8",
@@ -110,7 +126,7 @@ export function inspectLlamaServer(executable: string): LlamaCapabilities {
     .trim()
     .split(/\r?\n/)[0];
 
-  capabilities.version = versionText || "unknown";
+  capabilities.version = inferLlamaServerVersion(versionText, executable);
   capabilities.helpExitCode = help.status;
   if (help.error) {
     capabilities.ok = false;

@@ -2,7 +2,7 @@
 
 calibr writes two useful diagnostics:
 
-- `doctor-report.json` from `calibr doctor -Export -Extended`: system setup, dependencies, GPU/CPU visibility.
+- `doctor-report.json` from **help → doctor → export sanity check**: system setup, dependencies, GPU/CPU visibility.
 - `logs/action-trace.log` under the calibr data directory: human-readable actions, outcomes, and redacted paths.
 - `logs/action-trace.jsonl`: the same trace in machine-readable JSONL for development/debug tooling.
 
@@ -25,6 +25,5 @@ Each app launch starts a new session section in `action-trace.log`. `session.end
 | configure llama path > use cached llama.cpp | The user selected an auto-fetched cached build. | Use that cached `llama-server` path as the configured binary. |
 | configure llama path > delete cached llama.cpp | The user deleted an auto-fetched cached build. | Remove the cached build folder from `llama-bin/<build>/<flavor>`. |
 | results > open report | The user asked to open the generated HTML report. | Launch the OS browser command or record that `report.html` is missing/open failed. |
-| results > re-run selected config | The user re-ran one benchmark result. | Launch `bench -Id <id> -Force` for that config. |
-| advanced tools > <command> | Deprecated developer/debug command path. | Run the selected engine command and record process start, exit code, or launch failure. Prefer `guided run` for normal use. |
+| results > re-run selected config | The user re-ran one benchmark result. | Reconstruct and run that exact stored result through the Node coordinator with fresh measurements; it does not re-enter adaptive campaign pruning. |
 

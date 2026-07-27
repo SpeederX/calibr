@@ -2,14 +2,13 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useInput, useStdout } from "ink";
 import Spinner from "ink-spinner";
 import { spawnSync } from "node:child_process";
-import { runEngine, openReport, type TraceContext } from "../engine.js";
+import { runGuidedEngine, openReport, type TraceContext } from "../engine.js";
 
-// Kill the whole process tree rooted at pid. Node's child.kill() doesn't
-// propagate to grandchildren — the shell (powershell/pwsh) spawns
-// llama-server via System.Diagnostics.Process, and it keeps running after the
-// shell dies. On Windows, taskkill /T /F walks the tree. On POSIX, runEngine
-// spawns the child with detached:true so it leads its own process group;
-// kill(-pid) signals the whole group (shell + llama-server).
+// Kill the whole process tree rooted at pid. Node's child.kill() does not
+// propagate to grandchildren, so the workflow child and its llama-server must
+// be stopped together. On Windows, taskkill /T /F walks the tree. On POSIX,
+// the runner is detached and leads its own process group; kill(-pid) signals
+// the whole group.
 function killTree(pid: number | undefined): void {
   if (!pid || pid <= 0) return;
   if (process.platform === "win32") {
@@ -37,18 +36,18 @@ interface Props {
 const MAX_LINES = 500;
 const VIEWPORT = 30;
 
-// Match the engine's `Write-Host "[X/Y] <label>"` progress lines.
-// Source: engine/bench.ps1 Invoke-Bench inner loop.
+// Match the Node workflow's `[X/Y] <label>` progress lines.
+// The format is the stable progress contract consumed by this view.
 const PROGRESS_RE = /^\s*\[(\d+)\/(\d+)\]\s+(.+?)\s*$/;
 
-// Outer-level progress emitted by engine/workflow.ps1 for catalog models:
+// Outer-level progress emitted by the Node workflow for catalog models:
 // `[sample X/N] catalogId`. Lets us show two-level
 // progress so the inner [config X/Y] doesn't look like it 'reset' every
 // time a new sample's bench begins.
 const SAMPLE_RE = /^\s*\[sample\s+(\d+)\/(\d+)\]\s+(.+?)\s*$/;
 const SAMPLE_DONE_RE = /^\s*\[sample-done\s+(\d+)\/(\d+)\]\s+(.+?)\s+elapsed_ms=(\d+)\s*$/;
 
-// Rotation events emitted by Invoke-RotationCheck in the engine.
+// Rotation events emitted by the Node catalog campaign.
 // Examples:
 //   [rotate] deleted C:\models\Q\Qwen3.5-9B-Q4_K_M.gguf
 //   [rotate] deleted C:\models\Q\mmproj-F16.gguf (mmproj)
@@ -59,7 +58,7 @@ const ROTATE_DELETE_RE = /^\s*\[rotate\]\s+deleted\s+(.+?)\s*$/;
 const ROTATE_KEEP_RE   = /^\s*\[rotate\]\s+kept\s+(.+?)\s*$/;
 const ROTATE_FAIL_RE   = /^\s*\[rotate\]\s+FAILED\s+(.+?)\s*$/;
 
-// Live polling marker emitted by Invoke-OneBenchRun every ~500ms during
+// Live polling marker emitted by the Node coordinator every ~500ms during
 // the load wait. Format is structured key=value pairs so the parser is
 // grep-stable. Example:
 //   [poll] gpu_mem=7032 gpu_pow=180.5 gpu_temp=72 gpu_util=87 ram_used=512 disk_r=420.5
@@ -75,10 +74,10 @@ const BASELINE_RE = /^\s*\[baseline\]\s+(.+?)\s*$/;
 const PHASE_RE  = /^\s*\[phase\]\s+(\w+)\s*$/;
 const DLPROG_RE = /^\s*\[dlprog\]\s+(.+?)\s*$/;
 const DLDONE_RE = /^\s*\[dldone\]\s+(.+?)\s*$/;
-// Per-run header from Invoke-OneBench: "  run 2/3" emitted before each
+// Per-run header ("  run 2/3") emitted before each
 // run inside a multi-run config. Lets the flow widget show "run 2/3:".
 const RUN_RE = /^\s*run\s+(\d+)\/(\d+)\s*$/;
-// Per-config status line from Write-BenchStatusLine: "[OK]  ..." or "[FAIL] ..."
+// Per-config status line: "[OK]  ..." or "[FAIL] ..."
 // Detected for coloring (the engine has its own console colors but they
 // don't survive the spawn pipeline; CLI re-colors here).
 const OK_RE   = /^\s*\[OK\]/;
@@ -90,7 +89,7 @@ const FAIL_RE = /^\s*\[FAIL\]/;
 // the color rule. Colored based on whether M (fail count) is non-zero.
 const SUMMARY_RE = /^\s*(\d+)\s+ok\s+\.\s+(\d+)\s+fail\s+\.\s+\d+\s+skipped\s+\(out of \d+.*\)\s*$/;
 const SUMMARY_CONFIGS_RE = /^\s*configs:\s+(\d+)\s+ok\s+\(\d+%\)\s+-\s+(\d+)\s+fail\s+-\s+\d+\s+skipped\s+\/\s+\d+.*$/;
-// "Report: C:\...\report.html" emitted by Invoke-Report on completion.
+// "Report: C:\...\report.html" emitted by Node report publication.
 // Presence of this line is a guarantee that a FRESH report was just
 // written by this run (not a stale leftover); the CLI uses it to gate
 // the "open report?" prompt so the user isn't offered an old report
@@ -264,8 +263,8 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
   const [download, setDownload] = useState<DownloadState | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [runCount, setRunCount] = useState<RunCount | null>(null);
-  // Path to the report.html the engine just wrote (matched against
-  // REPORT_RE). Null until the engine reaches Invoke-Report; presence
+  // Path to the report.html the workflow just wrote (matched against
+  // REPORT_RE). Null until report publication; presence
   // gates the "open report? [y/n]" prompt shown after a successful run.
   const [reportPath, setReportPath] = useState<string | null>(null);
   // Per-config completion times in ms. Pushed on each PROGRESS_RE transition
@@ -288,20 +287,20 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
   // bottom'. When the user scrolls up we stop auto-following so new output
   // doesn't yank them back. End key resumes follow.
   const [scrollOffset, setScrollOffset] = useState(0);
-  const procRef = useRef<ReturnType<typeof runEngine> | null>(null);
+  const procRef = useRef<ReturnType<typeof runGuidedEngine> | null>(null);
   // Stream re-assembly buffer: chunks of stdout don't necessarily end on a
   // newline, so we keep the trailing partial here and prepend it to the
   // next chunk. Filtering [poll] BEFORE reassembly was the bug: a poll
   // line that straddled two chunks would have its prefix matched + stripped
   // and its suffix leak into the visible log as garbage / blank lines.
   const partialRef = useRef<string>("");
-  const isBench = useMemo(() => args[0] === "bench" || args[0] === "all", [args]);
+  const isBench = useMemo(() => args[0] === "rerun" || args[0] === "all", [args]);
   const terminalRows = stdout?.rows ?? 40;
   const logViewport = Math.max(6, Math.min(VIEWPORT, terminalRows - 18));
   const compact = terminalRows < 28;
 
   useEffect(() => {
-    const run = runEngine(args, trace);
+    const run = runGuidedEngine(args, trace);
     procRef.current = run;
 
     const append = (chunk: Buffer) => {
@@ -490,16 +489,16 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
     if (key.pageUp)    { setScrollOffset(o => Math.min(Math.max(0, lines.length - logViewport), o + logViewport)); return; }
     if (key.pageDown)  { setScrollOffset(o => Math.max(0, o - logViewport)); return; }
     // Lowercase mnemonics for top/bottom (uppercase G felt awkward in a
-    // PowerShell terminal where Shift+letter is muscle-memory for caps).
+    // terminal where Shift+letter is muscle-memory for caps).
     // Home/End are kept as the universal escape hatch.
     if (input === "g" || key.meta && key.upArrow)   { setScrollOffset(Math.max(0, lines.length - logViewport)); return; }  // top
     if (input === "h" || key.meta && key.downArrow) { setScrollOffset(0); return; }                                       // bottom (resume tail)
 
     // q / esc: cancel a live run, exit the screen after the run is done.
-    // We kill the WHOLE PowerShell process tree because the engine
-    // spawns llama-server as a grandchild — Node's child.kill() only
-    // hits the immediate child, leaving llama-server orphaned and still
-    // emitting stdout. taskkill /T /F walks the tree.
+    // We kill the whole workflow process tree because llama-server is a
+    // grandchild — Node's child.kill() only hits the immediate child, leaving
+    // llama-server orphaned and still emitting stdout. taskkill /T /F walks
+    // the tree.
     if (input === "q" || key.escape) {
       if (exitCode === null) {
         killTree(procRef.current?.proc.pid);
@@ -559,7 +558,7 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
     if (remaining > 0 && hist.length > 0) {
       const mean = hist.reduce((a, b) => a + b, 0) / hist.length;
       total += mean * remaining;
-      // If this is part of `all -FetchCatalog`, extrapolate across remaining
+      // If this is a catalog campaign, extrapolate across remaining
       // samples too. Approximation: each upcoming sample takes about the
       // same time as the average so far (which is ALL completed configs
       // across all completed samples / configs_per_sample-ish). Good enough.

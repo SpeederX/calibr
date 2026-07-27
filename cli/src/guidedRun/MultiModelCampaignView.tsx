@@ -18,7 +18,7 @@ import {
   openReport,
   preferredReportPath,
   readResults,
-  runEngine,
+  runGuidedEngine,
   type EngineRun,
   type TraceContext,
 } from "../engine.js";
@@ -584,7 +584,7 @@ export function MultiModelCampaignView({ campaign, onExit }: Props) {
       setEnginePhase(null);
       setModelProgress(null);
       setLiveMetrics(null);
-      const run = runEngine(args, trace);
+      const run = runGuidedEngine(args, trace);
       procRef.current = run;
       const outputHandler = () => {
         let partial = "";

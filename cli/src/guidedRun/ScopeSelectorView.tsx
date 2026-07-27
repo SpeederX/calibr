@@ -62,7 +62,7 @@ export function ScopeSelectorView({
       <Text bold color="cyan">benchmark scope</Text>
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>Pick one or more catalog tiers, or open the exact model picker.</Text>
-        <Text dimColor>Multi-tier scopes run as an explicit -CatalogId list.</Text>
+        <Text dimColor>Multi-tier scopes preserve the exact selected catalog entries.</Text>
       </Box>
       <Box marginTop={1} flexDirection="column">
         {choices.map((name, i) => {
