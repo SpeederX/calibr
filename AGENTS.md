@@ -22,12 +22,14 @@ Linux. It has one implementation:
 - An unsupported or uninspectable backend must stop with an explicit
   platform/backend-not-supported result. Guided Run must never fall back to a
   second PowerShell implementation.
-- PowerShell remains behind the current Doctor compatibility host and Windows
-  file dialogs. On Windows x64, normal process/WDDM/system sampling uses the
-  packaged native Win32/PDH helper; the PowerShell counter sampler is retained
-  only as a guarded fallback if that helper is missing or fails. PowerShell
-  does not own discovery, planning, benchmarking, reporting, or any fallback
-  workflow.
+- Doctor, including its JSON export, is Node-owned. On Windows x64, the
+  packaged native Win32/PDH helper owns process/WDDM/system sampling and the
+  system file/folder dialogs. If mandatory native telemetry is unavailable, the
+  benchmark stops explicitly with `native_telemetry_unavailable`; it never
+  substitutes a PowerShell sampler or emits an eligible partial-telemetry row.
+- PowerShell has no product-runtime ownership. It does not own discovery,
+  planning, benchmarking, reporting, diagnostics, dialogs, telemetry, or any
+  fallback workflow.
 - `cli/src/engine/workflow/guidedWorkflowHost.ts` is the active Guided Run host.
   The durable catalog, plan, result, and report artifacts are Node-owned
   implementation boundaries, not separate command-line products.
@@ -129,11 +131,9 @@ Later phases are conditional, not scheduled:
 1. a local HTTP/backend boundary when multiple clients justify it;
 2. a web UI only after that API exists and has a demonstrated need.
 
-Do not scaffold NestJS or Angular ahead of those decisions. Continue replacing
-the remaining Doctor and dialog PowerShell helpers, and remove the guarded
-counter fallback only when its visible behavior and measurement contract remain
-proven. Do not add new PowerShell ownership or use it to expand Guided Run
-support.
+Do not scaffold NestJS or Angular ahead of those decisions. Preserve the
+single Node workflow and native Windows helper boundary. Do not add PowerShell
+runtime ownership or use a second implementation to expand Guided Run support.
 
 ## Documentation coordination
 

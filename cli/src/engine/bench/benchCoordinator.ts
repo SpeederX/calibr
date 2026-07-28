@@ -767,6 +767,19 @@ async function runOne(
   const args = serverArgs(payload, capabilities);
   const baseUrl = `http://127.0.0.1:${payload.cfg.bench?.port ?? 18080}`;
   const timeoutMs = (payload.cfg.bench?.wait_sec_ready ?? 180) * 1000;
+  let telemetryFailure: string | null = null;
+  const collectFullTelemetry = async (pid: number): Promise<MetricSample | null> => {
+    try {
+      return await collect(pid);
+    } catch (error) {
+      const message = errorMessage(error);
+      telemetryFailure ??= /^native telemetry unavailable:/i.test(message)
+        ? message
+        : `native telemetry unavailable: ${message}`;
+      emit(payload.eventFile, `[failure] ${telemetryFailure}`);
+      return null;
+    }
+  };
 
   const runStartedDate = now();
   const runStartedMs = clockMs();
@@ -778,7 +791,10 @@ async function runOne(
     });
   };
   emit(payload.eventFile, "[phase] loading_model");
-  const baseline = await collect(0).catch(() => emptySample(now()));
+  const baseline = await collectFullTelemetry(0);
+  if (baseline === null) {
+    throw new Error(telemetryFailure ?? "native telemetry unavailable");
+  }
   recordPower(baseline);
   const ramBaseline = baseline.ram_avail_mib;
   const sharedBaseline = baseline.shared_mib;
@@ -909,9 +925,11 @@ async function runOne(
   };
   const loadPoll = async () => {
     while (!loadPollStopped && child.exitCode === null && spawnError === null) {
-      const sample = await collect(child.pid ?? 0).catch(() =>
-        emptySample(now()),
-      );
+      const sample = await collectFullTelemetry(child.pid ?? 0);
+      if (sample === null) {
+        stopChild(child);
+        break;
+      }
       if (sample.shared_mib >= 0) loadState.lastSharedMib = sample.shared_mib;
       recordPower(sample);
       mergeObservedSample(sample);
@@ -957,7 +975,7 @@ async function runOne(
   run.load_ms = round(readiness.loadMs, 2);
   run.ready = readiness.ready;
 
-  if (readiness.ready) {
+  if (readiness.ready && telemetryFailure === null) {
     emit(payload.eventFile, "[phase] server_ready");
     run.shared_model_ready_mib = loadState.lastSharedMib;
     emit(payload.eventFile, "[phase] sending_prompt");
@@ -1037,9 +1055,12 @@ async function runOne(
         child.exitCode === null &&
         spawnError === null
       ) {
-        const sample = await collect(child.pid ?? 0).catch(() =>
-          emptySample(now()),
-        );
+        const sample = await collectFullTelemetry(child.pid ?? 0);
+        if (sample === null) {
+          inferenceStopped = true;
+          stopChild(child);
+          break;
+        }
         recordPower(sample);
         lastInferenceSample = sample;
         mergeObservedSample(sample, true);
@@ -1108,9 +1129,11 @@ async function runOne(
         : `server did not become ready (${readiness.reason})`;
   }
 
-  const finalSample = await collect(child.pid ?? 0).catch(() =>
-    emptySample(now()),
-  );
+  let finalSample = emptySample(now());
+  if (telemetryFailure === null) {
+    const collectedFinal = await collectFullTelemetry(child.pid ?? 0);
+    if (collectedFinal !== null) finalSample = collectedFinal;
+  }
   recordPower(finalSample);
   mergeObservedSample(finalSample, readiness.ready);
   if (finalSample.gpu_util_pct >= 0) {
@@ -1134,6 +1157,11 @@ async function runOne(
   run.run_duration_ms = round(runDurationMs, 2);
   run.gpu_energy_wh = round(gpuEnergyWh, 4);
   run.gpu_energy_j = round(gpuEnergyWh * 3600, 2);
+  if (telemetryFailure !== null) {
+    stderr += `${stderr ? "\n" : ""}${telemetryFailure}`;
+    run.error = telemetryFailure;
+    run.ok = false;
+  }
 
   return finalizeRunAttempt({
     payload,

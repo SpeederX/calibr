@@ -1,4 +1,4 @@
-/** Stable metric shapes shared by PowerShell and native Windows providers. */
+/** Stable metric shapes emitted by the native Windows provider. */
 export interface ProcessHostMetrics {
   process_working_set_mib: number;
   process_private_bytes_mib: number;

@@ -21,7 +21,7 @@ throughput, headroom, efficiency, and spill behavior on your machine.
 
 ## Quickstart
 
-```powershell
+```console
 npm install -g calibr
 calibr
 ```
@@ -343,12 +343,14 @@ per-config details, preview logs, and show the effective launch profile.
 | CPU-only | Not supported by Guided Run | Detected and rejected explicitly |
 | macOS / Metal | Not supported by Guided Run | Future validation remains conditional |
 
-The global CLI requires Node.js 18 or newer. Guided Run and report orchestration
-are Node-owned. PowerShell is not a backend fallback; it remains for the current
-Doctor compatibility host and Windows native file dialogs. On Windows x64,
-normal process/WDDM/system sampling uses the packaged native helper. If that
-helper is missing, malformed, times out, or exits, the sampler fails closed to
-the retained PowerShell implementation without changing metric fields.
+The global CLI requires Node.js 18 or newer. Guided Run, Doctor, diagnostics
+export, and report orchestration are Node-owned; no product runtime requires
+PowerShell. On Windows x64, the packaged native Win32/PDH helper provides system
+file/folder dialogs and mandatory process/WDDM/system sampling. If that helper
+is missing, malformed, times out, or exits during sampling, the benchmark stops
+with `native_telemetry_unavailable` rather than producing an eligible result
+from incomplete telemetry. This fail-closed boundary changes no metric names,
+units, sampling clocks, or workload construction.
 A CUDA llama.cpp build with `llama-server` is required. Guided Run auto-fetches
 only a compatible official NVIDIA CUDA build on supported platforms; it does
 not fall back to Vulkan or CPU binaries.

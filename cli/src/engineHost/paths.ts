@@ -95,6 +95,5 @@ export const CALIBR_REPORT_V2 = join(CALIBR_DATA_DIR, "report-v2.html");
 export const CALIBR_RECOMMENDATION = join(CALIBR_DATA_DIR, "recommendation.json");
 export const CALIBR_DEFAULT_CFG = join(ENGINE_ROOT, "config.default.json");
 export const CALIBR_LOCAL_CFG = defaultConfigPath();
-export const CALIBR_DOCTOR_PS1 = join(ENGINE_ROOT, "doctor.ps1");
 export const CALIBR_NODE_GUIDED_WORKFLOW = join(CALIBR_CLI_DIST_DIR, "engine", "workflow", "guidedWorkflowCli.js");
 export const CALIBR_TRACE_SESSION_ID = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 8)}`;

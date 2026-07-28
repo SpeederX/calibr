@@ -1,52 +1,33 @@
 # Tests
 
-Custom Describe/It harness (`harness.ps1`), zero external dependencies. Works
-on every Windows PS 5.1+ install and on PS Core / pwsh, so CI doesn't have to
-provision Pester.
+The maintained test suite is Node-owned and uses the built-in `node:test`
+runner. PowerShell is not a test dependency.
 
 ## Run all tests
 
-From the project root:
+From `cli/`:
 
-```powershell
-.\tests\run-tests.ps1
+```sh
+npm test
 ```
 
-Or filter by file substring:
+For focused component tests, build first and invoke one or more files directly:
 
-```powershell
-.\tests\run-tests.ps1 -Filter unit\doctor
-.\tests\run-tests.ps1 -Filter config
+```sh
+npm run build
+node --test tests/doctorHost.test.mjs tests/catalogIntegrity.test.mjs
 ```
 
 ## Layout
 
 | Path | What it covers |
 |------|----------------|
-| `harness.ps1` | Tiny `Describe / It / Assert-*` harness. Dot-sourced by every `*.Tests.ps1`. |
-| `unit/*.Tests.ps1` | Unit tests for Doctor's retained config loader, platform probes, llama discovery/inspection, and report parsers. |
-| `static/*.Tests.ps1` | Static consistency checks for bundled catalogs / preset data. |
+| `cli/tests/*.test.mjs` | TypeScript engine, Ink components, Doctor, native-helper contracts, catalog integrity, and regression tests. |
 | `smoke/*.mjs` | Node helpers and demos used by report/CLI smoke paths. |
-| `run-tests.ps1` | Recursive discovery + runner. Each `*.Tests.ps1` runs in its own subprocess to keep global state isolated. |
+| `integration/*.mjs` | Report publication smoke checks. |
+| `cli/scripts/run-component-tests.mjs` | Discovers and runs every `cli/tests/*.test.mjs` file. |
 
 ## Adding a test
 
-1. Create `<Topic>.Tests.ps1` under the matching responsibility folder.
-2. Top of file:
-
-   ```powershell
-   . "$PSScriptRoot\..\harness.ps1"
-   # Loads the retained doctor modules; the dot-source guard skips execution.
-   . "$PSScriptRoot\..\..\doctor.ps1"
-   ```
-3. Use `Describe` / `It` blocks with `Assert-Equal`, `Assert-True`,
-   `Assert-False`, `Assert-Throws`.
-4. End the file with `Exit-WithResults` so the runner picks up the exit code.
-
-## Why not Pester?
-
-Pester is a fine framework, but Pester 5+ requires `Install-Module` (network,
-admin or `-Scope CurrentUser`). Pester 3.x ships with Windows but uses an
-older syntax. To avoid the version dance and the install step in CI, we
-ship our own ~70-line harness. If the test surface grows, swap it for Pester
-with a small mechanical migration (`Should -Be` instead of `Assert-Equal`).
+Add `<topic>.test.mjs` under `cli/tests/`, import `test` from `node:test`, and
+use `node:assert/strict`. The component runner discovers it automatically.

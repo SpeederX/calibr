@@ -10,6 +10,7 @@ export type FailurePhase =
   | "kv_fill"
   | "completion"
   | "persistence"
+  | "telemetry"
   | "unknown";
 
 export type FailureCause =
@@ -27,6 +28,7 @@ export type FailureCause =
   | "invalid_completion"
   | "user_cancelled"
   | "engine_unavailable"
+  | "native_telemetry_unavailable"
   | "persistence_error"
   | "unknown";
 
@@ -148,6 +150,7 @@ function actionFor(cause: FailureCause, workloadKind: string): FailurePolicy {
       };
     case "user_cancelled":
     case "engine_unavailable":
+    case "native_telemetry_unavailable":
     case "persistence_error":
       return {
         action: "abort_benchmark",
@@ -187,7 +190,13 @@ function classifyFailure(
     return { cause: "unsupported_architecture", phase: "compatibility" };
   }
 
-  // Check availability before the generic compatibility pattern. Messages such
+  // The helper process can itself fail with spawn/ENOENT. Preserve the outer
+  // native-telemetry cause before matching generic llama-server availability.
+  if (/native telemetry unavailable|NativeTelemetryUnavailableError/i.test(combined)) {
+    return { cause: "native_telemetry_unavailable", phase: "telemetry" };
+  }
+
+  // Check engine availability before the generic compatibility pattern. Messages such
   // as "compatibility check failed: could not inspect llama-server" describe a
   // missing engine, not an unsupported CLI option.
   if (

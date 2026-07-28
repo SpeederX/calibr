@@ -50,7 +50,7 @@ export interface MetricPollerOptions {
   append?: (line: string) => Promise<void>;
   now?: () => Date;
   onError?: (error: unknown) => void;
-  /** Optional Windows sampler override. Production uses native with guarded fallback. */
+  /** Optional Windows sampler override. Production uses the mandatory native helper. */
   metricProviders?: MetricProviderOptions;
 }
 
@@ -279,49 +279,6 @@ async function sampleMacProcessHostMetrics(
   }
 }
 
-export function mapWindowsProcessHostMetrics(
-  stdout: string,
-): RawProcessHostMetrics {
-  const [workingSet, privateBytes, virtualBytes, readBytes, pageFaults] =
-    stdout.trim().split(",");
-  return {
-    process_working_set_mib: Math.trunc(num(workingSet, -1)),
-    process_private_bytes_mib: Math.trunc(num(privateBytes, -1)),
-    process_virtual_bytes_mib: Math.trunc(num(virtualBytes, -1)),
-    process_disk_read_bytes: Math.trunc(num(readBytes, -1)),
-    process_page_faults: Math.trunc(num(pageFaults, -1)),
-  };
-}
-
-async function sampleWindowsProcessHostMetricsPowerShell(
-  pid: number,
-): Promise<RawProcessHostMetrics> {
-  const script = [
-    `$proc=Get-Process -Id ${pid} -ErrorAction Stop`,
-    "$ws=[math]::Floor([double]$proc.WorkingSet64/1MB)",
-    "$priv=[math]::Floor([double]$proc.PrivateMemorySize64/1MB)",
-    "$virt=[math]::Floor([double]$proc.VirtualMemorySize64/1MB)",
-    "$read=-1; $faults=-1",
-    `try { $p=Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=${pid}" -ErrorAction Stop | Select-Object -First 1; if ($null -ne $p) { $read=[int64]$p.IOReadBytesPersec; $faults=[int64]$p.PageFaultsPersec } } catch { }`,
-    "Write-Output (('{0},{1},{2},{3},{4}' -f $ws,$priv,$virt,$read,$faults))",
-  ].join("; ");
-
-  try {
-    const { stdout } = await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-Command", script],
-      {
-        windowsHide: true,
-        timeout: NVIDIA_SMI_TIMEOUT_MS,
-        maxBuffer: 1024 * 1024,
-      },
-    );
-    return mapWindowsProcessHostMetrics(stdout);
-  } catch {
-    return emptyRawProcessHostMetrics();
-  }
-}
-
 const processReadState = new Map<string, { atMs: number; bytes: number }>();
 const processPageFaultState = new Map<
   string,
@@ -418,63 +375,8 @@ async function sampleProcessHostMetrics(
   return promise;
 }
 
-export function mapWindowsSystemMetrics(stdout: string): WindowsSystemMetrics {
-  const [shared, disk, pageReads, pagesInput, pagefile] = stdout.trim().split(",");
-  return {
-    shared_mib: Math.trunc(num(shared, -1)),
-    disk_read_mb_s: num(disk, 0),
-    system_page_reads_per_sec: num(pageReads, -1),
-    system_pages_input_per_sec: num(pagesInput, -1),
-    pagefile_usage_pct: num(pagefile, -1),
-  };
-}
-
-async function sampleWindowsSystemMetricsPowerShell(): Promise<WindowsSystemMetrics> {
-
-  const script = [
-    "$s=-1; $d=0; $pageReads=-1; $pagesInput=-1; $pagefile=-1; $ci=[System.Globalization.CultureInfo]::InvariantCulture",
-    "try { $c=Get-Counter '\\GPU Adapter Memory(*)\\Shared Usage' -MaxSamples 1 -ErrorAction Stop; $s=[int](($c.CounterSamples | Measure-Object CookedValue -Sum).Sum/1MB) } catch {}",
-    "$diskCounters = @('\\PhysicalDisk(_Total)\\Disk Read Bytes/sec', '\\Disco fisico(_Total)\\Byte letti da disco/sec')",
-    "foreach ($counter in $diskCounters) { try { $c=Get-Counter $counter -MaxSamples 1 -ErrorAction Stop; $d=[double](($c.CounterSamples | Select-Object -First 1).CookedValue/1MB); break } catch {} }",
-    "$pageReadCounters = @('\\Memory\\Page Reads/sec', '\\Memoria\\Letture pagine/sec')",
-    "foreach ($counter in $pageReadCounters) { try { $c=Get-Counter $counter -MaxSamples 1 -ErrorAction Stop; $pageReads=[double](($c.CounterSamples | Select-Object -First 1).CookedValue); break } catch {} }",
-    "$pagesInputCounters = @('\\Memory\\Pages Input/sec', '\\Memoria\\Input pagine/sec')",
-    "foreach ($counter in $pagesInputCounters) { try { $c=Get-Counter $counter -MaxSamples 1 -ErrorAction Stop; $pagesInput=[double](($c.CounterSamples | Select-Object -First 1).CookedValue); break } catch {} }",
-    "$pagefileCounters = @('\\Paging File(_Total)\\% Usage', '\\File di paging(_Total)\\% In uso')",
-    "foreach ($counter in $pagefileCounters) { try { $c=Get-Counter $counter -MaxSamples 1 -ErrorAction Stop; $pagefile=[double](($c.CounterSamples | Select-Object -First 1).CookedValue); break } catch {} }",
-    "Write-Output ([string]::Format($ci, '{0},{1},{2},{3},{4}', $s,$d,$pageReads,$pagesInput,$pagefile))",
-  ].join("; ");
-
-  try {
-    const { stdout } = await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-Command", script],
-      {
-        windowsHide: true,
-        timeout: NVIDIA_SMI_TIMEOUT_MS,
-        maxBuffer: 1024 * 1024,
-      },
-    );
-    return mapWindowsSystemMetrics(stdout);
-  } catch {
-    return emptyWindowsSystemMetrics();
-  }
-}
-
-/** The behavioral baseline until a native provider passes parity validation. */
-export const powerShellWindowsMetricProvider: WindowsMetricProvider = {
-  sampleProcessHostMetrics: sampleWindowsProcessHostMetricsPowerShell,
-  sampleSystemMetrics: sampleWindowsSystemMetricsPowerShell,
-};
-
-/**
- * One guarded native wrapper for the process lifetime. It starts only on
- * Windows x64 with the packaged helper present and delegates every failure to
- * the established PowerShell provider.
- */
-export const defaultWindowsMetricProvider = createNativeWindowsMetricProvider({
-  fallback: powerShellWindowsMetricProvider,
-});
+/** One mandatory native wrapper for the process lifetime on Windows x64. */
+export const defaultWindowsMetricProvider = createNativeWindowsMetricProvider({});
 
 /** Pure selection seam used by the collector and native-provider tests. */
 export function selectWindowsMetricProvider(
@@ -586,9 +488,10 @@ export async function collectMetricSample(
   const system = includeSystemMetrics
     ? await sampleWindowsSystemMetricsCached(at.getTime(), providers)
     : emptyWindowsSystemMetrics();
-  const processHost = await sampleProcessHostMetrics(pid, at.getTime(), providers).catch(
-    () => emptyProcessHostMetrics(),
-  );
+  // A full Windows telemetry sample is atomic at the provider boundary. Do
+  // not turn a native-helper failure into plausible-looking `-1` fields: the
+  // coordinator must fail the run rather than allow an eligible result.
+  const processHost = await sampleProcessHostMetrics(pid, at.getTime(), providers);
 
   return {
     at: at.toISOString(),

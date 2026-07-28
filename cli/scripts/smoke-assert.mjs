@@ -4,11 +4,11 @@
 //
 // Asserts that the bundled install path is fully wired:
 //   - findEngineLocation() picks the bundled engine, not a walk-up match
-//   - doctor.ps1 + its retained engine modules + config.default.json exist
+//   - only the declared Node assets exist in package staging
 //   - the data dir resolves to the platform user data directory
 //   - readStatus() loads the bundled default config (catalog/plan empty)
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 
 const failures = [];
@@ -21,7 +21,27 @@ function check(name, condition, detail = "") {
   }
 }
 
+function findFiles(root, predicate) {
+  const found = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const path = join(root, entry.name);
+    if (entry.isDirectory()) found.push(...findFiles(path, predicate));
+    else if (entry.isFile() && predicate(entry.name)) found.push(path);
+  }
+  return found;
+}
+
 const mod = await import("calibr/dist/engine.js");
+const installedPackageRoot = resolve("node_modules", "calibr");
+const powerShellFiles = findFiles(
+  installedPackageRoot,
+  (name) => name.toLowerCase().endsWith(".ps1"),
+);
+check(
+  "installed package contains no PowerShell files",
+  powerShellFiles.length === 0,
+  `got ${powerShellFiles.join(", ")}`,
+);
 
 check("CALIBR_BUNDLED is true", mod.CALIBR_BUNDLED === true, `got ${mod.CALIBR_BUNDLED}`);
 
@@ -31,13 +51,9 @@ check(
   mod.CALIBR_ROOT,
 );
 
-check("doctor.ps1 exists at engine root", existsSync(mod.CALIBR_DOCTOR_PS1), mod.CALIBR_DOCTOR_PS1);
-check("retired calibr.ps1 is absent", !existsSync(join(mod.CALIBR_ROOT, "calibr.ps1")));
 const expectedEngineEntries = [
   "config.default.json",
   "default_bench_presets.json",
-  "doctor.ps1",
-  "engine",
   "models_catalog.json",
   "report.template.html",
   "report.v2.template.html",
@@ -47,25 +63,6 @@ check(
   "engine package staging contains only the declared allowlist",
   JSON.stringify(actualEngineEntries) === JSON.stringify(expectedEngineEntries),
   `got ${actualEngineEntries.join(", ")}`,
-);
-check(
-  "doctor.ps1 looks non-trivial (>1 KB)",
-  existsSync(mod.CALIBR_DOCTOR_PS1) && statSync(mod.CALIBR_DOCTOR_PS1).size > 1024,
-);
-const engineModulesDir = resolve(mod.CALIBR_ROOT, "engine");
-const requiredEngineModules = [
-  "config.ps1",
-  "doctor.ps1",
-  "llama.ps1",
-  "platform.ps1",
-];
-const bundledEngineModules = existsSync(engineModulesDir)
-  ? readdirSync(engineModulesDir).filter((f) => f.endsWith(".ps1")).sort()
-  : [];
-check(
-  "Doctor modules are bundled",
-  requiredEngineModules.every((f) => bundledEngineModules.includes(f)),
-  `got ${bundledEngineModules.join(", ") || "(none)"}`,
 );
 check("config.default.json exists", existsSync(mod.CALIBR_DEFAULT_CFG), mod.CALIBR_DEFAULT_CFG);
 

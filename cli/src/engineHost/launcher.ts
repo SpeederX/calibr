@@ -5,6 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
+import { resolveNativeWindowsMetricHelper } from "../engine/bench/nativeWindowsMetricProvider.js";
 import { CALIBR_DATA_DIR, CALIBR_ROOT } from "./paths.js";
 
 export interface LlamaServerCandidate {
@@ -124,71 +125,69 @@ export function deleteCachedLlamaBuild(build: CachedLlamaBuild): void {
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
 }
 
+export function nativePickerHelperPath(): string {
+  return resolveNativeWindowsMetricHelper();
+}
+
+export function nativePickerArgs(
+  mode: "file" | "folder",
+  opts: { title?: string; initialDir?: string; filter?: string },
+): string[] {
+  const args = [mode === "file" ? "--pick-file" : "--pick-folder"];
+  if (opts.title) args.push("--title", opts.title);
+  if (opts.initialDir) args.push("--initial-dir", opts.initialDir);
+  if (mode === "file" && opts.filter) args.push("--filter", opts.filter);
+  return args;
+}
+
+export type NativePickerResult =
+  | { kind: "selected"; path: string }
+  | { kind: "cancelled" }
+  | { kind: "unavailable"; reason: string };
+
+function pickNativePath(mode: "file" | "folder", opts: {
+  title?: string;
+  initialDir?: string;
+  filter?: string;
+}): NativePickerResult {
+  if (process.platform !== "win32") return { kind: "unavailable", reason: "Windows only" };
+  const helper = nativePickerHelperPath();
+  if (!existsSync(helper)) return { kind: "unavailable", reason: "native picker helper is missing" };
+  const result = spawnSync(helper, nativePickerArgs(mode, opts), {
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: 1024 * 1024,
+  });
+  if (result.error) return { kind: "unavailable", reason: result.error.message };
+  if (result.status !== 0) {
+    const diagnostic = (result.stderr ?? "").trim();
+    return { kind: "unavailable", reason: diagnostic || "native picker failed" };
+  }
+  const output = (result.stdout ?? "").trim();
+  return output.length > 0 ? { kind: "selected", path: output } : { kind: "cancelled" };
+}
+
 /**
- * Open a native Windows file picker (System.Windows.Forms.OpenFileDialog)
- * and return the selected absolute path, or null on cancel / error.
+ * Windows picker bridge. The packaged helper owns the Common Item Dialog.
  *
- * Shells out to PowerShell because Node has no built-in file dialog and
- * Ink runs in the terminal. PS -STA is required: OpenFileDialog needs
- * a single-threaded apartment and PS defaults to MTA. The dialog pops
- * over the terminal; the TUI is frozen while it's up because spawnSync
- * blocks the event loop, which is the behavior we want (user picks,
- * dialog closes, render resumes).
+ * `spawnSync` deliberately pauses Ink until the dialog closes.
  *
  * filter syntax: "Label|*.ext|Other|*.foo" — same as the native one.
  */
-export function pickFileSync(opts: {
+export function pickFileResultSync(opts: {
   title?: string;
   filter?: string;
   initialDir?: string;
-} = {}): string | null {
-  // Single-quote PS string escaping: ' → ''.
-  const esc = (s: string) => s.replace(/'/g, "''");
-  const lines = [
-    "Add-Type -AssemblyName System.Windows.Forms | Out-Null",
-    "$dlg = New-Object System.Windows.Forms.OpenFileDialog",
-    "$dlg.CheckFileExists = $true",
-    "$dlg.Multiselect = $false",
-  ];
-  if (opts.title)  lines.push(`$dlg.Title = '${esc(opts.title)}'`);
-  if (opts.filter) lines.push(`$dlg.Filter = '${esc(opts.filter)}'`);
-  if (opts.initialDir) {
-    lines.push(`if (Test-Path -LiteralPath '${esc(opts.initialDir)}') { $dlg.InitialDirectory = '${esc(opts.initialDir)}' }`);
-  }
-  lines.push("if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }");
-
-  const res = spawnSync(
-    "powershell",
-    ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", lines.join("; ")],
-    { encoding: "utf8", windowsHide: true },
-  );
-  if (res.status !== 0) return null;
-  const out = (res.stdout || "").trim();
-  return out.length > 0 ? out : null;
+} = {}): NativePickerResult {
+  return pickNativePath("file", opts);
 }
 
-export function pickFolderSync(opts: {
+export function pickFolderResultSync(opts: {
   description?: string;
   initialDir?: string;
-} = {}): string | null {
-  const esc = (s: string) => s.replace(/'/g, "''");
-  const lines = [
-    "Add-Type -AssemblyName System.Windows.Forms | Out-Null",
-    "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog",
-    "$dlg.ShowNewFolderButton = $true",
-  ];
-  if (opts.description) lines.push(`$dlg.Description = '${esc(opts.description)}'`);
-  if (opts.initialDir) {
-    lines.push(`if (Test-Path -LiteralPath '${esc(opts.initialDir)}') { $dlg.SelectedPath = '${esc(opts.initialDir)}' }`);
-  }
-  lines.push("if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }");
-
-  const res = spawnSync(
-    "powershell",
-    ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", lines.join("; ")],
-    { encoding: "utf8", windowsHide: true },
-  );
-  if (res.status !== 0) return null;
-  const out = (res.stdout || "").trim();
-  return out.length > 0 ? out : null;
+} = {}): NativePickerResult {
+  return pickNativePath("folder", {
+    title: opts.description,
+    initialDir: opts.initialDir,
+  });
 }

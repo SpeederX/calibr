@@ -14,7 +14,7 @@ import {
   readPresetCatalog,
   findLlamaServerCandidates,
   normalizeLlamaBuildInput,
-  pickFolderSync,
+  pickFolderResultSync,
   traceAction,
   updateLocalConfigField,
   type CatalogEntry,
@@ -1279,11 +1279,11 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       setPhase({ kind: "modelFolderInput" });
       return;
     }
-    const picked = pickFolderSync({
+    const picker = pickFolderResultSync({
       description: "Select the folder containing local .gguf models",
       initialDir: destination,
     });
-    if (!picked) {
+    if (picker.kind === "cancelled") {
       traceAction({
         flow: "guided run",
         action: "model folder",
@@ -1292,7 +1292,17 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       });
       return;
     }
-    saveModelFolder(picked, false);
+    if (picker.kind === "unavailable") {
+      traceAction({
+        flow: "guided run",
+        action: "model folder",
+        status: "failed",
+        message: `guided run > native model-folder picker unavailable: ${picker.reason}`,
+      });
+      setPhase({ kind: "modelFolderInput", error: "The native folder picker is unavailable. Type the folder path instead." });
+      return;
+    }
+    saveModelFolder(picker.path, false);
   }
 
   useInput((input, key) => {

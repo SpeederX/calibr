@@ -21,9 +21,11 @@ Phase 1 is the installable Node.js + Ink CLI with guided run, local/catalog
 model intake, benchmark execution, and report inspection.
 
 Supported execution is entirely Node-owned and unsupported backends stop
-explicitly. PowerShell is confined to the current Doctor compatibility host
-and the Windows dialog/counter helpers; replacing those requires preserving
-their visible or measurement contracts.
+explicitly. Doctor and its export are Node-owned; Windows dialogs and mandatory
+process/WDDM/system telemetry use the packaged native Win32/PDH helper.
+PowerShell has no product-runtime responsibility. A native sampler failure
+stops the benchmark explicitly instead of selecting a fallback implementation
+or publishing an eligible partial-telemetry result.
 
 Later phases are conditional:
 

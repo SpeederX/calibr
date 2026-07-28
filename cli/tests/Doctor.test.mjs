@@ -1,5 +1,5 @@
 // Component tests for Doctor. The engine is mocked via the injectable
-// `runner`/`exporter` props, so these run fast and need no pwsh/llama-server.
+// `runner`/`exporter` props, so these run fast and need no llama-server.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
@@ -23,7 +23,7 @@ const MOCK_REPORT = {
     gpus: [{ name: "Test GPU", vendor: "AMD", vramTotalMib: 4096, kernelDriver: "amdgpu", powerW: null, vulkanDevice: "RADV (hardware)" }],
   },
   deps: [
-    { name: "powershell", kind: "runtime", required: true, present: true, version: "7.6", check: "ok", detail: "ok" },
+    { name: "node", kind: "runtime", required: true, present: true, version: "22.0", check: "ok", detail: "ok" },
     { name: "cpu-instructions", kind: "cpu", required: false, present: true, check: "warning",
       detail: "CPU lacks: avx2", remediation: "build with -DGGML_AVX2=OFF" },
     { name: "mystery-dep", kind: "runtime", required: true, present: false, check: "fail",
@@ -56,7 +56,7 @@ test("running the check renders the report with status, system info and a remedi
   const f = lastFrame();
   assert.match(f, /status:/);
   assert.match(f, /degraded/);
-  assert.match(f, /powershell/);
+  assert.match(f, /node/);
   assert.match(f, /cpu-instructions/);
   // The focused row (first dep) detail panel; navigate to the warning row.
   stdin.write(DOWN);

@@ -5,7 +5,7 @@ import {
   deleteCachedLlamaBuild,
   listCachedLlamaBuilds,
   loadConfig,
-  pickFileSync,
+  pickFileResultSync,
   traceAction,
   updateLocalConfigField,
   CALIBR_LOCAL_CFG,
@@ -65,12 +65,13 @@ export function LlamaConfigurationMenuView({ onCancel }: Props) {
     // Initial dir = the folder of the currently configured exe, when set,
     // so the dialog opens near where the user last looked.
     const initialDir = currentPath ? dirname(currentPath) : undefined;
-    const picked = pickFileSync({
+    const picker = pickFileResultSync({
       title: `Select ${expectedBinaryName}`,
       filter: "llama-server (llama-server.exe)|llama-server.exe|Executables (*.exe)|*.exe|All files (*.*)|*.*",
       initialDir,
     });
-    if (picked) {
+    if (picker.kind === "selected") {
+      const picked = picker.path;
       traceAction({
         flow: "configure llama path",
         action: "pick file",
@@ -79,15 +80,22 @@ export function LlamaConfigurationMenuView({ onCancel }: Props) {
         details: { path: picked },
       });
       setPhase({ kind: "confirm", newPath: picked });
-    } else {
+    } else if (picker.kind === "cancelled") {
       traceAction({
         flow: "configure llama path",
         action: "pick file",
         status: "cancelled",
-        message: "configure llama path > pick file cancelled or returned no path",
+        message: "configure llama path > pick file cancelled",
       });
+    } else {
+      traceAction({
+        flow: "configure llama path",
+        action: "pick file",
+        status: "failed",
+        message: `configure llama path > native file picker unavailable: ${picker.reason}`,
+      });
+      setPhase({ kind: "manual", value: currentPath || "" });
     }
-    // If picked is null, the user cancelled the dialog — stay on the form.
   };
 
   const saveAndExit = (path: string) => {

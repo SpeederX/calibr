@@ -1,11 +1,12 @@
-# Windows native metrics helper
+# Windows native helper
 
 The Node CLI packages this x64 helper under
-`cli/bin/win32-x64/calibr-win-metrics.exe` and uses it as the normal Windows
-process/WDDM/system sampler. One helper process stays alive for the CLI
-lifetime. Missing, timed-out, crashed, malformed, or protocol-incompatible
-helpers are disabled for that process and sampling falls back to the retained
-PowerShell provider.
+`cli/bin/win32-x64/calibr-win-metrics.exe`. It provides the system file/folder
+dialogs and is the mandatory Windows process/WDDM/system sampler. One sampler
+process stays alive for the CLI lifetime. Missing, timed-out, crashed,
+malformed, or protocol-incompatible telemetry helpers are disabled for that
+CLI process and abort the benchmark with `native_telemetry_unavailable`; there
+is no alternate provider.
 
 It reads newline-delimited JSON requests from stdin. Every request must include
 the target `pid` and an explicit `kind`:
@@ -39,16 +40,34 @@ build.cmd
 
 The script compiles with `cl.exe`, the static C/C++ runtime (`/MT`), and
 reproducible-build metadata, links only the Windows SDK libraries `pdh.lib` and
-`psapi.lib`, rejects dynamic Visual C++ runtime dependencies, and runs
+`psapi.lib`, `ole32.lib`, `shell32.lib`, and `uuid.lib`, rejects dynamic Visual
+C++ runtime dependencies, and runs
 `--self-test`. No third-party library, Node native addon, PowerShell, or
 hard-coded localized counter path is used.
+
+## Native picker modes
+
+The same executable also provides the Windows file and folder dialogs used by
+the interactive CLI. These modes do not read stdin or initialize the telemetry
+sampler:
+
+```cmd
+calibr-win-metrics.exe --pick-file --title "Choose llama-server" --initial-dir "C:\\models" --filter "Executables|*.exe|All files|*.*"
+calibr-win-metrics.exe --pick-folder --title "Choose model folder" --initial-dir "C:\\models"
+```
+
+Both use the Win32 Common Item Dialog (`IFileOpenDialog`) and write one selected
+absolute path as UTF-8 to stdout. Cancel is successful (`exit 0`) with no
+stdout; malformed arguments or a dialog failure write a diagnostic to stderr
+and return a non-zero exit code. File filters use the Windows dialog syntax
+`label|pattern|label|pattern`.
 
 ## Sources and exactness
 
 | Field | Native source | Compatibility note |
 |---|---|---|
-| `process_working_set_mib` | `GetProcessMemoryInfo` `WorkingSetSize` | Same process working-set concept as the current sampler. |
-| `process_private_bytes_mib` | `GetProcessMemoryInfo` `PrivateUsage` | Private committed bytes; intended match for current private-memory field. |
+| `process_working_set_mib` | `GetProcessMemoryInfo` `WorkingSetSize` | Process working-set bytes converted to MiB. |
+| `process_private_bytes_mib` | `GetProcessMemoryInfo` `PrivateUsage` | Private committed bytes converted to MiB. |
 | `process_disk_read_bytes` | `GetProcessIoCounters` `ReadTransferCount` | Cumulative process read bytes; Node can derive a rate from successive samples. |
 | `process_page_faults` | `GetProcessMemoryInfo` `PageFaultCount` | Cumulative count; Node can derive a rate. |
 | system counters | `PdhAddEnglishCounterW` | Uses English PDH API paths, not localized counter names. |
@@ -72,14 +91,12 @@ verifies the current process' working set, private bytes, virtual bytes, I/O
 read bytes, and page-fault count. WDDM and some system counters are legitimately
 absent on supported Windows systems and are not self-test gates.
 
-Windows exposes cumulative I/O byte counters as 64-bit integers, while both the
-native JSON path and the retained PowerShell-to-JavaScript path represent them
-as JavaScript numbers. Values above `2^53 - 1` therefore have the same
-sub-integer precision limit in both providers; derived rates remain based on
-successive cumulative samples.
+Windows exposes cumulative I/O byte counters as 64-bit integers, while the
+native JSON path represents them as JavaScript numbers. Values above
+`2^53 - 1` therefore have JavaScript's sub-integer precision limit; derived
+rates remain based on successive cumulative samples.
 
-The guarded rollout keeps the PowerShell provider as a parity fallback.
-Validation compares field availability, units, absolute values, sample cadence,
-and observer overhead. Volatile rate counters are reported diagnostically
-rather than compared as simultaneous values when the providers sample different
-time windows.
+The native-only boundary preserves the established metric fields, units,
+sampling cadence, and unavailable-value semantics. Helper availability is a
+runtime prerequisite, not a measurement substitution: if the protocol fails,
+the attempt stops instead of emitting an eligible partial-telemetry row.

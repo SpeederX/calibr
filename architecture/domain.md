@@ -174,6 +174,16 @@ campaign before it publishes Layer 2 input or a partial class decision.
 One measured execution of one run config. Current measured runs use one
 full-length streaming request after optional warm-up and KV reset.
 
+### Runtime failure
+
+A structured unsuccessful attempt with a phase, cause, recovery action, and
+normalized evidence. `native_telemetry_unavailable` means the mandatory native
+Windows process/WDDM/system sampler was missing or stopped satisfying its
+request/response contract. Its action is `abort_benchmark`: the attempt is not
+a measured result, cannot satisfy workload coverage, and cannot be winner
+eligible. It is an observer/runtime failure, not memory-pressure or model-fit
+evidence.
+
 ### Workload profile
 
 The input load applied to a run config: `baseline`, `prefill`, or `kv-fill`.

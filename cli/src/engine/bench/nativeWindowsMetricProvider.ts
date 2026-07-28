@@ -32,14 +32,24 @@ export interface NativeWindowsMetricProviderOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   timeoutMs?: number;
-  /** Required fallback keeps every native failure behaviorally compatible. */
-  fallback: WindowsMetricProvider;
   exists?: (path: string) => boolean;
   spawn?: (
     command: string,
     args: readonly string[],
     options: SpawnOptionsWithoutStdio,
   ) => ChildProcessWithoutNullStreams;
+}
+
+/**
+ * Windows benchmark telemetry is mandatory. This is deliberately distinct
+ * from an unavailable individual counter (`-1`): it means the native helper
+ * itself cannot provide a trustworthy full sample.
+ */
+export class NativeTelemetryUnavailableError extends Error {
+  constructor(reason: string) {
+    super(`native telemetry unavailable: ${reason}`);
+    this.name = "NativeTelemetryUnavailableError";
+  }
 }
 
 interface HelperResponse {
@@ -144,7 +154,7 @@ function mapProcess(response: HelperResponse): RawProcessHostMetrics {
 function mapSystem(response: HelperResponse): WindowsSystemMetrics {
   return {
     shared_mib: Math.trunc(response.shared_mib),
-    // The PowerShell provider uses zero as the unavailable disk-rate sentinel.
+    // The public metric contract uses zero as the unavailable disk-rate sentinel.
     disk_read_mb_s: response.disk_read_mb_s < 0 ? 0 : response.disk_read_mb_s,
     system_page_reads_per_sec: response.system_page_reads_per_sec,
     system_pages_input_per_sec: response.system_pages_input_per_sec,
@@ -156,7 +166,6 @@ class Provider implements NativeWindowsMetricProvider {
   private readonly helperPath: string;
   private readonly canUseNative: boolean;
   private readonly timeoutMs: number;
-  private readonly fallback: WindowsMetricProvider;
   private readonly spawn: NativeWindowsMetricProviderOptions["spawn"];
   private child: ChildProcessWithoutNullStreams | null = null;
   private pending: PendingRequest | null = null;
@@ -170,7 +179,6 @@ class Provider implements NativeWindowsMetricProvider {
     this.helperPath = options.helperPath ?? resolveNativeWindowsMetricHelper();
     this.canUseNative = platform === "win32" && arch === "x64" && (options.exists ?? existsSync)(this.helperPath);
     this.timeoutMs = Math.max(1, Math.trunc(options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
-    this.fallback = options.fallback;
     this.spawn = options.spawn ?? ((command, args, spawnOptions) =>
       spawnChild(command, [...args], { ...spawnOptions, stdio: "pipe" }) as ChildProcessWithoutNullStreams);
   }
@@ -180,19 +188,11 @@ class Provider implements NativeWindowsMetricProvider {
   }
 
   async sampleProcessHostMetrics(pid: number): Promise<RawProcessHostMetrics> {
-    try {
-      return mapProcess(await this.request(pid, "process"));
-    } catch {
-      return this.fallback.sampleProcessHostMetrics(pid);
-    }
+    return mapProcess(await this.request(pid, "process"));
   }
 
   async sampleSystemMetrics(): Promise<WindowsSystemMetrics> {
-    try {
-      return mapSystem(await this.request(process.pid, "system"));
-    } catch {
-      return this.fallback.sampleSystemMetrics();
-    }
+    return mapSystem(await this.request(process.pid, "system"));
   }
 
   close(): void {
@@ -202,7 +202,9 @@ class Provider implements NativeWindowsMetricProvider {
 
   private request(pid: number, kind: NativeMetricKind): Promise<HelperResponse> {
     if (!this.nativeAvailable || !Number.isSafeInteger(pid) || pid <= 0) {
-      return Promise.reject(new Error("native Windows metric helper unavailable"));
+      return Promise.reject(new NativeTelemetryUnavailableError(
+        "packaged Windows x64 helper is missing or disabled",
+      ));
     }
     const request = this.queue.then(() => this.requestOne(pid, kind));
     this.queue = request.then(() => undefined, () => undefined);
@@ -213,16 +215,17 @@ class Provider implements NativeWindowsMetricProvider {
     try {
       this.start();
     } catch (error) {
-      this.disable(error);
-      return Promise.reject(error);
+      const unavailable = this.asUnavailable(error);
+      this.disable(unavailable);
+      return Promise.reject(unavailable);
     }
     return new Promise<HelperResponse>((resolve, reject) => {
       const timeout = setTimeout(() => {
-        this.disable(new Error("native Windows metric helper timed out"));
+        this.disable(new NativeTelemetryUnavailableError("helper timed out"));
       }, this.timeoutMs);
       this.pending = { pid, kind, resolve, reject, timeout };
       this.child!.stdin.write(`${JSON.stringify({ pid, kind })}\n`, (error) => {
-        if (error) this.disable(new Error(`native Windows metric helper write failed: ${error.message}`));
+        if (error) this.disable(new NativeTelemetryUnavailableError(`helper write failed: ${error.message}`));
       });
     });
   }
@@ -249,23 +252,23 @@ class Provider implements NativeWindowsMetricProvider {
     // The protocol uses stdout only; continuously drain diagnostics so a
     // helper error cannot fill stderr and block the persistent process.
     child.stderr.resume();
-    child.on("error", (error) => this.disable(new Error(`native Windows metric helper failed: ${error.message}`)));
+    child.on("error", (error) => this.disable(new NativeTelemetryUnavailableError(`helper failed: ${error.message}`)));
     child.on("close", () => {
-      if (!this.disabled) this.disable(new Error("native Windows metric helper exited"));
+      if (!this.disabled) this.disable(new NativeTelemetryUnavailableError("helper exited"));
     });
   }
 
   private onStdout(chunk: string): void {
     this.stdoutBuffer += chunk;
     if (this.stdoutBuffer.length > MAX_STDOUT_BUFFER_CHARS) {
-      this.disable(new Error("native Windows metric helper stdout buffer exceeded limit"));
+      this.disable(new NativeTelemetryUnavailableError("helper stdout buffer exceeded limit"));
       return;
     }
     for (;;) {
       const newline = this.stdoutBuffer.indexOf("\n");
       if (newline < 0) return;
       if (newline > MAX_STDOUT_LINE_CHARS) {
-        this.disable(new Error("native Windows metric helper stdout line exceeded limit"));
+        this.disable(new NativeTelemetryUnavailableError("helper stdout line exceeded limit"));
         return;
       }
       const line = this.stdoutBuffer.slice(0, newline).trim();
@@ -273,12 +276,12 @@ class Provider implements NativeWindowsMetricProvider {
       if (!line) continue;
       const pending = this.pending;
       if (!pending) {
-        this.disable(new Error("native Windows metric helper sent an unsolicited response"));
+        this.disable(new NativeTelemetryUnavailableError("helper sent an unsolicited response"));
         return;
       }
       const response = parseNativeWindowsMetricResponse(line, pending.pid, pending.kind);
       if (!response) {
-        this.disable(new Error("native Windows metric helper sent an invalid response"));
+        this.disable(new NativeTelemetryUnavailableError("helper sent an invalid response"));
         return;
       }
       this.pending = null;
@@ -290,7 +293,13 @@ class Provider implements NativeWindowsMetricProvider {
   private disable(error: unknown): void {
     if (this.disabled) return;
     this.disabled = true;
-    this.stop(error instanceof Error ? error : new Error(String(error)));
+    this.stop(this.asUnavailable(error));
+  }
+
+  private asUnavailable(error: unknown): NativeTelemetryUnavailableError {
+    if (error instanceof NativeTelemetryUnavailableError) return error;
+    const reason = error instanceof Error ? error.message : String(error);
+    return new NativeTelemetryUnavailableError(reason);
   }
 
   private stop(error: Error): void {
@@ -312,8 +321,7 @@ class Provider implements NativeWindowsMetricProvider {
 }
 
 /**
- * Returns a WindowsMetricProvider that uses the package helper when available
- * and preserves the supplied PowerShell provider on every native failure.
+ * Returns the mandatory Windows x64 native telemetry provider.
  */
 export function createNativeWindowsMetricProvider(
   options: NativeWindowsMetricProviderOptions,

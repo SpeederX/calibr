@@ -81,6 +81,37 @@ test("runBenchCoordinator rejects a cancelled campaign before starting work", as
   );
 });
 
+test("runBenchCoordinator aborts instead of producing an eligible result after telemetry failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-telemetry-"));
+  let spawned = false;
+  try {
+    const out = await runBenchCoordinator({
+      item: { id: "telemetry", model: "X", model_path: "x.gguf", extra_args: "--ctx-size 16" },
+      cfg: { llama_server_exe: "llama-server", bench: { port: 18080 } },
+      runs: 1,
+      eventFile: join(root, "events.log"),
+      logFile: join(root, "bench.log"),
+    }, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => {
+        spawned = true;
+        return child();
+      },
+      collectSample: async () => {
+        throw new Error("native telemetry unavailable: helper timed out");
+      },
+    });
+    assert.equal(spawned, false);
+    assert.equal(out.ok, false);
+    assert.equal(out.runs.length, 0);
+    assert.equal(out.failure?.cause, "native_telemetry_unavailable");
+    assert.equal(out.failure?.action, "abort_benchmark");
+    assert.match(out.error ?? "", /native telemetry unavailable/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("runBenchCoordinator repeats runs and aggregates in one process", async () => {
   const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-"));
   let httpCalls = 0;

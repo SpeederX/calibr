@@ -39,19 +39,18 @@ It also bypasses campaign eligibility, pruning, and rescue expansion: the
 selected stored row runs once even when it was originally a conditional rescue
 or a non-baseline optimize-model workload.
 
-PowerShell has two standalone compatibility responsibilities, neither of which
-is an engine or backend fallback:
+Doctor and its redacted JSON export run in Node. On Windows x64, the packaged
+native helper opens the system Common Item Dialog and keeps a persistent
+Win32/PDH sampler process for process, WDDM, paging, and disk counters.
+PowerShell has no runtime responsibility and is not a compatibility or backend
+fallback.
 
-- `doctor.ps1` hosts the existing diagnostic JSON/export contract;
-- Windows file and folder pickers use the system WinForms dialog;
-
-On Windows x64, a persistent native Win32/PDH helper normally reads process,
-WDDM, paging, and disk counters. The previous PowerShell sampler remains only
-as a guarded compatibility fallback when the packaged helper is unavailable or
-violates its bounded request/response contract.
-
-The Node workflow does not inherit legacy bridge environment switches. Removing
-or replacing one helper cannot change campaign ownership.
+Full Windows telemetry is an atomic requirement. If the native helper is
+missing, times out, exits, or violates its bounded request/response contract,
+the active benchmark stops with `native_telemetry_unavailable`; calibr does not
+turn that failure into plausible `-1` samples or an eligible result. The Node
+workflow does not inherit legacy bridge environment switches, and helper
+failure does not change campaign ownership.
 
 ## Guided workflow
 
@@ -425,10 +424,11 @@ uses Win32 APIs for PID-scoped memory and I/O, and locale-safe PDH resolution
 for process virtual bytes, paging, disk, and WDDM shared-memory totals.
 Responses must echo the requested PID and kind, keep unrelated fields at `-1`,
 and stay within bounded JSON-line limits. A missing, timed-out, crashed, or
-malformed helper is permanently disabled for that CLI process and sampling
-falls back to the retained PowerShell provider. `nvidia-smi` remains the GPU
-device/process source. This provider swap changes neither metric names and
-units nor workflow ownership.
+malformed helper is permanently disabled for that CLI process and the
+benchmark aborts with the structured cause `native_telemetry_unavailable`.
+There is no alternate sampler. `nvidia-smi` remains the GPU device/process
+source. Making the native provider mandatory changes neither metric names,
+units, clocks, workload construction, nor workflow ownership.
 
 Recommendation evidence is stricter than a diagnostic anchor. Every run config
 that remains structurally eligible under the selected target must have the
@@ -585,12 +585,12 @@ cli/                    TypeScript CLI and runtime logic
 cli/src/engine/bench/   campaign, per-config execution, HTTP, and telemetry
 cli/src/engine/workflow/
                         active Node Guided Run orchestration and support gate
+cli/src/engineHost/doctor.ts
+                        Node Doctor diagnostics and redacted JSON export
 cli/src/reportV2/       modular TypeScript/CSS source for Report V2
 cli/scripts/build-report-v2.mjs
                         standalone Report V2 template builder
-doctor.ps1              narrow portable Doctor compatibility host
-engine/{doctor,platform,config,llama}.ps1
-                        retained Doctor-only modules
+native/win-metrics/     Win32/PDH telemetry and Common Item Dialog helper
 report.template.html    self-contained diagnostics report
 report.v2.template.html generated self-contained dashboard report
 data/                   results, recommendation, and campaign inventories

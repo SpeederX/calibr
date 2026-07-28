@@ -3,13 +3,10 @@ import assert from "node:assert/strict";
 import {
   collectMetricSample,
   defaultWindowsMetricProvider,
-  mapWindowsProcessHostMetrics,
-  mapWindowsSystemMetrics,
   metricProviderScope,
   parseComputeAppsQuery,
   parseGpuQuery,
   parseStandardNvidiaSmi,
-  powerShellWindowsMetricProvider,
   selectWindowsMetricProvider,
 } from "../dist/engine/bench/metricsPoller.js";
 
@@ -42,39 +39,14 @@ test("parseStandardNvidiaSmi falls back to llama-server rows for the target PID"
   assert.equal(parseStandardNvidiaSmi(out, 123), -1);
 });
 
-test("Windows provider selection uses the guarded native default and accepts an injected provider", () => {
+test("Windows provider selection uses the mandatory native default and accepts an injected provider", () => {
   const nativeCandidate = {
     async sampleProcessHostMetrics() { return {}; },
     async sampleSystemMetrics() { return {}; },
   };
   assert.equal(selectWindowsMetricProvider({ platform: "win32" }), defaultWindowsMetricProvider);
-  assert.notEqual(defaultWindowsMetricProvider, powerShellWindowsMetricProvider);
   assert.equal(selectWindowsMetricProvider({ platform: "win32", windows: nativeCandidate }), nativeCandidate);
   assert.equal(selectWindowsMetricProvider({ platform: "linux", windows: nativeCandidate }), null);
-});
-
-test("Windows provider output mapping preserves metric fields and sentinels", () => {
-  assert.deepEqual(mapWindowsProcessHostMetrics("123,456,789,101112,13"), {
-    process_working_set_mib: 123,
-    process_private_bytes_mib: 456,
-    process_virtual_bytes_mib: 789,
-    process_disk_read_bytes: 101112,
-    process_page_faults: 13,
-  });
-  assert.deepEqual(mapWindowsProcessHostMetrics("garbage"), {
-    process_working_set_mib: -1,
-    process_private_bytes_mib: -1,
-    process_virtual_bytes_mib: -1,
-    process_disk_read_bytes: -1,
-    process_page_faults: -1,
-  });
-  assert.deepEqual(mapWindowsSystemMetrics("321,4.5,6.5,7.5,8.5"), {
-    shared_mib: 321,
-    disk_read_mb_s: 4.5,
-    system_page_reads_per_sec: 6.5,
-    system_pages_input_per_sec: 7.5,
-    pagefile_usage_pct: 8.5,
-  });
 });
 
 test("collectMetricSample uses an injected Windows provider without changing result names", async () => {
@@ -120,6 +92,33 @@ test("collectMetricSample uses an injected Windows provider without changing res
   assert.equal(sample.system_page_reads_per_sec, 80);
   assert.equal(sample.system_pages_input_per_sec, 90);
   assert.equal(sample.pagefile_usage_pct, 100);
+});
+
+test("collectMetricSample propagates a full Windows telemetry provider failure", async () => {
+  const provider = {
+    async sampleProcessHostMetrics() {
+      throw new Error("native telemetry unavailable: helper exited");
+    },
+    async sampleSystemMetrics() {
+      return {
+        shared_mib: 0,
+        disk_read_mb_s: 0,
+        system_page_reads_per_sec: -1,
+        system_pages_input_per_sec: -1,
+        pagefile_usage_pct: -1,
+      };
+    },
+  };
+  await assert.rejects(
+    () => collectMetricSample(
+      987655,
+      "missing-nvidia-smi-for-provider-test",
+      () => new Date(2_000),
+      true,
+      { platform: "win32", windows: provider },
+    ),
+    /native telemetry unavailable/i,
+  );
 });
 
 test("provider/platform scopes isolate caches and per-PID rate baselines", async () => {

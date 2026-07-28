@@ -41,8 +41,6 @@ import {
   findLlamaServerCandidates,
   listCachedLlamaBuilds,
   normalizeLlamaBuildInput,
-  pickFileSync,
-  pickFolderSync,
 } from "./engineHost/launcher.js";
 export * from "./engineHost/launcher.js";
 import {

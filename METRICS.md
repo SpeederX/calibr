@@ -1271,13 +1271,14 @@ Failed attempts can carry a `failure` object:
 ```text
 phase           = preflight | compatibility | spawn | load | context_init |
                   readiness | warmup | workload_prepare | kv_fill |
-                  completion | persistence | unknown
+                  completion | persistence | telemetry | unknown
 cause           = model_missing | unsupported_architecture |
                   unsupported_argument | incompatible_cache_profile |
                   engine_assert | cuda_kv_cache_oom | load_oom |
                   load_process_exit | readiness_timeout | request_timeout |
                   transport_error | invalid_completion | user_cancelled |
-                  engine_unavailable | persistence_error | unknown
+                  engine_unavailable | native_telemetry_unavailable |
+                  persistence_error | unknown
 action          = retry_same_config | skip_config_continue |
                   skip_larger_targets | abandon_profile | abandon_heavier |
                   abandon_model | reduce_kv_cache_or_context |
@@ -1291,6 +1292,15 @@ evidence        = concise normalized source message
 An `engine_assert` is a compatibility/profile failure, not OOM evidence.
 Ambiguous exits, readiness timeouts, transport errors, and invalid completions
 are not interpreted as capacity failures merely because the run did not finish.
+
+`native_telemetry_unavailable` uses phase `telemetry`, action
+`abort_benchmark`, and `retryable = false`. It means the mandatory packaged
+Windows sampler was missing, timed out, exited, or returned an invalid
+response. The affected attempt is not eligible and cannot satisfy required
+workload coverage; calibr does not replace the missing sample with zeros,
+unavailable-value sentinels, or a second provider. This runtime failure changes
+no telemetry field names, units, sampling clocks, aggregation formulas, or
+workload construction.
 
 ## Compatibility
 

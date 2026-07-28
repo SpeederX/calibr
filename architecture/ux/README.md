@@ -14,5 +14,6 @@ These notes describe the current product surface:
   for navigation, hardware context, and information density. They are visual
   direction only; labels and claims must remain grounded in emitted data.
 
-The interactive TypeScript CLI is the user journey. PowerShell is confined to
-the current Doctor and Windows helper boundaries, not a workflow.
+The interactive TypeScript CLI is the user journey, including Doctor and its
+redacted export. Windows dialogs and process/WDDM/system telemetry use the
+packaged native helper. PowerShell is not part of the product runtime.

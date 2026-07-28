@@ -92,6 +92,27 @@ test("aborts on persistence failures", () => {
   assert.equal(failure?.action, "abort_benchmark");
 });
 
+test("aborts the benchmark when mandatory native telemetry is unavailable", () => {
+  const failure = classifyRuntimeFailure({
+    ok: false,
+    error: "native telemetry unavailable: helper timed out",
+  });
+  assert.equal(failure?.cause, "native_telemetry_unavailable");
+  assert.equal(failure?.phase, "telemetry");
+  assert.equal(failure?.action, "abort_benchmark");
+  assert.equal(failure?.retryable, false);
+});
+
+test("native helper spawn failures remain telemetry failures, not llama-server failures", () => {
+  const failure = classifyRuntimeFailure({
+    ok: false,
+    error: "native telemetry unavailable: helper failed: spawn C:\\calibr-win-metrics.exe ENOENT",
+  });
+  assert.equal(failure?.cause, "native_telemetry_unavailable");
+  assert.equal(failure?.phase, "telemetry");
+  assert.equal(failure?.action, "abort_benchmark");
+});
+
 test("classifies an aborted readiness probe as user cancellation", () => {
   const failure = classifyRuntimeFailure({
     ok: false,

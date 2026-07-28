@@ -47,7 +47,7 @@ Then run:
 calibr
 ```
 
-You get an interactive menu. No flags, no PowerShell prompt to copy from a
+You get an interactive menu. No flags or shell command sequence to copy from a
 README.
 
 ## Requirements
@@ -60,19 +60,18 @@ README.
   Guided Run setup can auto-fetch a compatible official NVIDIA CUDA release
   when it is missing; it never falls back to Vulkan or CPU. Use **configure
   llama path** only for custom builds or offline setups.
-- **PowerShell** is still used by the current doctor helper and Windows native
-  file dialogs. Normal Windows x64 process/WDDM/system telemetry uses the
-  packaged Win32/PDH helper; the PowerShell sampler is retained only as a
-  guarded fallback if that helper fails. It does not own a benchmark workflow.
+- Doctor and its redacted JSON export run in Node. On Windows x64, the packaged
+  Win32/PDH helper provides the system file/folder dialogs and mandatory
+  process/WDDM/system telemetry. If native telemetry fails, calibr stops the
+  benchmark with `native_telemetry_unavailable`; it does not publish an
+  eligible partial-telemetry result or select a PowerShell fallback.
 
 ### Linux dependencies
 
-The supported Linux/NVIDIA CUDA Guided workflow runs in Node. `pwsh` is needed
-only for the current Doctor helper.
+The supported Linux/NVIDIA CUDA Guided workflow and Doctor run in Node.
 
 | Dependency | Required? | Used for | Typical package |
 |---|---:|---|---|
-| `pwsh` | only for Doctor | current portable diagnostic helper | `powershell` (see PowerShell install docs) |
 | `llama-server` | yes, auto/manual | llama.cpp inference backend | auto-fetched llama.cpp release or custom build |
 | `tar` | yes for auto-fetch on Linux | extract official `.tar.gz` llama.cpp archives | usually preinstalled |
 | `bash`, `chmod` | yes for `install` / launchers | `~/.local/bin/calibr` wrapper and `.sh` launchers | usually preinstalled |
@@ -322,11 +321,10 @@ npm run build        # tsc -> dist/
 npm test             # install smoke test: npm pack -> install in tempdir -> assert
 ```
 
-The `npm test` command exercises the full publish path: it runs
-`npm pack` (which copies Node assets plus the narrow Doctor host/modules via the
-prepack script), installs the tarball into a clean temp dir, and asserts the
-bundled assets resolve to the right paths, the retired raw entrypoint is
-absent, and `readStatus()` loads the bundled default config. Anything that
+The `npm test` command exercises the full publish path: it runs `npm pack`,
+installs the tarball into a clean temp dir, and asserts the Node assets and
+packaged Windows helper resolve to the right paths, the retired raw entrypoint
+is absent, and `readStatus()` loads the bundled default config. Anything that
 breaks packaging fails the smoke test before it can ship.
 
 ## Release

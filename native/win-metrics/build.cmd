@@ -21,7 +21,7 @@ if "%INCLUDE%"=="" (
   exit /b 1
 )
 
-cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /MT /Brepro /Fo"%OBJECT%" "%~dp0win_metrics.cpp" /link /Brepro /OUT:"%OUTPUT%" pdh.lib psapi.lib
+cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /MT /Brepro /Fo"%OBJECT%" "%~dp0win_metrics.cpp" /link /Brepro /OUT:"%OUTPUT%" pdh.lib psapi.lib ole32.lib shell32.lib uuid.lib
 set "BUILD_RESULT=%ERRORLEVEL%"
 if exist "%OBJECT%" del /q "%OBJECT%"
 if not "%BUILD_RESULT%"=="0" exit /b %BUILD_RESULT%
