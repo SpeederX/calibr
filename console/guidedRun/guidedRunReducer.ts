@@ -230,7 +230,7 @@ export function modelNameFromGgufFileName(fileName: string): string {
     /^(.+?)[.-](Q\d+_K_[A-Z]+)$/i,
     /^(.+?)[.-](Q\d+_\d+)$/i,
     /^(.+?)[.-](IQ\d+_[A-Z_]+)$/i,
-    /^(.+?)[.-](BF16|F16|F32)$/i,
+    /^(.+?)[.-](MXFP4|BF16|F16|F32)$/i,
   ];
   for (const pattern of patterns) {
     const match = base.match(pattern);
@@ -529,9 +529,9 @@ export interface AllArgsOpts {
   optimizeTarget?: GuidedOptimizeTarget | null;
 }
 
-// Pure arg builder for `all` (exported for tests). A fixed model overrides the
-// preset/custom pool (-Model narrows to it); otherwise custom picks or the named
-// preset apply. -Runs passes the per-config run count through.
+// Pure arg builder for `all` (exported for tests). An exact catalog/file
+// selection overrides the preset/custom pool; legacy name selections still use
+// -Model. -Runs passes the per-config run count through.
 export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } {
   const args: string[] = ["all"];
   const parts: string[] = [];
@@ -561,7 +561,7 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
     }
   }
   if (o.fetchCatalog) { args.push("-FetchCatalog"); parts.push("-FetchCatalog"); }
-  const exactModel = optimizeModel ? decodeExactModelSelection(o.model) : null;
+  const exactModel = decodeExactModelSelection(o.model);
   const localComparePaths = compareModels && !o.fetchCatalog
     ? [...new Set((o.modelPaths ?? []).filter(path => path.trim().length > 0))]
     : [];

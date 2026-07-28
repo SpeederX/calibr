@@ -494,6 +494,25 @@ test("exact model paths select only the requested local models, independent of d
   assert.ok(optimized.every((item) => item.model_path === catalog[2].path));
 });
 
+test("exhaustive exact-path selection survives filename and GGUF model identity differences", () => {
+  const firstShard = "C:\\models\\gpt-oss-120b-mxfp4-00001-of-00003.gguf";
+  const gptOss = {
+    ...catalog[1],
+    path: firstShard,
+    model: "gpt-oss-120b",
+    variant: "mxfp4",
+    series: "gpt-oss",
+  };
+  const plan = invokePlan([...catalog, gptOss], cfg, modelsCatalog, presets, {
+    benchmarkScope: "exhaustive",
+    workloadSweep: "kv-cache-fill",
+    modelPath: firstShard,
+  });
+  assert.ok(plan.length > 0);
+  assert.ok(plan.every((item) => item.model_path === firstShard));
+  assert.ok(plan.every((item) => item.model === "gpt-oss-120b"));
+});
+
 test("exact path options retain PowerShell scope and mutual-exclusion guards", () => {
   assert.throws(() => invokePlan(catalog, cfg, modelsCatalog, presets, {
     modelPath: catalog[0].path,

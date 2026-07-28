@@ -314,8 +314,8 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     () => scanLocalModelChoices(destination),
     [destination],
   );
-  const localModels = useMemo<string[]>(
-    () => [...new Set(localExactModelChoices.map(choice => choice.model))].sort(),
+  const localModelValues = useMemo<string[]>(
+    () => localExactModelChoices.map(choice => choice.value),
     [localExactModelChoices],
   );
   const localPickerMetadataRecords = useMemo(
@@ -405,7 +405,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         return localExactModelChoices.filter(choice =>
           choice.modelPath !== undefined && selectedPaths.has(choice.modelPath));
       }
-      return localModels.map(name => ({ value: name, label: name, model: name }));
+      return localExactModelChoices;
     }
     const names = customIds
       ? catalogModelNamesForCatalogIds(catalog, customIds)
@@ -418,7 +418,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     customModelPaths,
     fetchCatalog,
     localExactModelChoices,
-    localModels,
     scopedCatalogEntries,
     scopedCatalogModels,
   ]);
@@ -1002,7 +1001,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       case "folder":   chooseModelFolder(); break;
       case "fetch": {
         const nextFetch = !fetchCatalog;
-        const nextChoices = nextFetch ? scopedCatalogModels : localModels;
+        const nextChoices = nextFetch ? scopedCatalogModels : localModelValues;
         const nextModel = targetedScope
           ? null
           : model && nextChoices.includes(model) ? model : null;

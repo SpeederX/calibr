@@ -226,7 +226,9 @@ run-config pruning, forces a fresh run, and requires full telemetry. Session,
 build, row identity, and a fingerprint of the target contract are checked
 before recommendation input is reconstructed.
 The model selector shows each catalog variant separately; for local folders it
-selects the exact GGUF file rather than an ambiguous model name.
+selects the exact GGUF file rather than an ambiguous model name. Exact local
+file selection also applies to baseline, load-curve, and exhaustive scopes;
+leaving the selector on `all local models` keeps the full folder unfiltered.
 The exact-model picker shows the filename, GGUF topology (`MoE`, `dense`, or
 `unknown`), total GGUF size across all shards, and the capability class derived
 from the exact GGUF total-parameter count. Missing or unverified metadata

@@ -71,9 +71,10 @@ test("preset path: -FetchCatalog -Preset low", () => {
   assert.deepEqual(buildAllArgs(base).args, ["all", "-FetchCatalog", "-Preset", "low"]);
 });
 
-test("a model filter overrides the preset (-Model instead of -Preset)", () => {
+test("a catalog model-name filter preserves multi-variant -Model semantics", () => {
   const a = buildAllArgs({ ...base, model: "Qwen3.5-2B" }).args;
   assert.ok(a.includes("-Model"), "should pass -Model");
+  assert.ok(!a.includes("-ModelPath"), "catalog model groups must not become local paths");
   assert.ok(!a.includes("-Preset"), "preset must be skipped when a model is fixed");
 });
 
@@ -198,25 +199,27 @@ test("benchmark scope maps to workload and speed-curve policy", () => {
     ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "kv-cache-fill", "-FullSpeedCurve"]);
 });
 
-test("local exhaustive scope preserves the selected model filter", () => {
-  const args = buildAllArgs({
-    ...base,
-    modelFolder: "C:\\models",
-    fetchCatalog: false,
-    model: "gpt-oss-120b",
-    benchmarkScope: "exhaustive",
-    workloadSweep: "kv-cache-fill",
-    fullSpeedCurve: true,
-    limitedPlacementTargetPolicy: "off",
-  }).args;
-  assert.deepEqual(args, [
-    "all",
-    "-ScanPath", "C:\\models",
-    "-Model", "gpt-oss-120b",
-    "-WorkloadSweep", "kv-cache-fill",
-    "-FullSpeedCurve",
-    "-LimitedPlacementTargets", "off",
-  ]);
+test("local diagnostic scopes preserve the selected exact model file", () => {
+  const modelPath = "C:\\models\\gpt-oss-120b\\gpt-oss-120b-mxfp4-00001-of-00003.gguf";
+  const cases = [
+    { benchmarkScope: "baseline", workloadSweep: "baseline", fullSpeedCurve: false },
+    { benchmarkScope: "load-curves", workloadSweep: "kv-cache-fill", fullSpeedCurve: false },
+    { benchmarkScope: "exhaustive", workloadSweep: "kv-cache-fill", fullSpeedCurve: true },
+  ];
+  for (const scope of cases) {
+    const args = buildAllArgs({
+      ...base,
+      modelFolder: "C:\\models",
+      fetchCatalog: false,
+      model: `path:${modelPath}`,
+      limitedPlacementTargetPolicy: "off",
+      ...scope,
+    }).args;
+    assert.equal(args[args.indexOf("-ModelPath") + 1], modelPath, scope.benchmarkScope);
+    assert.equal(args.includes("-Model"), false, scope.benchmarkScope);
+    assert.equal(args.includes("-FullSpeedCurve"), scope.fullSpeedCurve, scope.benchmarkScope);
+    assert.equal(args.includes("-WorkloadSweep"), scope.workloadSweep !== "baseline", scope.benchmarkScope);
+  }
 });
 
 test("Optimize model defaults to best-balanced config without overriding an explicit policy", () => {
@@ -605,6 +608,10 @@ test("mmproj gguf files are support assets, not selectable models", () => {
 test("local model name parser mirrors common variant suffixes", () => {
   assert.equal(modelNameFromGgufFileName("Qwen3.5-9B-Q4_K_M.gguf"), "Qwen3.5-9B");
   assert.equal(modelNameFromGgufFileName("Phi-4-mini-instruct.Q8_0.gguf"), "Phi-4-mini-instruct");
+  assert.equal(
+    modelNameFromGgufFileName("gpt-oss-120b-mxfp4-00001-of-00003.gguf"),
+    "gpt-oss-120b",
+  );
   assert.equal(
     modelNameFromGgufFileName("Qwen3.5-122B-A10B-UD-Q3_K_XL-00001-of-00002.gguf"),
     "Qwen3.5-122B-A10B",

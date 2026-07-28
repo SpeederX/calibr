@@ -24,6 +24,58 @@ const { GuidedRunView } = await import("../../dist/console/guidedRun/GuidedRunVi
 const tick = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
+test("local exhaustive model selection emits the exact GGUF path", async () => {
+  const modelDir = mkdtempSync(join(tmpdir(), "calibr local exhaustive-"));
+  const firstShard = join(modelDir, "gpt-oss-120b-mxfp4-00001-of-00003.gguf");
+  writeFileSync(firstShard, "first");
+  writeFileSync(join(modelDir, "gpt-oss-120b-mxfp4-00002-of-00003.gguf"), "second");
+  writeFileSync(join(modelDir, "gpt-oss-120b-mxfp4-00003-of-00003.gguf"), "third");
+  let captured = null;
+  const { lastFrame, stdin, unmount } = render(
+    React.createElement(GuidedRunView, {
+      session: {
+        fetchCatalog: false,
+        modelFolder: modelDir,
+        benchmarkScope: "exhaustive",
+        currentPreset: "all",
+        llamaDecision: { kind: "local", path: "C:\\llama\\llama-server.exe" },
+      },
+      onRun: (args, label) => { captured = { args, label }; },
+      onCancel: () => { throw new Error("unexpected cancel"); },
+    }),
+  );
+
+  try {
+    await tick();
+    const press = async input => {
+      stdin.write(input);
+      await tick(15);
+    };
+    for (let index = 0; index < 20 && !/^>\s+model:/m.test(stripAnsi(lastFrame())); index += 1) {
+      await press("\x1B[B");
+    }
+    assert.match(stripAnsi(lastFrame()), /^>\s+model:\s+all local models/m);
+    await press("\r");
+    assert.match(lastFrame(), /model:\s+gpt-oss-120b-mxfp4-00001-of-00003\.gguf/);
+
+    for (let index = 0; index < 30 && !/^> > start guided run/m.test(stripAnsi(lastFrame())); index += 1) {
+      await press("\x1B[B");
+    }
+    assert.match(stripAnsi(lastFrame()), /^> > start guided run/m);
+    await press("\r");
+    await tick(50);
+
+    assert.ok(captured, "onRun should have been called");
+    assert.equal(captured.args[captured.args.indexOf("-ModelPath") + 1], firstShard);
+    assert.equal(captured.args.includes("-Model"), false);
+    assert.equal(captured.args.includes("-FullSpeedCurve"), true);
+    assert.match(captured.label, /-ModelPath/);
+  } finally {
+    unmount();
+    rmSync(modelDir, { recursive: true, force: true });
+  }
+});
+
 test("local Compare scope applies exact files and restores them when reopened", async () => {
   const modelDir = mkdtempSync(join(tmpdir(), "calibr models, local-"));
   const alphaPath = join(modelDir, "Alpha Model-Q4_K_M.gguf");

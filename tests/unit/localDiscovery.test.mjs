@@ -35,6 +35,28 @@ test("local discovery keeps only complete first-shard entries and emits the plan
   assert.equal(result.issues.some((issue) => issue.kind === "incomplete-shards"), true);
 });
 
+test("local discovery canonicalizes a complete GPT-OSS MXFP4 shard set", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-discovery-gpt-oss-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const models = join(root, "models"); mkdirSync(models);
+  const names = [
+    "gpt-oss-120b-mxfp4-00001-of-00003.gguf",
+    "gpt-oss-120b-mxfp4-00002-of-00003.gguf",
+    "gpt-oss-120b-mxfp4-00003-of-00003.gguf",
+  ];
+  for (const name of names) writeFileSync(join(models, name), "x");
+  const result = await discoverLocalCatalog({ config: { scan_paths: [models] } }, {
+    readHeader: async () => header,
+    readDir: async (path) => (await import("node:fs/promises")).readdir(path, { withFileTypes: true }),
+    fileSize: async () => 10,
+  });
+  assert.equal(result.catalog.length, 1);
+  assert.equal(result.catalog[0]?.path, join(models, names[0]));
+  assert.equal(result.catalog[0]?.model, "gpt-oss-120b");
+  assert.equal(result.catalog[0]?.variant, "mxfp4");
+  assert.deepEqual(result.catalog[0]?.shard_paths, names.map(name => join(models, name)));
+});
+
 test("local discovery replaces catalog.json atomically as a JSON array", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "calibr-discovery-write-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

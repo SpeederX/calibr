@@ -78,7 +78,8 @@ failure does not change campaign ownership.
      smaller contexts; keep the result editable and record a manual override as
      explicit provenance; reject a context that leaves no positive validation
      depth after those two budgets;
-   - for `optimize-model`, select exactly one model path/variant; for
+   - for every local single-model scope, select one exact GGUF path/variant;
+     `all local models` remains an unfiltered folder scope. For
      `compare-models`, select a multi-model scope and an optional
      capability-class filter; local custom scope preserves the applied exact
      GGUF selections when reopened and forwards their paths without reducing
