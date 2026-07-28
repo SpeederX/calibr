@@ -95,6 +95,34 @@ check("status exposes log root", status.logDir === mod.runtimePaths.log);
 check("results constant names the root", mod.CALIBR_RESULTS_DIR === mod.runtimePaths.results);
 check("runs constant names raw rows", mod.CALIBR_RUNS_DIR === mod.runtimePaths.runs);
 check("fresh catalog and plan are empty", status.catalogCount === 0 && status.planCount === 0);
+check(
+  "Guided workflow entrypoint is bundled",
+  existsSync(mod.CALIBR_NODE_GUIDED_WORKFLOW),
+  mod.CALIBR_NODE_GUIDED_WORKFLOW,
+);
+
+const worker = mod.runGuidedEngine(["all", "-DefinitelyInvalid"]);
+let workerOutput = "";
+worker.proc.stdout?.on("data", (chunk) => {
+  workerOutput += String(chunk);
+});
+worker.proc.stderr?.on("data", (chunk) => {
+  workerOutput += String(chunk);
+});
+const workerCode = await worker.done;
+check("Guided worker module graph launches", workerCode === 1, `exit=${workerCode}`);
+check(
+  "Guided worker reports a structured parser failure",
+  workerOutput.includes(
+    "[FAIL] unsupported Node Guided Run option '-DefinitelyInvalid'",
+  ),
+  workerOutput,
+);
+check(
+  "Guided worker does not fail module resolution",
+  !workerOutput.includes("MODULE_NOT_FOUND"),
+  workerOutput,
+);
 
 if (failures.length > 0) {
   console.error(`\nsmoke-assert: ${failures.length} failure(s)`);

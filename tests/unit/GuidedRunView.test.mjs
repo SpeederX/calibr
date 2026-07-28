@@ -198,6 +198,27 @@ test("benchmark scope maps to workload and speed-curve policy", () => {
     ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "kv-cache-fill", "-FullSpeedCurve"]);
 });
 
+test("local exhaustive scope preserves the selected model filter", () => {
+  const args = buildAllArgs({
+    ...base,
+    modelFolder: "C:\\models",
+    fetchCatalog: false,
+    model: "gpt-oss-120b",
+    benchmarkScope: "exhaustive",
+    workloadSweep: "kv-cache-fill",
+    fullSpeedCurve: true,
+    limitedPlacementTargetPolicy: "off",
+  }).args;
+  assert.deepEqual(args, [
+    "all",
+    "-ScanPath", "C:\\models",
+    "-Model", "gpt-oss-120b",
+    "-WorkloadSweep", "kv-cache-fill",
+    "-FullSpeedCurve",
+    "-LimitedPlacementTargets", "off",
+  ]);
+});
+
 test("Optimize model defaults to best-balanced config without overriding an explicit policy", () => {
   assert.equal(DEFAULT_OPTIMIZE_RECOMMENDATION_CATEGORY, "best-balanced-config");
   assert.equal(recommendationCategoryForScope("optimize-model", null), "best-balanced-config");

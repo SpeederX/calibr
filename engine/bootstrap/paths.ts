@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
-export const CALIBR_DIST_DIR = resolve(moduleDirectory, "..", "..");
+const moduleSearchRoot = resolve(moduleDirectory, "..", "..");
 
 export interface PackagePaths {
   root: string;
@@ -51,7 +51,7 @@ function findPackageLocation(): { root: string; bundled: boolean } {
     if (explicit) return explicit;
   }
 
-  let directory = CALIBR_DIST_DIR;
+  let directory = moduleSearchRoot;
   for (let depth = 0; depth < 8; depth++) {
     const candidate = packageCandidate(directory);
     if (candidate) return candidate;
@@ -68,6 +68,7 @@ function findPackageLocation(): { root: string; bundled: boolean } {
 }
 
 const location = findPackageLocation();
+export const CALIBR_DIST_DIR = join(location.root, "dist");
 export const packagePaths: PackagePaths = {
   root: location.root,
   bundled: location.bundled,
@@ -155,5 +156,23 @@ export const CALIBR_REPORT_V2 = join(runtimePaths.current, "report-v2.html");
 export const CALIBR_RECOMMENDATION = join(runtimePaths.current, "recommendation.json");
 export const CALIBR_DEFAULT_CFG = packagePaths.configDefault;
 export const CALIBR_LOCAL_CFG = runtimePaths.config;
-export const CALIBR_NODE_GUIDED_WORKFLOW = join(CALIBR_DIST_DIR, "engine", "workflow", "guidedWorkflowCli.js");
+const sourceGuidedWorkflow = join(
+  location.root,
+  "engine",
+  "workflow",
+  "guidedWorkflowCli.ts",
+);
+const compiledGuidedWorkflow = join(
+  CALIBR_DIST_DIR,
+  "engine",
+  "workflow",
+  "guidedWorkflowCli.js",
+);
+const runningFromSource =
+  resolve(moduleDirectory)
+  === resolve(location.root, "engine", "bootstrap");
+export const CALIBR_NODE_GUIDED_WORKFLOW =
+  runningFromSource && existsSync(sourceGuidedWorkflow)
+    ? sourceGuidedWorkflow
+    : compiledGuidedWorkflow;
 export const CALIBR_TRACE_SESSION_ID = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 8)}`;

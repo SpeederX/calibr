@@ -57,7 +57,12 @@ test("campaign dashboard parses live telemetry without exposing engine formattin
       disk_r: 0.1,
     },
   );
-  assert.equal(campaignPhaseLabel("kv_fill"), "filling target context");
+  assert.equal(campaignPhaseLabel("cache_reset"), "clearing resident context");
+  assert.equal(campaignPhaseLabel("kv_cache_fill"), "filling KV cache");
+  assert.equal(campaignPhaseLabel("generation"), "generating response");
+  assert.equal(campaignPhaseLabel("generation_reasoning"), "generating reasoning");
+  assert.equal(campaignPhaseLabel("generation_answer"), "generating answer");
+  assert.equal(campaignPhaseLabel("resident_context_response"), "checking resident-context response");
   assert.equal(campaignPhaseLabel("server_ready"), "server ready");
   assert.equal(formatCampaignDuration(65_000), "1m 05s");
   assert.equal(formatCampaignDuration(3_661_000), "1h 01m");

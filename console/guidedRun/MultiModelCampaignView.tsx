@@ -162,10 +162,12 @@ export function campaignPhaseLabel(value: string | null): string {
     server_ready: "server ready",
     sending_prompt: "running measured request",
     warmup: "warming up",
-    kv_fill: "filling target context",
-    latency_prompt: "processing prompt",
-    latency_reasoning: "generating reasoning",
-    latency_answer: "generating answer",
+    cache_reset: "clearing resident context",
+    kv_cache_fill: "filling KV cache",
+    generation: "generating response",
+    generation_reasoning: "generating reasoning",
+    generation_answer: "generating answer",
+    resident_context_response: "checking resident-context response",
     run_complete: "configuration complete",
   };
   return value ? (labels[value] ?? value.replaceAll("_", " ")) : "preparing";

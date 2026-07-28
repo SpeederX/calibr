@@ -22,12 +22,19 @@ export function withWorkflowDefaults(args: string[]): string[] {
     : [...configured, "-NonInteractive"];
 }
 
+export function nodeWorkflowProcessArgs(args: string[]): string[] {
+  const entrypoint = CALIBR_NODE_GUIDED_WORKFLOW.toLowerCase().endsWith(".ts")
+    ? ["--import", "tsx", CALIBR_NODE_GUIDED_WORKFLOW]
+    : [CALIBR_NODE_GUIDED_WORKFLOW];
+  return [...entrypoint, ...withWorkflowDefaults(args)];
+}
+
 /** Node-owned runner for Guided Run, report publication, and exact reruns. */
 export function runNodeEngine(args: string[], trace?: TraceContext): EngineRun {
   const context = trace ?? inferred(args);
   const traceArgs = redactEngineArgsForTrace(args);
   traceAction({ ...context, status: "started", details: { ...(context.details ?? {}), args: traceArgs } });
-  const proc = spawn(process.execPath, [CALIBR_NODE_GUIDED_WORKFLOW, ...withWorkflowDefaults(args)], {
+  const proc = spawn(process.execPath, nodeWorkflowProcessArgs(args), {
     cwd: CALIBR_ASSET_ROOT, windowsHide: true, detached: process.platform !== "win32", env: buildNodeEngineEnv(context),
   });
   const done = new Promise<number>((resolve) => {
