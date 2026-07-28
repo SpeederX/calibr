@@ -1,4 +1,4 @@
-// Render-time smoke test for report.template.html: extract the <script>
+// Render-time smoke test for templates/reports/v1/template.html: extract the <script>
 // block, fill its placeholders with a small canned dataset, then run
 // it under a stubbed DOM. Asserts the script reaches the end (i.e. the
 // initial `rerender()` call doesn't throw).
@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 
 const HERE     = dirname(fileURLToPath(import.meta.url));
 const LAB_ROOT = dirname(dirname(HERE));
-const TPL_PATH = join(LAB_ROOT, "report.template.html");
+const TPL_PATH = join(LAB_ROOT, "templates", "reports", "v1", "template.html");
 
 const tpl = await readFile(TPL_PATH, "utf8");
 
@@ -291,5 +291,5 @@ if (!m2OpenTag || m2OpenTag.includes("is-failed")) {
   process.exit(1);
 }
 
-console.log("OK: report.template.html renders without throwing (" +
+console.log("OK: templates/reports/v1/template.html renders without throwing (" +
             Object.keys(writes).length + " containers populated)");

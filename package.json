@@ -1,0 +1,79 @@
+{
+  "name": "calibr",
+  "version": "0.1.8",
+  "description": "Benchmark llama.cpp models and recommend measured configurations for your hardware.",
+  "type": "module",
+  "license": "MIT",
+  "author": "SpeederX",
+  "homepage": "https://github.com/SpeederX/calibr#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SpeederX/calibr.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SpeederX/calibr/issues"
+  },
+  "keywords": [
+    "llama.cpp",
+    "benchmark",
+    "recommendation",
+    "local-llm",
+    "gguf",
+    "cli",
+    "ink",
+    "wddm",
+    "vram",
+    "llm"
+  ],
+  "bin": {
+    "calibr": "dist/console/index.js"
+  },
+  "files": [
+    "dist",
+    "config/config.default.json",
+    "config/default_bench_presets.json",
+    "config/models_catalog.json",
+    "templates/reports/v1/template.html",
+    "templates/reports/v2/generated-template.html",
+    "adapters/windows/bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "os": [
+    "win32",
+    "linux"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "build:report-v2": "node scripts/build/build-report-v2.mjs",
+    "typecheck:report-v2": "tsc -p tsconfig.report-v2.json --noEmit",
+    "check:report-v2": "npm run typecheck:report-v2 && node scripts/build/build-report-v2.mjs --check",
+    "check-report-winner-policy": "node scripts/build/sync-report-winner-policy.mjs --check",
+    "prepack": "tsc && npm run check-report-winner-policy && npm run check:report-v2 && node scripts/release/verify-native-adapter-integrity.mjs",
+    "dev": "tsx console/index.tsx",
+    "start": "node dist/console/index.js",
+    "uat:stream-overhead": "npm run build && node dist/engine/uat/streamingOverheadUatCli.js",
+    "catalog:refresh": "node scripts/maintenance/refresh-catalog-metadata.mjs",
+    "test:components": "tsc && npm run check:report-v2 && node tests/run-component-tests.mjs",
+    "test": "npm run build && npm run check-report-winner-policy && npm run check:report-v2 && node tests/smoke/all-options-keypress.mjs && node tests/package/smoke-install.mjs && node tests/run-component-tests.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@huggingface/gguf": "^0.4.2",
+    "@huggingface/hub": "^2.13.2",
+    "ink": "^5.0.1",
+    "ink-select-input": "^6.0.0",
+    "ink-spinner": "^5.0.0",
+    "react": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "esbuild": "^0.28.1",
+    "ink-testing-library": "^4.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "rootDir": "templates/reports/v2/src",
+    "lib": ["ES2022", "DOM"],
+    "noEmit": true,
+    "noImplicitAny": false
+  },
+  "include": ["templates/reports/v2/src/**/*.ts"],
+  "exclude": []
+}

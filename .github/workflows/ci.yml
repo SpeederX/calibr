@@ -21,9 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
-    defaults:
-      run:
-        working-directory: cli
     steps:
       - uses: actions/checkout@v4
 
@@ -32,7 +29,7 @@ jobs:
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: cli/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -43,14 +40,14 @@ jobs:
         with:
           arch: x64
 
-      - name: Build and self-test native Windows metrics helper
+      - name: Build and self-test native Windows adapters
         if: runner.os == 'Windows'
         shell: cmd
-        run: ..\native\win-metrics\build.cmd bin\win32-x64\calibr-win-metrics.exe
+        run: adapters\windows\native\build.cmd adapters\windows\bin\win32-x64\calibr-metrics-adapter.exe adapters\windows\bin\win32-x64\calibr-dialog-adapter.exe
 
       - name: Record native helper integrity sidecar
         if: runner.os == 'Windows'
-        run: node scripts/verify-native-helper-integrity.mjs --write
+        run: node scripts/release/verify-native-adapter-integrity.mjs --write
 
       - name: Typecheck
         run: npx tsc --noEmit

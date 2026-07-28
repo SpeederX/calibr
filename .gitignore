@@ -1,14 +1,15 @@
-# User-specific local override (contains absolute paths to user's machine)
-config.json
+# User-specific local overrides
+/config/config.json
+/config/user_bench_presets.json
 
-# Runtime outputs (catalog, plan, results, report, logs, .bat launchers)
-data/
+# Runtime state, caches, benchmark artifacts, and logs
+/state/
+/cache/
+/results/
+/log/
 
 # Logs anywhere
 *.log
-
-# Sample download destination when no scan_paths is configured
-downloaded-models/
 
 # GGUF / model weight files at any depth — never commit these
 *.gguf
@@ -46,11 +47,21 @@ tests/*.tmp.json
 *.tgz
 *.tar
 *.tar.gz
-report_ui/
 output/playwright/
 .playwright-cli/
 
-# Local native-helper build outputs. The reviewed package artifact lives under
-# cli/bin/win32-x64 and remains trackable.
-native/win-metrics/*.obj
-native/win-metrics/*.exe
+# Local native-adapter build outputs. Reviewed package artifacts under
+# adapters/windows/bin/win32-x64 remain trackable.
+/adapters/windows/native/*.obj
+/adapters/windows/native/*.exe
+
+# Node package/build output
+/node_modules/
+/dist/
+
+# Local agent configuration and reference scratch
+/.claude/
+/.agents/
+/.codex/
+/opencode.json
+/benchmark-refactor.patch

@@ -2,16 +2,16 @@
 // stubbed DOM, and dump the HTML that gets written into #models-list so
 // we can see what each <details> row would look like in a browser.
 //
-// Run: node tests/inspect-models-list.mjs
+// Run: node tests/smoke/inspect-models-list.mjs
 
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const LAB  = dirname(HERE);
+const LAB = dirname(dirname(HERE));
 
-const html = await readFile(join(LAB, "data", "report.html"), "utf8");
+const html = await readFile(join(LAB, "results", "current", "report.html"), "utf8");
 const m = html.match(/<script>([\s\S]*?)<\/script>/);
 if (!m) { console.error("no script in report.html"); process.exit(1); }
 const body = m[1];

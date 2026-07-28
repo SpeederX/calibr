@@ -1,10 +1,10 @@
-// Generate report_ui/demo-report.html from synthetic data so the redesign
+// Generate results/current/demo-report.html from synthetic data so the redesign
 // can be eyeballed in a browser without running a real bench. 7 models,
 // 21 configs, varied levels / WDDM flags / power data so every section of
 // the UI has something to render.
 //
 // Run: node tests/smoke/generate-demo-report.mjs
-// Output: report_ui/demo-report.html (gitignored alongside the screenshot).
+// Output: results/current/demo-report.html (inside the ignored results root).
 
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -12,8 +12,8 @@ import { dirname, join } from "node:path";
 
 const HERE     = dirname(fileURLToPath(import.meta.url));
 const LAB_ROOT = dirname(dirname(HERE));
-const TPL_PATH = join(LAB_ROOT, "report.template.html");
-const OUT_DIR  = join(LAB_ROOT, "report_ui");
+const TPL_PATH = join(LAB_ROOT, "templates", "reports", "v1", "template.html");
+const OUT_DIR  = join(LAB_ROOT, "results", "current");
 const OUT_PATH = join(OUT_DIR, "demo-report.html");
 
 const tpl = await readFile(TPL_PATH, "utf8");

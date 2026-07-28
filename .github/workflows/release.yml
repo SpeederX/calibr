@@ -1,8 +1,8 @@
 name: Release
 
 # Triggered only by pushing a tag like v0.1.0 / v1.2.3. Plain commits do
-# not publish. Create a tag that matches cli/package.json (for example
-# v0.1.3). `npm version <patch|minor|major>` inside cli/ can bump and tag in
+# not publish. Create a tag that matches package.json (for example
+# v0.1.3). `npm version <patch|minor|major>` at the repository root can bump and tag in
 # one step when the working tree is clean.
 on:
   push:
@@ -25,9 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
-    defaults:
-      run:
-        working-directory: cli
     steps:
       - uses: actions/checkout@v4
 
@@ -36,7 +33,7 @@ jobs:
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: cli/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -47,23 +44,25 @@ jobs:
         with:
           arch: x64
 
-      - name: Build and self-test native Windows metrics helper
+      - name: Build and self-test native Windows adapters
         if: runner.os == 'Windows'
         shell: cmd
-        run: ..\native\win-metrics\build.cmd bin\win32-x64\calibr-win-metrics.exe
+        run: adapters\windows\native\build.cmd adapters\windows\bin\win32-x64\calibr-metrics-adapter.exe adapters\windows\bin\win32-x64\calibr-dialog-adapter.exe
 
       - name: Record native helper integrity sidecar
         if: runner.os == 'Windows'
-        run: node scripts/verify-native-helper-integrity.mjs --write
+        run: node scripts/release/verify-native-adapter-integrity.mjs --write
 
       - name: Upload release-native Windows helper
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: calibr-win-metrics
+          name: calibr-windows-adapters
           path: |
-            cli/bin/win32-x64/calibr-win-metrics.exe
-            cli/bin/win32-x64/calibr-win-metrics.exe.sha256
+            adapters/windows/bin/win32-x64/calibr-metrics-adapter.exe
+            adapters/windows/bin/win32-x64/calibr-metrics-adapter.exe.sha256
+            adapters/windows/bin/win32-x64/calibr-dialog-adapter.exe
+            adapters/windows/bin/win32-x64/calibr-dialog-adapter.exe.sha256
           if-no-files-found: error
 
       - name: Typecheck
@@ -80,9 +79,6 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: cli
     steps:
       - uses: actions/checkout@v4
 
@@ -92,11 +88,11 @@ jobs:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
           cache: npm
-          cache-dependency-path: cli/package-lock.json
+          cache-dependency-path: package-lock.json
 
       # Fail fast if someone tagged vX.Y.Z but forgot to bump
-      # cli/package.json (or vice versa). npm version handles this for
-      # you when run inside cli/, but a hand-pushed tag can drift.
+      # package.json (or vice versa). npm version handles this at the
+      # repository root, but a hand-pushed tag can drift.
       - name: Verify tag matches package version
         run: >-
           node -e "const tag=process.env.GITHUB_REF_NAME.replace(/^v/,'');
@@ -113,11 +109,11 @@ jobs:
       - name: Download release-native Windows helper
         uses: actions/download-artifact@v4
         with:
-          name: calibr-win-metrics
-          path: cli/bin/win32-x64
+          name: calibr-windows-adapters
+          path: adapters/windows/bin/win32-x64
 
       - name: Verify native helper integrity
-        run: node scripts/verify-native-helper-integrity.mjs
+        run: node scripts/release/verify-native-adapter-integrity.mjs
 
       - name: Typecheck
         run: npx tsc --noEmit

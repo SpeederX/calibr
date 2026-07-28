@@ -1,8 +1,8 @@
 # calibr — repository operating guide
 
-This is the source of truth for work in this repository. Historical public
-material under `architecture/ux`, `spec`, and `ROADMAP.md` is useful context
-but does not override this file.
+This is the source of truth for work in this repository. Active product
+documentation is indexed in `docs/README.md`; this file overrides other public
+documentation when operating guidance differs.
 
 ## Product state
 
@@ -30,7 +30,7 @@ Linux. It has one implementation:
 - PowerShell has no product-runtime ownership. It does not own discovery,
   planning, benchmarking, reporting, diagnostics, dialogs, telemetry, or any
   fallback workflow.
-- `cli/src/engine/workflow/guidedWorkflowHost.ts` is the active Guided Run host.
+- `engine/workflow/guidedWorkflowHost.ts` is the active Guided Run host.
   The durable catalog, plan, result, and report artifacts are Node-owned
   implementation boundaries, not separate command-line products.
 
@@ -41,8 +41,9 @@ the interactive Node CLI; resumability comes from its durable artifacts.
 
 - Keep process minimal. No spec/plan ceremony unless it helps the task.
 - Prefer the smallest complete implementation and verify it proportionally.
-- Update `README.md` for user-visible behavior, `METRICS.md` for metric
-  semantics, and `HOW-IT-WORKS.md` for architecture/runtime changes.
+- Update `README.md` for user-visible behavior,
+  `docs/reference/METRICS.md` for metric semantics, and
+  `docs/console/HOW-IT-WORKS.md` for architecture/runtime changes.
 - Preserve user changes in a dirty worktree. Do not reset or overwrite them.
 - Use `apply_patch` for repository file edits so changes stay reviewable.
 - Add cheap tests for real regressions.
@@ -139,11 +140,11 @@ runtime ownership or use a second implementation to expand Guided Run support.
 
 Public product contracts must stay in sync:
 
-- `architecture/domain.md` defines canonical terms and what they mean in the
+- `docs/architecture/domain.md` defines canonical terms and what they mean in the
   product language.
-- `METRICS.md` defines emitted metrics, values, formulas, provenance, gates,
+- `docs/reference/METRICS.md` defines emitted metrics, values, formulas, provenance, gates,
   and interpretation limits.
-- `HOW-IT-WORKS.md` describes the shipped architecture and runtime behavior.
+- `docs/console/HOW-IT-WORKS.md` describes the shipped architecture and runtime behavior.
 - `README.md` describes the supported user journey and visible behavior.
 
 When a change adds, renames, removes, or changes the semantics of a metric,
@@ -156,11 +157,11 @@ A practical check before finishing such work:
 
 1. Does `domain.md` contain the product term if users or contributors will see
    it?
-2. Does `METRICS.md` define the compact contract if code/report emits or
+2. Does `docs/reference/METRICS.md` define the compact contract if code/report emits or
    consumes a metric or label?
 3. Has the maintainer approved the supporting evidence and rationale if the
    rule affects measurement, interpretation, or recommendation?
-4. Do `HOW-IT-WORKS.md` or `README.md` need user-facing updates?
+4. Do `docs/console/HOW-IT-WORKS.md` or `README.md` need user-facing updates?
 
 ## Public repository boundary
 
@@ -170,12 +171,13 @@ A practical check before finishing such work:
   grounding cases, raw validation data, or internal record indexes into this
   repository.
 - Canonical public contracts have one copy: vocabulary in
-  `architecture/domain.md`, metric semantics in `METRICS.md`, runtime behavior
-  in `HOW-IT-WORKS.md`, and user behavior in `README.md`.
+  `docs/architecture/domain.md`, metric semantics in
+  `docs/reference/METRICS.md`, runtime behavior in
+  `docs/console/HOW-IT-WORKS.md`, and user behavior in `README.md`.
 
 ## Vocabulary
 
-`architecture/domain.md` is authoritative. Use `lineage`, `series`, `model`,
+`docs/architecture/domain.md` is authoritative. Use `lineage`, `series`, `model`,
 `variant`, `run config`, `sweep`, `level`, `winner`, `backend`, `WDDM`,
 `saturation`, and `headroom`. Do not reintroduce `family`, `quant`, or the old
 A/B/C tier terminology.

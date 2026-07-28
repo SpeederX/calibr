@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = dirname(dirname(here));
-const template = await readFile(join(root, "report.v2.template.html"), "utf8");
+const template = await readFile(join(root, "templates", "reports", "v2", "generated-template.html"), "utf8");
 const scriptMatch = template.match(/<script>([\s\S]*?)<\/script>/);
 assert.ok(scriptMatch, "V2 template must contain one script block");
 

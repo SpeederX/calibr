@@ -1,0 +1,230 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runBenchCampaign } from "../../dist/engine/bench/benchCampaign.js";
+
+function row(id, extra = {}) { return { id, run_config_id: id, workload_id: "baseline", model_path: "model.gguf", mmproj_path: null, model: "model", variant: "q4", series: "model", sweep: "moe-cpu", level: "low", reasoning_mode: null, template_note: null, model_size_bytes: null, gguf_context_length: 8192, gguf_architecture: null, gguf_total_parameter_count: null, gguf_total_parameter_count_source: null, gguf_active_parameter_count: null, gguf_active_parameter_count_source: null, workload_kind: "baseline", row_role: "candidate", prefill_target_tokens: 0, kv_fill_target_tokens: 0, label: id, extra_args: "--n-cpu-moe 6 --ctx-size 8192 --cache-type-k q8_0 --cache-type-v q8_0", ...extra }; }
+function fixture(plan) { const root = mkdtempSync(join(tmpdir(), "calibr-campaign-")); return { root, payload: { plan, cfg: { planning: { speed_sweep: { descending_points_to_stop: 2 } } }, runs: 1, session: { llama_server_version: "test" }, runsDir: join(root, "runs"), logsDir: join(root, "logs"), eventFile: join(root, "events.log") } }; }
+
+test("20/19/18 dense offload stops the fourth row and persists only executed rows", async (t) => {
+  const plan = [row("a"), row("b"), row("c"), row("d")]
+    .map((item) => ({ ...item, sweep: "offload" }));
+  const { root, payload } = fixture(plan); t.after(() => rmSync(root, { recursive: true, force: true }));
+  const values = [20, 19, 18]; let calls = 0;
+  const out = await runBenchCampaign(payload, { fileExists: () => true, coordinator: async ({ item }) => ({ ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: values[calls++] } }) });
+  assert.equal(out.ok, true); assert.equal(out.aborted, false);
+  assert.equal(calls, 3); assert.equal(out.outcomes.at(-1).status, "skip");
+  assert.deepEqual(readdirSync(payload.runsDir).sort(), ["a.json", "b.json", "c.json"]);
+});
+
+test("cached rows participate in campaign decisions", async (t) => {
+  const plan = [row("a"), row("b"), row("c"), row("d")]
+    .map((item) => ({ ...item, sweep: "offload" }));
+  const { root, payload } = fixture(plan); t.after(() => rmSync(root, { recursive: true, force: true }));
+  let calls = 0;
+  const first = await runBenchCampaign({ ...payload, plan: [row("a")] }, { fileExists: () => true, coordinator: async ({ item }) => ({ ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: 20, runs: [{}] } }) });
+  assert.equal(first.counts.ok, 1);
+  const out = await runBenchCampaign(payload, { fileExists: () => true, coordinator: async ({ item }) => ({ ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: [19, 18][calls++], runs: [{}] } }) });
+  assert.equal(out.outcomes[0].status, "cached"); assert.equal(calls, 2); assert.equal(out.outcomes.at(-1).status, "skip");
+});
+
+test("missing models feed campaign failure but never persist a result", async (t) => {
+  const { root, payload } = fixture([row("missing")]); t.after(() => rmSync(root, { recursive: true, force: true }));
+  const runsDir = payload.runsDir;
+  mkdirSync(runsDir, { recursive: true });
+  writeFileSync(join(runsDir, "missing.json"), JSON.stringify({ ok: true, runs: [{}] }), "utf8");
+  const out = await runBenchCampaign(payload, { fileExists: () => false, coordinator: async () => { throw new Error("must not run"); } });
+  assert.equal(out.outcomes[0].status, "missing"); assert.equal(existsSync(join(payload.runsDir, "missing.json")), false);
+});
+
+test("q4 rescue commands enqueue metadata-preserving dynamic rows", async (t) => {
+  const vanilla = row("vanilla", { sweep: "context", control_kind: "vanilla" }); const template = row("template", { sweep: "context" });
+  const { root, payload } = fixture([vanilla, template]); t.after(() => rmSync(root, { recursive: true, force: true }));
+  const seen = [];
+  const out = await runBenchCampaign({ ...payload, supportsQ40Kv: true }, { fileExists: () => true, coordinator: async ({ item }) => { seen.push(item); if (item.id === "vanilla") return { ok: false, runs: [], result: { ok: false, id: item.id, gguf_context_length: 8192, failure: { cause: "cuda_kv_cache_oom", action: "reduce_kv_cache_or_context", evidence: "oom" } } }; return { ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: 10 } }; } });
+  assert.equal(out.finalItems.length, 4); assert.equal(seen.some((item) => item.dynamic_plan_reason === "vanilla_capacity_rescue"), true);
+});
+
+test("exact rerun executes one selected row without eligibility skips or rescue expansion", async (t) => {
+  const selected = row("rescue", {
+    benchmark_scope: "optimize-model",
+    workload_kind: "kv-fill",
+    workload_id: "kv-fill",
+    run_config_id: "base",
+    sweep: "context",
+    control_kind: "vanilla",
+    conditional_kind: "kv_rescue",
+    conditional_source_id: "base",
+  });
+  const { root, payload } = fixture([selected]);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let calls = 0;
+  const out = await runBenchCampaign({
+    ...payload,
+    exactRerun: true,
+    force: true,
+    supportsQ40Kv: true,
+  }, {
+    fileExists: () => true,
+    coordinator: async ({ item }) => {
+      calls++;
+      return {
+        ok: false,
+        runs: [],
+        result: {
+          ok: false,
+          id: item.id,
+          failure: {
+            cause: "cuda_kv_cache_oom",
+            action: "reduce_kv_cache_or_context",
+            evidence: "oom",
+          },
+        },
+      };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(out.finalItems.length, 1);
+  assert.equal(out.outcomes.length, 1);
+  assert.equal(out.outcomes[0].status, "run");
+  assert.equal(out.outcomes[0].item.id, "rescue");
+  assert.equal(out.counts.skip, 0);
+});
+
+test("an inherited optimize baseline can trigger and complete its same-placement Q4 rescue", async (t) => {
+  const primary = row("primary-kv", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "primary-config",
+    workload_kind: "kv-fill",
+    workload_id: "kv-fill:4096",
+  });
+  const rescueBaseline = row("rescue-baseline", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "rescue-config",
+    conditional_kind: "kv_rescue",
+    conditional_source_id: "primary-baseline",
+  });
+  const rescuePrefill = row("rescue-prefill", {
+    benchmark_scope: "optimize-model",
+    run_config_id: "rescue-config",
+    workload_kind: "prefill",
+    workload_id: "prefill:4096",
+    conditional_kind: "kv_rescue",
+    conditional_source_id: "primary-baseline",
+  });
+  const { root, payload } = fixture([primary, rescueBaseline, rescuePrefill]);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const seen = [];
+  const out = await runBenchCampaign({
+    ...payload,
+    initialBaselineReadyRunConfigIds: ["primary-config"],
+    initialPrimarySourceByRunConfig: { "primary-config": "primary-baseline" },
+  }, {
+    fileExists: () => true,
+    coordinator: async ({ item }) => {
+      seen.push(item.id);
+      if (item.id === "primary-kv") {
+        return {
+          ok: false,
+          runs: [],
+          result: {
+            ok: false,
+            id: item.id,
+            failure: {
+              cause: "cuda_kv_cache_oom",
+              action: "reduce_kv_cache_or_context",
+              evidence: "primary KV did not fit",
+            },
+          },
+        };
+      }
+      return { ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: 10 } };
+    },
+  });
+  assert.equal(out.ok, true);
+  assert.deepEqual(seen, ["primary-kv", "rescue-baseline", "rescue-prefill"]);
+  assert.equal(out.counts.skip, 0);
+});
+
+test("optimize-model always keeps the complete speed curve", async (t) => {
+  const plan = [row("a"), row("b"), row("c"), row("d")]
+    .map((item) => ({ ...item, benchmark_scope: "optimize-model" }));
+  const { root, payload } = fixture(plan);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const values = [20, 19, 18, 17];
+  let calls = 0;
+  const out = await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinator: async ({ item }) => ({
+      ok: true,
+      runs: [],
+      result: { ok: true, id: item.id, eval_tps: values[calls++] },
+    }),
+  });
+  assert.equal(out.ok, true);
+  assert.equal(calls, 4);
+  assert.equal(out.counts.skip, 0);
+});
+
+test("abort_benchmark returns a structured partial campaign without scheduling later rows", async (t) => {
+  const { root, payload } = fixture([row("a"), row("b")]);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let calls = 0;
+  const out = await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinator: async ({ item }) => {
+      calls++;
+      return {
+        ok: false,
+        runs: [],
+        result: {
+          ok: false,
+          id: item.id,
+          failure: {
+            cause: "persistence_error",
+            action: "abort_benchmark",
+            evidence: "cannot persist",
+          },
+        },
+      };
+    },
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.aborted, true);
+  assert.match(out.error, /cannot persist/);
+  assert.equal(calls, 1);
+  assert.equal(out.outcomes.length, 1);
+});
+
+test("campaign cancellation preserves completed accounting and schedules no later row", async (t) => {
+  const { root, payload } = fixture([row("a"), row("b")]);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const abortController = new AbortController();
+  let calls = 0;
+  const out = await runBenchCampaign(payload, {
+    abortSignal: abortController.signal,
+    fileExists: () => true,
+    coordinator: async ({ item }) => {
+      calls++;
+      return {
+        ok: true,
+        runs: [],
+        result: { ok: true, id: item.id, eval_tps: 20 },
+      };
+    },
+    appendEvent: async (_path, line) => {
+      if (line === "[OK] a") abortController.abort("user stopped campaign");
+    },
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.aborted, true);
+  assert.match(out.error, /user stopped campaign/);
+  assert.equal(calls, 1);
+  assert.equal(out.outcomes.length, 1);
+  assert.equal(out.outcomes[0].item.id, "a");
+  assert.equal(existsSync(join(payload.runsDir, "a.json")), true);
+  assert.equal(existsSync(join(payload.runsDir, "b.json")), false);
+});

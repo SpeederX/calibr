@@ -30,8 +30,6 @@ Choose `guided run`. The CLI can set up llama.cpp, download models from the
 curated catalog or scan a local GGUF folder, run the benchmark campaign, and
 open the results.
 
-![calibr guided run CLI](docs/cli-all.png)
-
 If setup fails, open `help` -> `doctor`. It checks the machine and required
 tools, explains what is missing, and can export a redacted diagnostics bundle
 for a GitHub issue.
@@ -49,15 +47,15 @@ for a GitHub issue.
 - In targeted scopes, one recommendation category evaluated against explicit
   constraints, with a visible `no-winner` when required target evidence is
   missing.
-- A decision-first Report V2 dashboard at `data/report-v2.html`, opened by
+- A decision-first Report V2 dashboard at `results/current/report-v2.html`, opened by
   default from the CLI, with report navigation, recorded hardware at a glance,
   target coverage, plain-language alternatives, selectable two-option
   comparison, absolute summary values, a display-only radar view, inline help,
   and sortable/filterable technical details. Its standalone HTML embeds only
   the result snapshot linked to the current decision. The established
-  full-history diagnostics report remains available at `data/report.html`.
-- A canonical `data/bats/recommended.bat` launcher on Windows, or
-  `recommended.sh` on Linux and macOS, when one unique winner exists. A
+  full-history diagnostics report remains available at `results/current/report.html`.
+- A canonical `results/current/launchers/recommended.bat` launcher on Windows,
+  or `recommended.sh` on Linux, when one unique winner exists. A
   `no-winner` decision, including a multi-option Best-balanced frontier,
   removes generated launchers instead of preserving a stale choice.
 - Retained command and stderr logs for runs that need diagnosis.
@@ -260,7 +258,7 @@ expose AMD/Linux GTT diagnostics through `radeontop`, but AMD is not a supported
 Guided Run backend. VRAM headroom is evidence and never an autonomous veto.
 Shared-memory growth from a baseline-only run is not by itself proof of spill
 or failure.
-See [METRICS.md](METRICS.md) for formulas, clock ownership, eligibility rules,
+See [Metrics](docs/reference/METRICS.md) for formulas, clock ownership, eligibility rules,
 and interpretation limits.
 
 ## Running a campaign
@@ -357,7 +355,7 @@ not fall back to Vulkan or CPU binaries.
 
 Open **help → doctor** for the exact dependency status and remediation on the
 current machine. Manual installation details and platform-specific fallbacks
-live in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+live in [Troubleshooting](docs/guides/TROUBLESHOOTING.md).
 
 ## How Calibr differs
 
@@ -379,8 +377,9 @@ tools, a model-quality suite, or a general multi-backend experiment framework.
 
 ## Privacy and model licenses
 
-Benchmark data stays local under `data/` in a checkout, or under the platform
-user-data directory for the npm package. `calibr` does not upload results.
+Benchmark artifacts stay local. A checkout uses its runtime roots
+(`state/`, `cache/`, `results/`, and `log/`); an installed package uses the
+platform user-data directory by default. `calibr` does not upload results.
 
 The optional catalog step downloads GGUF files from their upstream model
 repositories. Those files retain their original licenses, access requirements,
@@ -402,8 +401,8 @@ baseline.
 | `all` | Machines with enough disk and time | Every catalog entry |
 
 The exact model IDs, variants, sizes, and upstream repositories live in
-[models_catalog.json](models_catalog.json). Campaign membership lives in
-[default_bench_presets.json](default_bench_presets.json); those files are the
+[config/models_catalog.json](config/models_catalog.json). Campaign membership lives in
+[config/default_bench_presets.json](config/default_bench_presets.json); those files are the
 source of truth because the catalog changes faster than this README.
 
 ## Known limitations
@@ -431,15 +430,15 @@ source of truth because the catalog changes faster than this README.
 
 ## Documentation
 
-- [HOW-IT-WORKS.md](HOW-IT-WORKS.md): guided-run ownership, runtime helper
+- [How it works](docs/console/HOW-IT-WORKS.md): guided-run ownership, runtime helper
   boundaries, workload execution, and output layout.
-- [METRICS.md](METRICS.md): metric formulas, clocks, aggregation, provenance,
+- [Metrics](docs/reference/METRICS.md): metric formulas, clocks, aggregation, provenance,
   aliases, eligibility, and interpretation limits.
-- [TROUBLESHOOTING.md](TROUBLESHOOTING.md): installation, platform setup,
+- [Troubleshooting](docs/guides/TROUBLESHOOTING.md): installation, platform setup,
   dependency failures, and diagnostics.
 - [AGENTS.md](AGENTS.md): current product state, contribution rules,
   methodology evidence standard, and architecture direction.
-- [architecture/domain.md](architecture/domain.md): canonical domain
+- [Domain vocabulary](docs/architecture/domain.md): canonical domain
   vocabulary.
 
 ## Direction
