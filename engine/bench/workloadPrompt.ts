@@ -1,4 +1,4 @@
-export type WorkloadKind = "baseline" | "prefill" | "kv-fill";
+export type WorkloadKind = "baseline" | "kv-cache-fill";
 
 interface JsonResponseLike {
   ok: boolean;
@@ -20,7 +20,7 @@ export type WorkloadFetch = (
 export interface PreparedWorkloadPrompt {
   kind: WorkloadKind;
   measuredPrompt: string;
-  fillPrompt: string | null;
+  residentContextPrompt: string | null;
   targetTokens: number;
   actualTokens: number;
   targetErrorTokens: number;
@@ -29,9 +29,9 @@ export interface PreparedWorkloadPrompt {
 const SYNTHETIC_HEADER =
   "calibr deterministic workload. Read the records below and retain their order for the final instruction.";
 const SYNTHETIC_UNIT =
-  "\nrecord 0123456789 alpha beta gamma delta epsilon: local inference prefill and cache calibration.";
-const KV_PROBE_SUFFIX =
-  "\n\ncalibr probe: summarize the final record in one short sentence.";
+  "\nrecord 0123456789 alpha beta gamma delta epsilon: local inference prompt processing and cache calibration.";
+const RESIDENT_CONTEXT_SUFFIX =
+  "\n\ncalibr resident-context interaction: summarize the final record in one short sentence.";
 const MAX_EXPANSION_STEPS = 32;
 const MAX_REPEAT_COUNT = 2 ** 24;
 
@@ -196,8 +196,7 @@ export async function prepareWorkloadPrompt(options: {
   baseUrl: string;
   basePrompt: string;
   kind?: WorkloadKind;
-  prefillTargetTokens?: number;
-  kvFillTargetTokens?: number;
+  workloadTargetTokens?: number;
   fetchImpl?: WorkloadFetch;
 }): Promise<PreparedWorkloadPrompt> {
   const kind = options.kind ?? "baseline";
@@ -205,18 +204,14 @@ export async function prepareWorkloadPrompt(options: {
     return {
       kind,
       measuredPrompt: options.basePrompt,
-      fillPrompt: null,
+      residentContextPrompt: null,
       targetTokens: 0,
       actualTokens: 0,
       targetErrorTokens: 0,
     };
   }
 
-  const targetTokens = Math.trunc(
-    kind === "prefill"
-      ? (options.prefillTargetTokens ?? 0)
-      : (options.kvFillTargetTokens ?? 0),
-  );
+  const targetTokens = Math.trunc(options.workloadTargetTokens ?? 0);
   if (targetTokens <= 0) {
     throw new Error(`${kind} workload requires a positive token target`);
   }
@@ -229,11 +224,8 @@ export async function prepareWorkloadPrompt(options: {
     );
     return {
       kind,
-      measuredPrompt:
-        kind === "kv-fill"
-          ? `${built.content}${KV_PROBE_SUFFIX}`
-          : built.content,
-      fillPrompt: kind === "kv-fill" ? built.content : null,
+      measuredPrompt: built.content,
+      residentContextPrompt: `${built.content}${RESIDENT_CONTEXT_SUFFIX}`,
       targetTokens,
       actualTokens: built.actualTokens,
       targetErrorTokens: built.actualTokens - targetTokens,

@@ -69,6 +69,16 @@ test("keeps relative KV-fill degradation descriptive", () => {
   assert.equal(policy.degradation, "unknown");
 });
 
+test("does not reinterpret canonical prompt_ms as legacy cliff degradation", () => {
+  const fills = [
+    { id: "f1", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-cache-fill", ok: true, workload_target_tokens: 32000, prompt_n: 32000, prompt_ms: 8000, eval_tps: 40, shared_peak_mib: 100 },
+    { id: "f2", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-cache-fill", ok: true, workload_target_tokens: 65000, prompt_n: 65000, prompt_ms: 18000, eval_tps: 35, shared_peak_mib: 150 },
+    { id: "f3", model: "Q", variant: "9B", sweep: "context", workload_kind: "kv-cache-fill", ok: true, workload_target_tokens: 140000, prompt_n: 140000, prompt_ms: 120000, eval_tps: 12, shared_peak_mib: 900 },
+  ];
+  const policies = deriveMemoryPolicies([...base, ...fills], 8192);
+  assert.equal(policies.get("f3").cliff_degradation_pct, null);
+});
+
 test("relative degradation does not classify or demote a row", () => {
   const rows = [
     { id: "a", model: "A", variant: "4B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 16384", vram_peak_mib: 3000, shared_peak_mib: 0 },

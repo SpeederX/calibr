@@ -25,16 +25,15 @@ function item(overrides = {}) {
   return {
     id: "qwen3.5-9b-q4km__ctx16384_q8",
     run_config_id: "qwen3.5-9b-q4km__ctx16384_q8",
-    workload_id: "kv-fill:49152",
+    workload_id: "kv-cache-fill:49152",
     label: "Qwen3.5-9B Q4_K_M @ ctx=16384_kv=q8_0",
     model: "Qwen3.5-9B",
     variant: "Q4_K_M",
     series: "qwen",
     level: "high",
     sweep: "context",
-    workload_kind: "kv-fill",
-    prefill_target_tokens: 0,
-    kv_fill_target_tokens: 49152,
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 49152,
     conditional_kind: "kv_rescue",
     conditional_source_id: "qwen3.5-9b-q4km__ctx16384_q8_primary",
     reasoning_mode: "default",
@@ -59,7 +58,7 @@ function item(overrides = {}) {
     target_context_provenance: "guided-run-explicit",
     target_parallelism: 1,
     target_parallelism_provenance: "guided-run-explicit",
-    target_workload_kind: "kv-fill",
+    target_workload_kind: "kv-cache-fill",
     target_tokens: 65000,
     target_tokens_provenance: "guided-run-explicit",
     target_minimum_observed_tokens: 64000,
@@ -110,9 +109,10 @@ function run(i, vramPeak, sharedPeak, promptTps, evalTps) {
     ready: true,
     ok: true,
     error: null,
-    prompt_n: 80,
+    prompt_n: 49152,
     prompt_tps: promptTps,
     eval_n: 128,
+    eval_ms: 2500 + i * 100,
     eval_tps: evalTps,
     cpu_model_mib: 0,
     cuda_model_mib: 5200,
@@ -131,6 +131,19 @@ function run(i, vramPeak, sharedPeak, promptTps, evalTps) {
     e2e_ttft_ms: 180 + i * 60,
     total_request_ms: 3000 + i * 200,
     latency_total_request_ms: 360 + i * 60,
+    resident_context_response: {
+      ok: true,
+      output_tokens: 8,
+      reused_tokens: 49000 + i * 10,
+      recomputed_prefix_tokens: 120 + i,
+      suffix_tokens: 12,
+      prompt_tokens: 49132 + i * 11,
+      prompt_ms: 170 + i * 5,
+      prompt_tps: 780 + i * 10,
+      response_latency_ms: 190 + i * 10,
+      total_request_ms: 230 + i * 10,
+      error: null,
+    },
     gpu_power_peak_w: [130, 180, 150][i] ?? 140,
     gpu_temp_peak_c: [60, 72, 65][i] ?? 60,
     gpu_util_avg_pct: [60, 75, 90][i] ?? 70,
@@ -185,12 +198,13 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.first_eval_tps, 46);
   assert.equal(result.repeat_eval_tps, 55);
   assert.equal(result.eval_spread_pct, 32.7);
-  assert.equal(result.workload_kind, "kv-fill");
+  assert.equal(result.workload_kind, "kv-cache-fill");
   assert.equal(result.run_config_id, "qwen3.5-9b-q4km__ctx16384_q8");
-  assert.equal(result.workload_id, "kv-fill:49152");
+  assert.equal(result.workload_id, "kv-cache-fill:49152");
   assert.equal(result.row_role, "diagnostic");
-  assert.equal(result.prefill_target_tokens, 0);
-  assert.equal(result.kv_fill_target_tokens, 49152);
+  assert.equal(result.workload_target_tokens, 49152);
+  assert.equal("prefill_target_tokens" in result, false);
+  assert.equal("kv_fill_target_tokens" in result, false);
   assert.equal(result.conditional_kind, "kv_rescue");
   assert.equal(result.conditional_source_id, "qwen3.5-9b-q4km__ctx16384_q8_primary");
   assert.equal(result.diagnostic_source_id, "qwen3.5-9b-q4km__ctx16384_q8");
@@ -199,7 +213,7 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.target_context_provenance, "guided-run-explicit");
   assert.equal(result.target_parallelism, 1);
   assert.equal(result.target_parallelism_provenance, "guided-run-explicit");
-  assert.equal(result.target_workload_kind, "kv-fill");
+  assert.equal(result.target_workload_kind, "kv-cache-fill");
   assert.equal(result.target_tokens, 65000);
   assert.equal(result.target_tokens_provenance, "guided-run-explicit");
   assert.equal(result.target_minimum_observed_tokens, 64000);
@@ -213,7 +227,21 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.target_selection_source_id, "qwen3.5-9b-q4km__ctx16384_q8_primary");
   assert.equal(result.target_shared_threshold_mib, 500);
   assert.equal(result.target_fingerprint, "preserved-campaign-fingerprint");
-  assert.equal(result.metric_schema_version, 14);
+  assert.equal(result.metric_schema_version, 15);
+  assert.equal(result.eval_ms, 2600);
+  assert.deepEqual(result.resident_context_response, {
+    ok: true,
+    output_tokens: 8,
+    reused_tokens: 49010,
+    recomputed_prefix_tokens: 121,
+    suffix_tokens: 12,
+    prompt_tokens: 49143,
+    prompt_ms: 175,
+    prompt_tps: 790,
+    response_latency_ms: 200,
+    total_request_ms: 240,
+    error: null,
+  });
   assert.equal(result.planning_mode, "adaptive-offload");
   assert.equal(result.calibration_id, "cal-123");
   assert.equal(result.verified_fit_layers, 27);
@@ -258,9 +286,36 @@ test("aggregateBenchResult preserves vanilla control provenance", () => {
   assert.equal(result.extra_args, "");
 });
 
+test("resident-context aggregate uses successful probes only and remains advisory", () => {
+  const success = run(0, 7000, 30, 410, 46);
+  const failure = {
+    ...run(1, 7100, 40, 420, 55),
+    resident_context_response: {
+      ok: false,
+      output_tokens: 8,
+      reused_tokens: null,
+      recomputed_prefix_tokens: null,
+      suffix_tokens: null,
+      prompt_tokens: null,
+      prompt_ms: null,
+      prompt_tps: null,
+      response_latency_ms: null,
+      total_request_ms: null,
+      error: "slot cache unavailable",
+    },
+  };
+  const result = aggregateBenchResult({ item: item(), cfg: cfg(), runs: [success, failure] });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.resident_context_response, {
+    ...success.resident_context_response,
+    error: "1/2 resident-context probes failed: slot cache unavailable",
+    ok: false,
+  });
+});
+
 test("optimizeModelTargetFingerprint includes the canonical target and limited-placement policy", () => {
   const fingerprint = optimizeModelTargetFingerprint(item(), "best-balanced-config", "fast-chat");
-  assert.equal(fingerprint, "5f188ff3f35ef1ec327b9bb1f378ad2409b75d1a4314f7b3397e1c9642897137");
+  assert.equal(fingerprint, "36c488b988d2be6f3e3afec8d183a72462b599d2330a501caaf51d1a884d00f4");
   assert.notEqual(
     fingerprint,
     optimizeModelTargetFingerprint(item({ target_shared_threshold_mib: 1000 }), "best-balanced-config", "fast-chat"),
@@ -642,7 +697,7 @@ test("buildReportRows assigns cold load and disk once per model", () => {
   assert.equal(rows[0].model_cold_load_ms, 1500);
   assert.equal(rows[0].model_cold_disk_read_peak_mb_s, 400);
   assert.equal(rows[1].model_cold_load_ms, 1500);
-  assert.equal(rows[1].metric_schema_version, 14);
+  assert.equal(rows[1].metric_schema_version, 15);
 });
 
 
@@ -709,6 +764,10 @@ test("buildReportRows derives capability only from proven GGUF tensor counts", (
 
 test("aggregateBenchResult does not infer linkage for legacy items", () => {
   const legacy = item({
+    workload_kind: "kv-fill",
+    workload_target_tokens: undefined,
+    prefill_target_tokens: 0,
+    kv_fill_target_tokens: 49152,
     run_config_id: undefined,
     workload_id: undefined,
     conditional_kind: undefined,
@@ -883,9 +942,11 @@ test("report payload links latest-session candidates only by explicit IDs", () =
       result({
         id: "new-fill",
         run_config_id: "new-config",
-        workload_id: "kv-fill:32000",
-        workload_kind: "kv-fill",
-        kv_fill_target_tokens: 32000,
+        workload_id: "kv-cache-fill:32000",
+        workload_kind: "kv-cache-fill",
+        workload_target_tokens: 32000,
+        prompt_n: 32000,
+        prompt_ms: 1000,
         ...currentSession,
       }),
     ],
@@ -895,7 +956,7 @@ test("report payload links latest-session candidates only by explicit IDs", () =
   assert.equal(out.result.policyDecision.candidates.length, 1);
   assert.equal(out.result.policyDecision.candidates[0].candidate.runConfigId, "new-config");
   assert.equal(out.result.policyDecision.candidates[0].candidate.baseline.id, "new-baseline");
-  assert.equal(out.result.policyDecision.candidates[0].candidate.workloads["kv-fill:32000"].id, "new-fill");
+  assert.equal(out.result.policyDecision.candidates[0].candidate.workloads["kv-cache-fill:32000"].id, "new-fill");
   assert.deepEqual(out.result.policyDecision.session, currentSession);
 });
 
@@ -914,7 +975,7 @@ test("report payload accepts a complete explicit best-balanced inventory", () =>
     parallelismProvenance: "guided-run-explicit",
     requiredWorkloads: [{
       id: "target-fill",
-      kind: "kv-fill",
+      kind: "kv-cache-fill",
       targetTokens: 65000,
       provenance: "guided-run-explicit",
       minimumObservedTokens: 64000,
@@ -948,11 +1009,12 @@ test("report payload accepts a complete explicit best-balanced inventory", () =>
       ...common,
       id: runConfigId + "-fill",
       ok: true,
-      workload_kind: "kv-fill",
+      workload_kind: "kv-cache-fill",
       eval_tps: 18,
-      kv_fill_target_tokens: 65000,
-      kv_fill_cached_tokens: 65000,
-      kv_fill_ms: 100000,
+      workload_target_tokens: 65000,
+      workload_prompt_tokens: 65000,
+      prompt_n: 65000,
+      prompt_ms: 100000,
       vram_process_peak_mib: 7000,
       ram_used_peak_mib: 12000,
       shared_peak_mib: 200,
@@ -975,13 +1037,13 @@ test("report payload accepts a complete explicit best-balanced inventory", () =>
   };
   const left = candidate("cfg-left", 24, {
     eval_tps: 18,
-    kv_fill_ms: 100000,
+    prompt_ms: 100000,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 12000,
   });
   const right = candidate("cfg-right", 25, {
     eval_tps: 17.5,
-    kv_fill_ms: 90000,
+    prompt_ms: 90000,
     vram_process_peak_mib: 6500,
     ram_used_peak_mib: 13000,
   });
@@ -1003,7 +1065,7 @@ test("report payload accepts a complete explicit best-balanced inventory", () =>
     out.result.policyDecision.balancedFrontier.map((entry) => entry.candidate.runConfigId).sort(),
     ["cfg-left", "cfg-right"],
   );
-  assert.equal(out.result.policyDecision.balancedFrontier[0].balancedAxes.targetPreparationSource, "kv_fill_ms");
+  assert.equal(out.result.policyDecision.balancedFrontier[0].balancedAxes.targetPreparationSource, "prompt_ms");
   assert.deepEqual(out.result.policyDecision.session, session);
 });
 function layer2AdapterFixture(path = "C:/models/model-a.gguf") {
@@ -1029,7 +1091,7 @@ function layer2AdapterFixture(path = "C:/models/model-a.gguf") {
     target_context_provenance: "guided-run-explicit",
     target_parallelism: 1,
     target_parallelism_provenance: "guided-run-explicit",
-    target_workload_kind: "kv-fill",
+    target_workload_kind: "kv-cache-fill",
     target_tokens: 65000,
     target_tokens_provenance: "guided-run-explicit",
     target_minimum_observed_tokens: 64000,
@@ -1049,10 +1111,11 @@ function layer2AdapterFixture(path = "C:/models/model-a.gguf") {
     ...common,
     id: "target-model-a",
     workload_id: "target-fill",
-    workload_kind: "kv-fill",
-    kv_fill_target_tokens: 65000,
-    kv_fill_cached_tokens: 65000,
-    kv_fill_ms: 90000,
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 65000,
+    workload_prompt_tokens: 65000,
+    prompt_n: 65000,
+    prompt_ms: 90000,
     eval_tps: 18,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 11000,
@@ -1075,7 +1138,7 @@ function layer2AdapterFixture(path = "C:/models/model-a.gguf") {
         parallelismProvenance: "guided-run-explicit",
         requiredWorkloads: [{
           id: "target-fill",
-          kind: "kv-fill",
+          kind: "kv-cache-fill",
           targetTokens: 65000,
           provenance: "guided-run-explicit",
           minimumObservedTokens: 64000,

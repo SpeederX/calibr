@@ -129,26 +129,27 @@ function rerunRow(id: string, stored: StoredBenchResult): WorkflowPlanRow {
   const storedWorkloadKind = typeof stored.workload_kind === "string"
     ? stored.workload_kind.trim()
     : "";
-  // Actual pre-workload-kind results are baseline rows. Three early KV rows
-  // used the underscore spelling before the public taxonomy stabilized.
-  const workloadKind = storedWorkloadKind === "kv_fill"
-    ? "kv-fill"
-    : storedWorkloadKind || "baseline";
-  if (!["baseline", "prefill", "kv-fill"].includes(workloadKind)) {
+  // Results that predate workload_kind are baseline rows. Historical
+  // prefill/kv-fill rows stay readable in reports but cannot be rerun as the
+  // schema-v15 workload because their request/cache semantics differ.
+  const workloadKind = storedWorkloadKind || "baseline";
+  if (workloadKind === "prefill" || workloadKind === "kv-fill" || workloadKind === "kv_fill") {
+    throw new GuidedWorkflowHostError(
+      `Stored result '${id}' cannot be rerun: legacy workload '${workloadKind}' is read-only.`,
+    );
+  }
+  if (workloadKind !== "baseline" && workloadKind !== "kv-cache-fill") {
     throw new GuidedWorkflowHostError(
       `Stored result '${id}' cannot be rerun: unsupported workload_kind '${workloadKind}'.`,
     );
   }
-  const prefillTarget = Number(stored.prefill_target_tokens ?? 0);
-  const kvFillTarget = Number(stored.kv_fill_target_tokens ?? 0);
-  if (workloadKind === "prefill" && (!Number.isFinite(prefillTarget) || prefillTarget <= 0)) {
+  const workloadTarget = Number(stored.workload_target_tokens ?? 0);
+  if (
+    workloadKind === "kv-cache-fill"
+    && (!Number.isFinite(workloadTarget) || workloadTarget <= 0)
+  ) {
     throw new GuidedWorkflowHostError(
-      `Stored result '${id}' cannot be rerun: prefill target is missing.`,
-    );
-  }
-  if (workloadKind === "kv-fill" && (!Number.isFinite(kvFillTarget) || kvFillTarget <= 0)) {
-    throw new GuidedWorkflowHostError(
-      `Stored result '${id}' cannot be rerun: KV-fill target is missing.`,
+      `Stored result '${id}' cannot be rerun: KV cache fill target is missing.`,
     );
   }
 
@@ -175,8 +176,7 @@ function rerunRow(id: string, stored: StoredBenchResult): WorkflowPlanRow {
       ? stored.mmproj_path
       : null,
     extra_args: rerunText(stored, "extra_args", { allowEmpty: true }),
-    prefill_target_tokens: Math.max(0, Math.trunc(prefillTarget)),
-    kv_fill_target_tokens: Math.max(0, Math.trunc(kvFillTarget)),
+    workload_target_tokens: Math.max(0, Math.trunc(workloadTarget)),
   };
 }
 
@@ -191,7 +191,7 @@ function plannerOptions(options: GuidedWorkflowOptions): PlanOptions {
     contextProvenance: options.target.contextProvenance,
     parallelism: options.target.parallelism,
     parallelismProvenance: options.target.parallelismProvenance,
-    workloadKind: options.target.workloadKind ?? "prefill",
+    workloadKind: options.target.workloadKind ?? "kv-cache-fill",
     targetTokens: options.target.tokens,
     targetTokensProvenance: options.target.tokensProvenance,
     minimumObservedTokens: options.target.minimumObservedTokens,
@@ -364,15 +364,13 @@ function targetOutcomeConfirmed(outcome: BenchCampaignOutput["outcomes"][number]
   const minimum = finiteNumber(outcome.item.target_minimum_observed_tokens);
   if (minimum === null || minimum <= 0) return true;
   const kind = workloadKind(outcome.item);
-  const observed = kind === "prefill"
-    ? finiteNumber(outcome.result.workload_prompt_tokens)
-    : kind === "kv-fill"
-      ? finiteNumber(outcome.result.kv_fill_cached_tokens)
-      : null;
+  const observed = kind === "kv-cache-fill"
+    ? finiteNumber(outcome.result.prompt_n)
+    : null;
   return observed !== null && observed >= minimum;
 }
 
-/** A valid retry result must contain a complete same-run-config target pair. */
+/** A valid retry result contains the canonical same-run-config target row. */
 function targetBundleSucceeded(campaign: BenchCampaignOutput): boolean {
   const byRunConfig = new Map<string, BenchCampaignOutput["outcomes"]>();
   for (const outcome of campaign.outcomes) {
@@ -381,11 +379,10 @@ function targetBundleSucceeded(campaign: BenchCampaignOutput): boolean {
     rows.push(outcome);
     byRunConfig.set(outcome.item.run_config_id, rows);
   }
-  return [...byRunConfig.values()].some((outcomes) => (
-    ["prefill", "kv-fill"].every((kind) => outcomes.some((outcome) => (
-      workloadKind(outcome.item) === kind && targetOutcomeConfirmed(outcome)
-    )))
-  ));
+  return [...byRunConfig.values()].some((outcomes) =>
+    outcomes.some((outcome) =>
+      workloadKind(outcome.item) === "kv-cache-fill"
+      && targetOutcomeConfirmed(outcome)));
 }
 
 function sharedConfirmMib(cfg: Record<string, unknown>): number {

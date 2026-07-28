@@ -147,7 +147,7 @@ test("target setup toggle: switching back to Recommended resets parallelism/work
   assert.deepEqual(patch, {
     targetCustom: false,
     targetParallelism: 1,
-    targetWorkloadKind: "kv-fill",
+    targetWorkloadKind: "kv-cache-fill",
     targetPrimaryKvProfile: "f16",
     targetTokens: 32000,
     targetTokensProvenance: GUIDED_RECOMMENDED_TARGET_PROVENANCE,

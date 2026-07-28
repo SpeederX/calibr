@@ -131,7 +131,7 @@ export interface PromptProgress {
 export interface StreamTelemetryEvent {
   at_ms: number;
   index: number;
-  kind: "stream_open" | "prefill" | "reasoning" | "answer";
+  kind: "stream_open" | "prompt_progress" | "reasoning" | "answer";
   text?: string;
   timings?: LlamaTimings | null;
   prompt_progress?: PromptProgress | null;
@@ -686,7 +686,7 @@ export function analyzeChatCompletionStream(
         contentChunkCount += 1;
         firstContentAt ??= chunk.atMs;
       }
-      // llama-server can emit the preceding KV-fill request's timings on a
+      // llama-server can emit a preceding request's timings on a
       // trailing prompt_progress frame. Those frames are telemetry, not the
       // completion's final timings.
       if (!extractPromptProgress(event.value)) {
@@ -865,7 +865,7 @@ export async function runStreamingChatCompletion(
           emitTelemetry({
             at_ms: atMs,
             index: eventIndex++,
-            kind: "prefill",
+            kind: "prompt_progress",
             timings,
             prompt_progress: promptProgress,
           });

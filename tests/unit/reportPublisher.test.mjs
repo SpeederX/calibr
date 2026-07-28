@@ -77,11 +77,11 @@ test("external V2 evidence bundle includes the generated winning launcher", asyn
   });
   const target = result("cfg-target", f.session, "2026-07-27T12:02:00.000Z", {
     ...identity,
-    workload_id: "target-fill",
-    workload_kind: "kv-fill",
-    kv_fill_target_tokens: 65000,
-    kv_fill_cached_tokens: 65000,
-    kv_fill_ms: 100000,
+    workload_id: "kv-cache-fill:65000",
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 65000,
+    prompt_n: 65000,
+    prompt_ms: 100000,
     eval_tps: 18,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 12000,
@@ -107,14 +107,14 @@ test("external V2 evidence bundle includes the generated winning launcher", asyn
         parallelism: 1,
         parallelismProvenance: "test",
         requiredWorkloads: [{
-          id: "target-fill",
-          kind: "kv-fill",
+          id: "kv-cache-fill:65000",
+          kind: "kv-cache-fill",
           targetTokens: 65000,
           provenance: "test",
           minimumObservedTokens: 64000,
           minimumObservedTokensProvenance: "test",
         }],
-        rankingWorkloadId: "target-fill",
+        rankingWorkloadId: "kv-cache-fill:65000",
         resourceConstraints: [],
       },
       candidates: [{
@@ -123,7 +123,7 @@ test("external V2 evidence bundle includes the generated winning launcher", asyn
         capabilityTotalParams: 9_000_000_000,
         capabilitySource: "gguf-tensor-shapes",
         baseline,
-        workloads: { "target-fill": target },
+        workloads: { "kv-cache-fill:65000": target },
       }],
     },
   });
@@ -196,8 +196,8 @@ test("publishes a Layer 2 decision from two referenced deep sessions without col
     evalFloorTps: 15, evalFloorProfile: "fast-chat", evalFloorProvenance: "test",
     contextTokens: 65536, contextProvenance: "guided-run-explicit",
     parallelism: 1, parallelismProvenance: "guided-run-explicit",
-    requiredWorkloads: [{ id: "target-fill", kind: "kv-fill", targetTokens: 65000, provenance: "guided-run-explicit", minimumObservedTokens: 64000, minimumObservedTokensProvenance: "guided-run-explicit" }],
-    rankingWorkloadId: "target-fill", resourceConstraints: [],
+    requiredWorkloads: [{ id: "kv-cache-fill:65000", kind: "kv-cache-fill", targetTokens: 65000, provenance: "guided-run-explicit", minimumObservedTokens: 64000, minimumObservedTokensProvenance: "guided-run-explicit" }],
+    rankingWorkloadId: "kv-cache-fill:65000", resourceConstraints: [],
   };
   const deepRows = (name, session) => {
     const common = {
@@ -208,14 +208,14 @@ test("publishes a Layer 2 decision from two referenced deep sessions without col
       target_fingerprint: `target-${name}`, llama_server_version: "b12345", benchmark_scope: "optimize-model",
       target_context_tokens: 65536, target_context_provenance: "guided-run-explicit",
       target_parallelism: 1, target_parallelism_provenance: "guided-run-explicit",
-      target_workload_kind: "kv-fill", target_tokens: 65000, target_tokens_provenance: "guided-run-explicit",
+      target_workload_kind: "kv-cache-fill", target_tokens: 65000, target_tokens_provenance: "guided-run-explicit",
       target_minimum_observed_tokens: 64000, target_minimum_observed_tokens_provenance: "guided-run-explicit",
       target_primary_kv_profile: "q8_0", target_primary_kv_profile_provenance: "guided-run-explicit",
       placement_kv_profile: "q8_0", ...session,
     };
     return [
       { ...common, id: `${name}-baseline`, workload_id: "baseline", workload_kind: "baseline", eval_tps: 20 },
-      { ...common, id: `${name}-fill`, workload_id: "target-fill", workload_kind: "kv-fill", kv_fill_target_tokens: 65000, kv_fill_cached_tokens: 65000, kv_fill_ms: 90000, eval_tps: 18, vram_process_peak_mib: 7000, ram_used_peak_mib: 11000, shared_peak_mib: 200 },
+      { ...common, id: `${name}-fill`, workload_id: "kv-cache-fill:65000", workload_kind: "kv-cache-fill", workload_target_tokens: 65000, prompt_n: 65000, prompt_ms: 90000, eval_tps: 18, vram_process_peak_mib: 7000, ram_used_peak_mib: 11000, shared_peak_mib: 200 },
     ];
   };
   const firstSession = { bench_session_id: "deep-first", bench_session_started_at: "2026-07-20T10:00:00.000Z" };
@@ -225,7 +225,7 @@ test("publishes a Layer 2 decision from two referenced deep sessions without col
   const second = buildReportRows(deepRows("second", secondSession), 8192);
   const unreferencedLater = buildReportRows(deepRows("first", unreferencedLaterSession), 8192);
   const candidates = [...buildGuidedWinnerCandidatesFromRows(first), ...buildGuidedWinnerCandidatesFromRows(second)];
-  for (const candidate of candidates) candidate.inventoryStatusByWorkload = { baseline: "observed", "target-fill": "observed" };
+  for (const candidate of candidates) candidate.inventoryStatusByWorkload = { baseline: "observed", "kv-cache-fill:65000": "observed" };
   for (const row of [...first, ...second]) writeFileSync(join(f.runsDir, `${row.id}.json`), JSON.stringify(row));
   for (const row of unreferencedLater) writeFileSync(join(f.runsDir, `unreferenced-${row.id}.json`), JSON.stringify(row));
 

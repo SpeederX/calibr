@@ -25,7 +25,7 @@ test("limited-placement target defaults are scope-specific and serialize when se
   const args = buildAllArgs({
     ...base,
     benchmarkScope: "exhaustive",
-    workloadSweep: "all",
+    workloadSweep: "kv-cache-fill",
     limitedPlacementTargetPolicy: "all",
   }).args;
   assert.deepEqual(args.slice(-2), ["-LimitedPlacementTargets", "all"]);
@@ -183,19 +183,19 @@ test("remembered custom context sizes do not leak into normal guided runs", () =
   assert.equal(localArgs.includes("-ContextSizes"), false);
 });
 
-test("diagnostic workload sweep passes through explicitly", () => {
-  assert.deepEqual(buildAllArgs({ ...base, workloadSweep: "all" }).args,
-    ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "all"]);
+test("KV cache fill workload sweep passes through explicitly", () => {
+  assert.deepEqual(buildAllArgs({ ...base, workloadSweep: "kv-cache-fill" }).args,
+    ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "kv-cache-fill"]);
 });
 
 test("benchmark scope maps to workload and speed-curve policy", () => {
   assert.deepEqual(policyForBenchmarkScope("baseline"), { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: false });
-  assert.deepEqual(policyForBenchmarkScope("load-curves"), { workloadSweep: "all", fullSpeedCurve: false, optimizeModel: false, compareModels: false });
-  assert.deepEqual(policyForBenchmarkScope("exhaustive"), { workloadSweep: "all", fullSpeedCurve: true, optimizeModel: false, compareModels: false });
+  assert.deepEqual(policyForBenchmarkScope("load-curves"), { workloadSweep: "kv-cache-fill", fullSpeedCurve: false, optimizeModel: false, compareModels: false });
+  assert.deepEqual(policyForBenchmarkScope("exhaustive"), { workloadSweep: "kv-cache-fill", fullSpeedCurve: true, optimizeModel: false, compareModels: false });
   assert.deepEqual(policyForBenchmarkScope("optimize-model"), { workloadSweep: "baseline", fullSpeedCurve: true, optimizeModel: true, compareModels: false });
   assert.deepEqual(policyForBenchmarkScope("compare-models"), { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: true });
-  assert.deepEqual(buildAllArgs({ ...base, workloadSweep: "all", fullSpeedCurve: true }).args,
-    ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "all", "-FullSpeedCurve"]);
+  assert.deepEqual(buildAllArgs({ ...base, workloadSweep: "kv-cache-fill", fullSpeedCurve: true }).args,
+    ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "kv-cache-fill", "-FullSpeedCurve"]);
 });
 
 test("Optimize model defaults to best-balanced config without overriding an explicit policy", () => {
@@ -215,7 +215,7 @@ test("optimize-model emits one exact model target and fresh-run arguments", () =
     optimizeTarget: {
       contextTokens: 65536,
       parallelism: 1,
-      workloadKind: "kv-fill",
+      workloadKind: "kv-cache-fill",
       targetTokens: 60000,
       targetTokensProvenance: "guided-run-recommended",
       minimumObservedTokens: 59000,
@@ -243,7 +243,7 @@ test("compare-models shallow run carries exact context, non-default parallelism,
     optimizeTarget: {
       contextTokens: 65536,
       parallelism: 4,
-      workloadKind: "kv-fill",
+      workloadKind: "kv-cache-fill",
       targetTokens: 60000,
       minimumObservedTokens: 59000,
       primaryKvProfile: "f16",
@@ -274,7 +274,7 @@ test("local compare-models passes exact GGUF paths as JSON without scalar model 
     optimizeTarget: {
       contextTokens: 65536,
       parallelism: 1,
-      workloadKind: "kv-fill",
+      workloadKind: "kv-cache-fill",
       targetTokens: 16384,
       minimumObservedTokens: 15360,
       primaryKvProfile: "f16",
@@ -299,7 +299,7 @@ test("local optimize-model selects one exact GGUF path instead of a shared model
     optimizeTarget: {
       contextTokens: 65536,
       parallelism: 1,
-      workloadKind: "prefill",
+      workloadKind: "kv-cache-fill",
       targetTokens: 32000,
       minimumObservedTokens: 31000,
       primaryKvProfile: "f16",
@@ -319,7 +319,7 @@ test("optimize-model rejects minimal polling because balanced RAM evidence would
     optimizeTarget: {
       contextTokens: 65536,
       parallelism: 1,
-      workloadKind: "kv-fill",
+      workloadKind: "kv-cache-fill",
       targetTokens: 60000,
       minimumObservedTokens: 59000,
       primaryKvProfile: "q8_0",
@@ -335,7 +335,7 @@ test("catalog optimize-model keeps the selected file so a unique launcher can re
     optimizeTarget: {
       contextTokens: 65536,
       parallelism: 1,
-      workloadKind: "kv-fill",
+      workloadKind: "kv-cache-fill",
       targetTokens: 60000,
       minimumObservedTokens: 59000,
       primaryKvProfile: "q8_0",
@@ -373,7 +373,7 @@ test("targeted scopes require and emit recommendation arguments", () => {
   const target = {
     contextTokens: 65536,
     parallelism: 1,
-    workloadKind: "kv-fill",
+    workloadKind: "kv-cache-fill",
     targetTokens: 60000,
     minimumObservedTokens: 59000,
     primaryKvProfile: "f16",
@@ -396,7 +396,7 @@ test("targeted scopes require and emit recommendation arguments", () => {
     recommendationCategory: null,
     evalFloorProfile: null,
     optimizeTarget: target,
-  }), /require a recommendation category and eval floor profile/);
+  }), /require a recommendation category and generation floor profile/);
 });
 
 // --- best-long-context and lowest-memory-usable-chat, landed by
@@ -452,7 +452,7 @@ test("recommendationCategoryForScope keeps forcing/defaulting exactly as before 
 const floorTarget = {
   contextTokens: 65536,
   parallelism: 1,
-  workloadKind: "kv-fill",
+  workloadKind: "kv-cache-fill",
   targetTokens: 60000,
   minimumObservedTokens: 59000,
   primaryKvProfile: "f16",

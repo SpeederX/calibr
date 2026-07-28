@@ -51,6 +51,26 @@ export interface BenchCoordinatorPayload {
   logFile: string;
   parentPid?: number;
   session?: ResultCoreSession;
+  /** Internal batch-lifecycle plumbing; never persisted in a run config. */
+  sharedServer?: ChildProcess;
+  sharedServerReady?: boolean;
+  retainServer?: boolean;
+  lifecycleId?: string;
+  /** Pre-load resource baseline shared by every row in one batch lifecycle. */
+  lifecycleBaseline?: {
+    gpu_mem_mib: number;
+    shared_mib: number;
+    ram_avail_mib: number;
+  };
+  /** Absolute shared-memory placement captured when the lifecycle became ready. */
+  lifecycleModelReadySharedMib?: number | null;
+  /** Mutable process ownership shared by retries and rows in one batch lifecycle. */
+  lifecycleServerRef?: {
+    current?: ChildProcess;
+    ready: boolean;
+  };
+  /** The first ladder target may replace a failed process; later targets may not. */
+  allowLifecycleRespawn?: boolean;
 }
 
 export interface BenchCoordinatorOutput {
@@ -60,6 +80,12 @@ export interface BenchCoordinatorOutput {
   attempts?: BenchRun[];
   error?: string;
   failure?: RuntimeFailure | null;
+}
+
+/** Inputs are deliberately rows, rather than a process handle: the coordinator
+ * remains the only owner of the llama-server lifecycle. */
+export interface BenchCoordinatorBatchOutput {
+  outputs: BenchCoordinatorOutput[];
 }
 
 export interface CoordinatorDeps {
@@ -79,6 +105,16 @@ const sleepDefault = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 const activeChildren = new Set<ChildProcess>();
 
+class LostCanonicalLifecycleError extends Error {
+  constructor() {
+    super(
+      "retained llama-server exited; the canonical ladder repetition "
+      + "cannot be resumed on a different process",
+    );
+    this.name = "LostCanonicalLifecycleError";
+  }
+}
+
 function throwIfCoordinatorAborted(signal: AbortSignal | undefined): void {
   if (!signal?.aborted) return;
   const reason = signal.reason;
@@ -90,11 +126,12 @@ function throwIfCoordinatorAborted(signal: AbortSignal | undefined): void {
 export interface ProductionStreamState {
   inferencePhase:
     | "warmup"
-    | "kv_fill"
-    | "throughput"
-    | "latency_prompt"
-    | "latency_reasoning"
-    | "latency_answer";
+    | "cache_reset"
+    | "kv_cache_fill"
+    | "generation"
+    | "generation_reasoning"
+    | "generation_answer"
+    | "resident_context_response";
   previousServerN: number | null;
   previousServerMs: number | null;
 }
@@ -111,12 +148,16 @@ export function createProductionStreamConsumer(
 ): (event: StreamTelemetryEvent) => void {
   return (event) => {
     const state = options.state;
-    state.inferencePhase =
-      event.kind === "reasoning"
-        ? "latency_reasoning"
-        : event.kind === "answer"
-          ? "latency_answer"
-          : "latency_prompt";
+    // The nested advisory request stays one distinct timeline phase. Its SSE
+    // frames must not be relabelled as a second cold fill or main generation.
+    if (state.inferencePhase !== "resident_context_response") {
+      state.inferencePhase =
+        event.kind === "reasoning"
+          ? "generation_reasoning"
+          : event.kind === "answer"
+            ? "generation_answer"
+            : "kv_cache_fill";
+    }
     const serverN = finiteNumber(event.timings?.predicted_n);
     const serverMs = finiteNumber(event.timings?.predicted_ms);
     const deltaN =
@@ -202,8 +243,24 @@ function emit(path: string, line: string): void {
   appendFileSync(path, `${line}\n`, "utf8");
 }
 
-function workloadKind(value: unknown): "baseline" | "prefill" | "kv-fill" {
-  return value === "prefill" || value === "kv-fill" ? value : "baseline";
+function workloadKind(value: unknown): "baseline" | "kv-cache-fill" {
+  if (
+    value === undefined
+    || value === null
+    || value === ""
+    || value === "baseline"
+  ) return "baseline";
+  if (value === "kv-cache-fill") return value;
+  throw new Error(
+    `legacy workload ${String(value)} is read-only and cannot be executed`,
+  );
+}
+
+function isCanonicalDiagnosticItem(item: BenchItem): boolean {
+  return item.workload_kind === "kv-cache-fill"
+    && item.row_role === "diagnostic"
+    && !item.conditional_kind
+    && !item.mmproj_path;
 }
 
 function errorMessage(error: unknown): string {
@@ -547,7 +604,6 @@ const HTTP_LATENCY_FIELDS = [
   "e2e_first_content_ms",
   "reasoning_delay_ms",
   "e2e_latency_ms",
-  "server_prefill_ms",
   "server_ttft_ms",
   "tpot_ms",
   "itl_p95_ms",
@@ -565,8 +621,7 @@ function applyHttpResult(run: BenchRun, http: BenchRunnerOutput): void {
   run.workload_prepare_ms = http.workload_prepare_ms;
   run.workload_prompt_tokens = http.workload_prompt_tokens;
   run.workload_target_error_tokens = http.workload_target_error_tokens;
-  run.kv_fill_ms = http.kv_fill_ms;
-  run.kv_fill_cached_tokens = http.kv_fill_cached_tokens;
+  run.resident_context_response = http.resident_context_response;
   run.latency_total_request_ms = http.latency_total_request_ms;
   run.latency_error = null;
   run.ok = http.ok;
@@ -586,6 +641,7 @@ function applyHttpResult(run: BenchRun, http: BenchRunnerOutput): void {
 
   const predictedN = finiteNumber(http.timings.predicted_n) ?? 0;
   const predictedMs = finiteNumber(http.timings.predicted_ms) ?? 0;
+  run.eval_ms = predictedMs > 0 ? round(predictedMs, 2) : null;
   const predictedPerSecond = finiteNumber(http.timings.predicted_per_second);
   run.eval_tps =
     predictedN >= 2 && predictedMs > 0 && predictedPerSecond !== null
@@ -639,6 +695,7 @@ function createInitialRun(
     error: null,
     ttft_sec: null,
     prompt_ms: null,
+    eval_ms: null,
     ttfr_ms: null,
     e2e_ttft_ms: null,
     ttfh_ms: null,
@@ -648,7 +705,6 @@ function createInitialRun(
     e2e_first_content_ms: null,
     reasoning_delay_ms: null,
     e2e_latency_ms: null,
-    server_prefill_ms: null,
     server_ttft_ms: null,
     tpot_ms: null,
     itl_p95_ms: null,
@@ -658,6 +714,7 @@ function createInitialRun(
     total_request_ms: null,
     latency_total_request_ms: null,
     latency_error: null,
+    resident_context_response: null,
     gpu_power_peak_w: baseline.gpu_power_w,
     gpu_temp_peak_c: baseline.gpu_temp_c,
     gpu_util_avg_pct: 0,
@@ -740,6 +797,7 @@ function finalizeRunAttempt(options: {
     fitStatus: finalized.fit_status,
     unsupportedArchitecture: finalized.unsupported_architecture,
     workloadKind: payload.item.workload_kind,
+    canonicalDiagnostic: isCanonicalDiagnosticItem(payload.item),
     attempt: attemptIndex,
     maxAttempts,
   });
@@ -791,11 +849,19 @@ async function runOne(
     });
   };
   emit(payload.eventFile, "[phase] loading_model");
-  const baseline = await collectFullTelemetry(0);
-  if (baseline === null) {
+  const sampledBaseline = await collectFullTelemetry(0);
+  if (sampledBaseline === null) {
     throw new Error(telemetryFailure ?? "native telemetry unavailable");
   }
-  recordPower(baseline);
+  recordPower(sampledBaseline);
+  const baseline = payload.lifecycleBaseline
+    ? {
+        ...sampledBaseline,
+        gpu_mem_mib: payload.lifecycleBaseline.gpu_mem_mib,
+        shared_mib: payload.lifecycleBaseline.shared_mib,
+        ram_avail_mib: payload.lifecycleBaseline.ram_avail_mib,
+      }
+    : sampledBaseline;
   const ramBaseline = baseline.ram_avail_mib;
   const sharedBaseline = baseline.shared_mib;
   const vramTotal = payload.cfg.hardware?.vram_total_mib ?? 0;
@@ -817,17 +883,58 @@ async function runOne(
   );
   let stderr = "";
   let child: ChildProcess;
+  const lifecycleServerRef = payload.lifecycleServerRef;
+  let sharedServerAtStart =
+    lifecycleServerRef?.current ?? payload.sharedServer;
+  if (sharedServerAtStart && sharedServerAtStart.exitCode !== null) {
+    stopChild(sharedServerAtStart);
+    if (
+      lifecycleServerRef
+      && lifecycleServerRef.current === sharedServerAtStart
+    ) {
+      lifecycleServerRef.current = undefined;
+      lifecycleServerRef.ready = false;
+    }
+    sharedServerAtStart = undefined;
+  }
+  const reusedServerAtStart = Boolean(
+    sharedServerAtStart
+    && (lifecycleServerRef
+      ? lifecycleServerRef.ready
+      : payload.sharedServerReady),
+  );
 
   try {
-    child = (
-      deps.spawnServer ??
-      ((exe, argv) =>
-        spawn(exe, argv, {
-          windowsHide: true,
-          stdio: ["ignore", "ignore", "pipe"],
-        }))
-    )(executable, args);
+    if (sharedServerAtStart) {
+      child = sharedServerAtStart;
+    } else {
+      if (
+        lifecycleServerRef
+        && payload.allowLifecycleRespawn === false
+      ) {
+        throw new LostCanonicalLifecycleError();
+      }
+      child = (
+        deps.spawnServer ??
+        ((exe, argv) =>
+          spawn(exe, argv, {
+            windowsHide: true,
+            stdio: ["ignore", "ignore", "pipe"],
+          }))
+      )(executable, args);
+      if (lifecycleServerRef) {
+        lifecycleServerRef.current = child;
+        lifecycleServerRef.ready = false;
+        child.once("exit", () => {
+          if (lifecycleServerRef.current === child) {
+            lifecycleServerRef.current = undefined;
+            lifecycleServerRef.ready = false;
+          }
+        });
+      }
+    }
   } catch (error) {
+    if (error instanceof LostCanonicalLifecycleError) throw error;
     const message = `failed to start server: ${errorMessage(error)}`;
     stderr = message;
     run.error = message;
@@ -951,10 +1058,14 @@ async function runOne(
       await sleep(500);
     }
   };
-  const loadPollPromise = loadPoll();
+  const loadPollPromise = reusedServerAtStart ? Promise.resolve() : loadPoll();
   let readiness: Awaited<ReturnType<typeof waitForServerReady>>;
   try {
-    readiness = await waitReady(baseUrl, timeoutMs, 250, {
+    readiness = reusedServerAtStart ? {
+      ready: true,
+      loadMs: 0,
+      reason: "ready" as const,
+    } : await waitReady(baseUrl, timeoutMs, 250, {
       isExited: () => child.exitCode !== null || spawnError !== null,
       abortSignal: deps.abortSignal,
     });
@@ -971,13 +1082,30 @@ async function runOne(
     loadPollStopped = true;
     await loadPollPromise;
   }
+  if (lifecycleServerRef) {
+    if (readiness.ready) {
+      lifecycleServerRef.current = child;
+      lifecycleServerRef.ready = true;
+    } else if (
+      child.exitCode !== null
+      || spawnError !== null
+      || telemetryFailure !== null
+    ) {
+      lifecycleServerRef.current = undefined;
+      lifecycleServerRef.ready = false;
+    }
+  }
   run.load_sec = round(readiness.loadMs / 1000, 2);
   run.load_ms = round(readiness.loadMs, 2);
   run.ready = readiness.ready;
+  let includeInHeadlineTelemetry = true;
+  let headlineDurationMs: number | null = null;
 
   if (readiness.ready && telemetryFailure === null) {
     emit(payload.eventFile, "[phase] server_ready");
-    run.shared_model_ready_mib = loadState.lastSharedMib;
+    run.shared_model_ready_mib = reusedServerAtStart
+      ? (payload.lifecycleModelReadySharedMib ?? null)
+      : loadState.lastSharedMib;
     emit(payload.eventFile, "[phase] sending_prompt");
     let inferenceStopped = false;
     const inferenceStartedMs = clockMs();
@@ -986,7 +1114,7 @@ async function runOne(
       previousServerN: null,
       previousServerMs: null,
     };
-    let lastInferenceSample = baseline;
+    let lastInferenceSample = sampledBaseline;
     const appendTelemetry = (
       sample: MetricSample,
       extra: Record<string, unknown> = {},
@@ -1061,17 +1189,19 @@ async function runOne(
           stopChild(child);
           break;
         }
-        recordPower(sample);
         lastInferenceSample = sample;
-        mergeObservedSample(sample, true);
         appendTelemetry(sample);
-        if (sample.gpu_util_pct >= 0) {
-          utilTotal += sample.gpu_util_pct;
-          utilCount++;
-        }
-        if (sample.cpu_util_pct >= 0) {
-          cpuUtilTotal += sample.cpu_util_pct;
-          cpuUtilCount++;
+        if (includeInHeadlineTelemetry) {
+          recordPower(sample);
+          mergeObservedSample(sample, true);
+          if (sample.gpu_util_pct >= 0) {
+            utilTotal += sample.gpu_util_pct;
+            utilCount++;
+          }
+          if (sample.cpu_util_pct >= 0) {
+            cpuUtilTotal += sample.cpu_util_pct;
+            cpuUtilCount++;
+          }
         }
         await sleep(150);
       }
@@ -1093,19 +1223,37 @@ async function runOne(
           prompt: payload.cfg.bench?.prompt ?? "",
           maxTokens: payload.cfg.bench?.n_predict ?? 128,
           workloadKind: workloadKind(payload.item.workload_kind),
-          prefillTargetTokens: payload.item.prefill_target_tokens ?? 0,
-          kvFillTargetTokens: payload.item.kv_fill_target_tokens ?? 0,
+          workloadTargetTokens: payload.item.workload_target_tokens ?? 0,
+          residentContextResponse:
+            payload.item.workload_kind === "kv-cache-fill",
+          residentContextOutputTokens: 8,
+          // Multimodal builds that cannot erase a slot are measured only on a
+          // fresh, non-batched server lifecycle.
+          eraseBeforeMeasured: !payload.item.mmproj_path,
           // b9608 cannot erase slots for multimodal servers. Skip the otherwise
           // optional warmup there so the measured request still starts cold.
           warmup:
-            (payload.cfg.bench?.warmup ?? true) && !payload.item.mmproj_path,
+            (payload.cfg.bench?.warmup ?? true)
+            && !payload.item.mmproj_path
+            && !reusedServerAtStart,
           reasoningOff: payload.item.reasoning_mode === "off",
           timeoutMs: 900000,
         },
         {
           ...deps.httpDeps,
           onPhase: (phase) => {
+            if (
+              phase === "resident_context_response"
+              && includeInHeadlineTelemetry
+            ) {
+              headlineDurationMs = Math.max(0, clockMs() - runStartedMs);
+              includeInHeadlineTelemetry = false;
+            }
             streamState.inferencePhase = phase;
+            if (phase === "resident_context_response") {
+              streamState.previousServerN = null;
+              streamState.previousServerMs = null;
+            }
             deps.httpDeps?.onPhase?.(phase);
           },
           onStreamEvent: consumeProductionStreamEvent,
@@ -1134,25 +1282,30 @@ async function runOne(
     const collectedFinal = await collectFullTelemetry(child.pid ?? 0);
     if (collectedFinal !== null) finalSample = collectedFinal;
   }
-  recordPower(finalSample);
-  mergeObservedSample(finalSample, readiness.ready);
-  if (finalSample.gpu_util_pct >= 0) {
-    utilTotal += finalSample.gpu_util_pct;
-    utilCount++;
-  }
-  if (finalSample.cpu_util_pct >= 0) {
-    cpuUtilTotal += finalSample.cpu_util_pct;
-    cpuUtilCount++;
+  if (includeInHeadlineTelemetry) {
+    recordPower(finalSample);
+    mergeObservedSample(finalSample, readiness.ready);
+    if (finalSample.gpu_util_pct >= 0) {
+      utilTotal += finalSample.gpu_util_pct;
+      utilCount++;
+    }
+    if (finalSample.cpu_util_pct >= 0) {
+      cpuUtilTotal += finalSample.cpu_util_pct;
+      cpuUtilCount++;
+    }
   }
   run.gpu_util_avg_pct = utilCount > 0 ? Math.trunc(utilTotal / utilCount) : 0;
   run.cpu_util_avg_pct =
     cpuUtilCount > 0 ? Math.trunc(cpuUtilTotal / cpuUtilCount) : 0;
-  stopChild(child);
+  if (!payload.retainServer) stopChild(child);
   await sleep(300);
   run.load_sec = run.load_sec ?? round((clockMs() - loadStarted) / 1000, 2);
   const runEndedDate = now();
   const runDurationMs = Math.max(0, clockMs() - runStartedMs);
-  const gpuEnergyWh = integrateGpuEnergyWh(powerSamples, runDurationMs);
+  const gpuEnergyWh = integrateGpuEnergyWh(
+    powerSamples,
+    headlineDurationMs ?? runDurationMs,
+  );
   run.run_ended_at = runEndedDate.toISOString();
   run.run_duration_ms = round(runDurationMs, 2);
   run.gpu_energy_wh = round(gpuEnergyWh, 4);
@@ -1163,7 +1316,7 @@ async function runOne(
     run.ok = false;
   }
 
-  return finalizeRunAttempt({
+  const finalized = finalizeRunAttempt({
     payload,
     run,
     stderr,
@@ -1172,6 +1325,28 @@ async function runOne(
     readinessReason: readiness.reason,
     attemptIndex,
     maxAttempts,
+  });
+  if (payload.lifecycleId) {
+    finalized.lifecycle_id = payload.lifecycleId;
+    finalized.lifecycle_owner = !reusedServerAtStart;
+    // A reused server did not load for this row. Null keeps the lifecycle cost
+    // from being copied or presented as a zero-millisecond model load.
+    if (reusedServerAtStart) {
+      finalized.load_ms = null;
+      finalized.load_sec = null;
+    }
+  }
+  return finalized;
+}
+
+/** Exact behavioral identity for a reusable llama-server process. */
+export function llamaServerLaunchSignature(payload: BenchCoordinatorPayload): string {
+  return JSON.stringify({
+    executable: String(payload.cfg.llama_server_exe ?? ""),
+    model_path: payload.item.model_path ?? null,
+    mmproj_path: payload.item.mmproj_path ?? null,
+    argv: requestedServerArgs(payload),
+    port: payload.cfg.bench?.port ?? 18080,
   });
 }
 
@@ -1201,16 +1376,100 @@ async function runAttemptSafely(
       ok: false,
       error: errorMessage(error),
     };
-    run.failure = classifyRuntimeFailure({
-      ok: false,
-      ready: false,
-      error: run.error,
-      workloadKind: payload.item.workload_kind,
-      attempt: attemptIndex,
-      maxAttempts,
-    });
+    run.failure = error instanceof LostCanonicalLifecycleError
+      ? {
+          phase: "kv_cache_fill",
+          cause: "transport_error",
+          evidence: error.message,
+          action: "skip_larger_targets",
+          retryable: false,
+          attempts: attemptIndex,
+          retry_exhausted: false,
+        }
+      : classifyRuntimeFailure({
+          ok: false,
+          ready: false,
+          error: run.error,
+          workloadKind: payload.item.workload_kind,
+          canonicalDiagnostic: isCanonicalDiagnosticItem(payload.item),
+          attempt: attemptIndex,
+          maxAttempts,
+        });
     return run;
   }
+}
+
+const lifecycleLoadFields = [
+  "load_ms",
+  "load_sec",
+  "cpu_model_mib",
+  "cuda_model_mib",
+  "kv_cache_mib",
+  "compute_cuda_mib",
+  "compute_host_mib",
+  "layers_offloaded",
+  "effective_context_size",
+  "effective_parallel_slots",
+  "effective_n_parallel",
+  "flash_attention_state",
+  "fit_status",
+  "fit_status_source",
+  "shared_model_ready_mib",
+] as const;
+
+/**
+ * A measured-request retry can succeed on the server loaded by an earlier
+ * failed attempt. Keep the lifecycle load provenance on the successful run
+ * without copying any failed request measurements.
+ */
+function inheritLifecycleLoad(
+  run: BenchRun,
+  attemptsForRun: readonly BenchRun[],
+): void {
+  if (run.lifecycle_owner === true) return;
+  const owner = attemptsForRun.find(
+    (attempt) => attempt !== run && attempt.lifecycle_owner === true,
+  );
+  if (!owner) return;
+  const target = run as Record<string, unknown>;
+  const source = owner as Record<string, unknown>;
+  for (const field of lifecycleLoadFields) {
+    if (
+      (target[field] === null || target[field] === undefined)
+      && source[field] !== null
+      && source[field] !== undefined
+    ) {
+      target[field] = source[field];
+    }
+  }
+  run.lifecycle_owner = true;
+}
+
+function lifecycleBaselineFromRun(
+  run: BenchRun,
+): NonNullable<BenchCoordinatorPayload["lifecycleBaseline"]> | undefined {
+  const gpuMem = finiteNumber(run.vram_baseline_mib);
+  const shared = finiteNumber(run.shared_baseline_mib);
+  const ram = finiteNumber(run.ram_baseline_mib);
+  if (gpuMem === null || ram === null) return undefined;
+  return {
+    gpu_mem_mib: gpuMem,
+    shared_mib: shared ?? -1,
+    ram_avail_mib: ram,
+  };
+}
+
+function markLostCanonicalLifecycle(run: BenchRun): void {
+  if (!run.failure) return;
+  run.failure = {
+    ...run.failure,
+    action: "skip_larger_targets",
+    retryable: false,
+    retry_exhausted: false,
+    evidence:
+      `${run.failure.evidence}; retained llama-server exited, so the canonical `
+      + "ladder repetition cannot be resumed on a different process",
+  };
 }
 
 export async function runBenchCoordinator(
@@ -1243,6 +1502,7 @@ export async function runBenchCoordinator(
         ready: false,
         error: run.error,
         workloadKind: payload.item.workload_kind,
+        canonicalDiagnostic: isCanonicalDiagnosticItem(payload.item),
         attempt: 1,
         maxAttempts: 1,
       });
@@ -1262,6 +1522,7 @@ export async function runBenchCoordinator(
       throwIfCoordinatorAborted(deps.abortSignal);
       if (count > 1) emit(payload.eventFile, `  run ${i + 1}/${count}`);
       let completed = false;
+      const attemptsForRun: BenchRun[] = [];
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         throwIfCoordinatorAborted(deps.abortSignal);
         if (attempt > 1)
@@ -1276,7 +1537,9 @@ export async function runBenchCoordinator(
         );
         throwIfCoordinatorAborted(deps.abortSignal);
         attempts.push(run);
+        attemptsForRun.push(run);
         if (run.ok === true) {
+          inheritLifecycleLoad(run, attemptsForRun);
           runs.push(run);
           completed = true;
           break;
@@ -1298,7 +1561,9 @@ export async function runBenchCoordinator(
           );
           throwIfCoordinatorAborted(deps.abortSignal);
           attempts.push(rescueRun);
+          attemptsForRun.push(rescueRun);
           if (rescueRun.ok === true) {
+            inheritLifecycleLoad(rescueRun, attemptsForRun);
             runs.push(rescueRun);
             completed = true;
             break;
@@ -1338,6 +1603,51 @@ export async function runBenchCoordinator(
             failure: run.failure,
           };
         }
+        const lifecycleServerRef = effectivePayload.lifecycleServerRef;
+        if (
+          run.failure?.retryable
+          && isCanonicalDiagnosticItem(effectivePayload.item)
+          && effectivePayload.sharedServerReady === true
+          && (
+            !lifecycleServerRef?.current
+            || lifecycleServerRef.current.exitCode !== null
+          )
+        ) {
+          markLostCanonicalLifecycle(run);
+          return {
+            ok: false,
+            runs,
+            attempts,
+            result: failureResult(
+              effectivePayload.item,
+              effectivePayload.cfg,
+              run,
+              effectivePayload.session,
+            ),
+            error:
+              typeof run.error === "string"
+                ? run.error
+                : "canonical diagnostic lifecycle was lost",
+            failure: run.failure,
+          };
+        }
+        if (
+          lifecycleServerRef?.ready
+          && lifecycleServerRef.current
+          && lifecycleServerRef.current.exitCode === null
+        ) {
+          effectivePayload = {
+            ...effectivePayload,
+            sharedServer: lifecycleServerRef.current,
+            sharedServerReady: true,
+            lifecycleBaseline:
+              lifecycleBaselineFromRun(run)
+              ?? effectivePayload.lifecycleBaseline,
+            lifecycleModelReadySharedMib:
+              finiteNumber(run.shared_model_ready_mib)
+              ?? effectivePayload.lifecycleModelReadySharedMib,
+          };
+        }
       }
       if (!completed) {
         const lastAttempt = attempts.at(-1) as BenchRun;
@@ -1369,6 +1679,140 @@ export async function runBenchCoordinator(
     result.failure_reason = null;
     return { ok: true, result, runs, attempts };
   } finally {
+    if (!payload.retainServer) stopActiveBenchServers();
+  }
+}
+
+/**
+ * Executes canonical KV cache fill rows with one server lifecycle per repetition.
+ * This is intentionally a narrow API: callers must already have selected
+ * canonical diagnostic rows and keep campaign gating outside this function.
+ */
+export async function runBenchCoordinatorBatch(
+  payloads: readonly BenchCoordinatorPayload[],
+  deps: CoordinatorDeps = {},
+): Promise<BenchCoordinatorBatchOutput> {
+  if (payloads.length === 0) return { outputs: [] };
+  const signature = llamaServerLaunchSignature(payloads[0]);
+  const runConfigId = payloads[0].item.run_config_id;
+  const requestedRuns = Math.max(1, Math.trunc(payloads[0].runs));
+  let previousTarget = 0;
+  if (payloads.some((payload) =>
+    payload.item.workload_kind !== "kv-cache-fill"
+    || payload.item.row_role !== "diagnostic"
+    || Boolean(payload.item.mmproj_path)
+    || payload.item.run_config_id !== runConfigId
+    || Math.max(1, Math.trunc(payload.runs)) !== requestedRuns
+    || llamaServerLaunchSignature(payload) !== signature,
+  )) {
+    throw new Error("shared lifecycle requires non-multimodal canonical kv-cache-fill rows with an identical llama-server launch signature");
+  }
+  for (const payload of payloads) {
+    const target = Math.max(
+      0,
+      Math.trunc(payload.item.workload_target_tokens ?? 0),
+    );
+    if (target <= previousTarget) {
+      throw new Error(
+        "shared lifecycle requires strictly ascending KV cache fill targets",
+      );
+    }
+    previousTarget = target;
+  }
+  const runs = requestedRuns;
+  const outputs: Array<Partial<BenchCoordinatorOutput> & Pick<BenchCoordinatorOutput, "runs" | "attempts">> = payloads.map(() => ({ runs: [], attempts: [] }));
+  const lifecycleBase = `kv-lifecycle-${Date.now().toString(36)}`;
+  let haltedAt: number | null = null;
+  try {
+    for (let repetition = 0; repetition < runs; repetition++) {
+      const targetLimit = haltedAt ?? payloads.length;
+      if (targetLimit === 0) break;
+      const lifecycleServerRef: NonNullable<
+        BenchCoordinatorPayload["lifecycleServerRef"]
+      > = {
+        current: undefined,
+        ready: false,
+      };
+      let lifecycleBaseline:
+        | NonNullable<BenchCoordinatorPayload["lifecycleBaseline"]>
+        | undefined;
+      let lifecycleModelReadySharedMib: number | null | undefined;
+      for (let index = 0; index < targetLimit; index++) {
+        const source = payloads[index];
+        const lifecycleId = `${lifecycleBase}-${repetition + 1}`;
+        const warmup = index === 0
+          ? source.cfg.bench?.warmup
+          : false;
+        const batchPayload: BenchCoordinatorPayload = {
+          ...source,
+          runs: 1,
+          retainServer: true,
+          sharedServer: lifecycleServerRef.current,
+          sharedServerReady: lifecycleServerRef.ready,
+          lifecycleId,
+          lifecycleBaseline,
+          lifecycleModelReadySharedMib,
+          lifecycleServerRef,
+          allowLifecycleRespawn: index === 0,
+          cfg: { ...source.cfg, bench: { ...source.cfg.bench, warmup } },
+        };
+        const out = await runBenchCoordinator(batchPayload, deps);
+        outputs[index].runs.push(...out.runs);
+        outputs[index].attempts?.push(...(out.attempts ?? out.runs));
+        if (index === 0 && out.ok && out.runs[0]) {
+          const baselineRun = out.attempts?.[0] ?? out.runs[0];
+          lifecycleBaseline = lifecycleBaselineFromRun(baselineRun);
+          lifecycleModelReadySharedMib =
+            finiteNumber(out.runs[0].shared_model_ready_mib);
+        }
+        if (!out.ok) {
+          outputs[index].ok = false;
+          outputs[index].error = out.error;
+          outputs[index].failure = out.failure;
+          outputs[index].result = failureResult(source.item, source.cfg, out.attempts?.at(-1) ?? {
+            run_index: repetition,
+            ready: false,
+            ok: false,
+            error: out.error ?? "benchmark run failed",
+          }, source.session);
+          haltedAt = index;
+          // An A failure is returned to campaign policy immediately. Do not
+          // advance to a potentially unsafe higher target. Later repetitions
+          // may still finish the already-proven lower targets.
+          break;
+        }
+      }
+      if (lifecycleServerRef.current) stopChild(lifecycleServerRef.current);
+    }
+  } finally {
     stopActiveBenchServers();
   }
+  return {
+    outputs: outputs.map((out, index) => {
+      if (out.ok === false) return out as BenchCoordinatorOutput;
+      const source = payloads[index];
+      if (haltedAt !== null && (index > haltedAt || out.runs.length < runs)) {
+        return {
+          ok: false,
+          runs: out.runs,
+          attempts: out.attempts,
+          result: failureResult(source.item, source.cfg, {
+            run_index: 0,
+            ready: false,
+            ok: false,
+            error: out.runs.length > 0
+              ? "incomplete: a diagnostic target failed before all repetitions completed"
+              : "not run: a lower diagnostic target failed",
+          }, source.session),
+          error: out.runs.length > 0
+            ? "incomplete: a diagnostic target failed before all repetitions completed"
+            : "not run: a lower diagnostic target failed",
+          failure: null,
+        };
+      }
+      const result = aggregateBenchResult({ item: source.item, cfg: source.cfg, runs: out.runs, session: source.session });
+      result.failure_reason = null;
+      return { ok: true, result, runs: out.runs, attempts: out.attempts };
+    }),
+  };
 }

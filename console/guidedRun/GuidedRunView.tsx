@@ -64,7 +64,6 @@ import {
   LIMITED_PLACEMENT_TARGET_POLICY_VALUES,
   PRIMARY_KV_PROFILE_VALUES,
   RECOMMENDATION_CATEGORY_VALUES,
-  TARGET_WORKLOAD_KIND_VALUES,
   VRAM_WARNING_STEP,
   benchmarkScopeLabel,
   buildAllArgs,
@@ -200,7 +199,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   const targetGeneratedTokens = finiteInteger(cfg?.bench?.n_predict, DEFAULT_GENERATED_TOKENS);
   const initialTargetCustom = session?.targetCustom ?? (
     (session?.targetParallelism ?? 1) !== 1
-      || (session?.targetWorkloadKind ?? "kv-fill") !== "kv-fill"
       || (session?.targetPrimaryKvProfile ?? "f16") !== "f16"
       || (session?.targetTokens !== null
         && session?.targetTokens !== undefined
@@ -225,7 +223,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     : initialRecommendedTargetTokens;
   const [targetContextTokens, setTargetContextTokens] = useState<number | null>(session?.targetContextTokens ?? null);
   const [targetParallelism, setTargetParallelism] = useState<number | null>(session?.targetParallelism ?? 1);
-  const [targetWorkloadKind, setTargetWorkloadKind] = useState<TargetWorkloadKind | null>(session?.targetWorkloadKind ?? "kv-fill");
+  const targetWorkloadKind: TargetWorkloadKind = "kv-cache-fill";
   const [targetTokens, setTargetTokens] = useState<number | null>(initialTargetTokens);
   const [targetTokensProvenance, setTargetTokensProvenance] = useState<string>(
     session?.targetTokensProvenance
@@ -469,7 +467,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
 
   const optimizeTarget: GuidedOptimizeTarget | null = targetContextTokens !== null
     && targetParallelism !== null
-    && targetWorkloadKind !== null
     && targetTokens !== null
     && targetMinimumObservedTokens !== null
     && targetPrimaryKvProfile !== null
@@ -487,12 +484,10 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   const effectiveDownloadRetention: DownloadRetention = targetedScope && fetchCatalog
     ? "keep-all"
     : downloadRetention;
-  const targetEvidenceLabel = targetWorkloadKind === "prefill"
-    ? "required prompt tokens"
-    : "required cached tokens";
+  const targetEvidenceLabel = "minimum fill depth";
   const targetMethodSummary = targetTokens === null || targetMinimumObservedTokens === null
-    ? "kv-fill - parallel 1 - KV f16"
-    : `kv-fill - parallel 1 - KV f16 - confirm >= ${targetMinimumObservedTokens} cached tokens`;
+    ? "KV cache fill - parallel 1 - KV f16"
+    : `KV cache fill - parallel 1 - KV f16 - confirm >= ${targetMinimumObservedTokens} processed tokens`;
   const targetSetupLabel = targetCustom
     ? "Custom"
     : targetTokensProvenance === GUIDED_TARGET_PROVENANCE
@@ -521,7 +516,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       { kind: "targetTokens" as const, label: `validation depth: ${targetTokens ?? "<choose>"} tokens`, indent: 4 },
       ...(targetCustom ? [
         { kind: "targetParallel" as const, label: `parallelism:      ${targetParallelism ?? "<choose>"}`, indent: 4 },
-        { kind: "targetKind" as const, label: `workload:         ${targetWorkloadKind ?? "<choose>"}`, indent: 4 },
         { kind: "targetMinimum" as const, label: `${targetEvidenceLabel}: ${targetMinimumObservedTokens ?? "<choose>"} tokens`, indent: 4 },
         { kind: "targetKv" as const, label: `KV precision:     ${targetPrimaryKvProfile ?? "<choose>"}`, indent: 4 },
       ] : [
@@ -533,7 +527,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     ] : []),
     ...(targetedScope ? [
       { kind: "category" as const, label: "recommendation:  " + recommendationCategoryLabel(recommendationCategory), indent: 2, disabled: scopePolicy.compareModels },
-      { kind: "floor"    as const, label: "eval floor:      " + evalFloorProfileLabel(evalFloorProfile), indent: 2 },
+      { kind: "floor"    as const, label: "generation floor: " + evalFloorProfileLabel(evalFloorProfile), indent: 2 },
       ...(recommendationCategory === "lowest-memory-usable-chat" ? [
         { kind: "contextFloor" as const, label: "context floor:   " + contextFloorSelectionLabel(contextFloorSelection), indent: 2 },
       ] : []),
@@ -615,7 +609,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   };
 
   const buildCampaign = (decision: LlamaDecision | null = llamaDecision): MultiModelCampaignSpec => {
-    if (!optimizeTarget || !evalFloorProfile) throw new Error("Compare models requires a complete target and eval floor.");
+    if (!optimizeTarget || !evalFloorProfile) throw new Error("Compare models requires a complete target and generation floor.");
     const shallow = buildAllArgs({
       decision,
       modelFolder: destination,
@@ -867,7 +861,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
   };
   const startRun = () => {
     if (targetedScope && (!recommendationCategory || !evalFloorProfile)) {
-      setSelectionError("Choose a recommendation category and eval floor before starting.");
+      setSelectionError("Choose a recommendation category and generation floor before starting.");
       return;
     }
     if (scopePolicy.compareModels && recommendationCategory !== "best-balanced-model") {
@@ -1083,7 +1077,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
         );
         setTargetCustom(patch.targetCustom);
         if (patch.targetParallelism !== undefined) setTargetParallelism(patch.targetParallelism);
-        if (patch.targetWorkloadKind !== undefined) setTargetWorkloadKind(patch.targetWorkloadKind);
         if (patch.targetPrimaryKvProfile !== undefined) setTargetPrimaryKvProfile(patch.targetPrimaryKvProfile);
         if (patch.targetTokens !== undefined) setTargetTokens(patch.targetTokens);
         if (patch.targetTokensProvenance !== undefined) setTargetTokensProvenance(patch.targetTokensProvenance);
@@ -1099,15 +1092,6 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
       case "targetParallel": openTargetNumberInput("parallelism"); break;
       case "targetTokens": openTargetNumberInput("targetTokens"); break;
       case "targetMinimum": openTargetNumberInput("minimumObservedTokens"); break;
-      case "targetKind": {
-        const nextKind = targetWorkloadKind
-          ? next(TARGET_WORKLOAD_KIND_VALUES, targetWorkloadKind)
-          : TARGET_WORKLOAD_KIND_VALUES[0];
-        setTargetWorkloadKind(nextKind);
-        setSelectionError(null);
-        onSessionChange?.({ targetWorkloadKind: nextKind });
-        break;
-      }
       case "targetKv": {
         const nextKv = targetPrimaryKvProfile
           ? next(PRIMARY_KV_PROFILE_VALUES, targetPrimaryKvProfile)
@@ -1331,8 +1315,7 @@ export function GuidedRunView({ onRun, onCampaign, onCancel, session, onSessionC
     const label = phase.field === "contextTokens" ? "context capacity tokens"
       : phase.field === "parallelism" ? "parallelism"
         : phase.field === "targetTokens" ? "validation depth tokens"
-          : targetWorkloadKind === "prefill" ? "minimum prompt evidence tokens"
-            : "minimum cached evidence tokens";
+          : "minimum KV cache fill depth tokens";
     return (
       <TargetNumberInputView
         label={label}

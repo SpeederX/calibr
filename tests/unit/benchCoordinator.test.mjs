@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { integrateGpuEnergyWh, runBenchCoordinator } from "../../dist/engine/bench/benchCoordinator.js";
+import { createProductionStreamConsumer, integrateGpuEnergyWh, runBenchCoordinator, runBenchCoordinatorBatch } from "../../dist/engine/bench/benchCoordinator.js";
 
 function child() {
   const proc = new EventEmitter();
@@ -70,6 +70,28 @@ test("integrateGpuEnergyWh extends final sampled power to the run end", () => {
     { elapsed_ms: 1_000, gpu_power_w: 50 },
   ], 2_000);
   assert.equal(wh, 100 / 3600);
+});
+
+test("resident-context SSE frames stay in their advisory timeline phase", () => {
+  const state = {
+    inferencePhase: "resident_context_response",
+    previousServerN: null,
+    previousServerMs: null,
+  };
+  const consume = createProductionStreamConsumer({
+    state,
+    minimalPolling: true,
+    appendTelemetry: () => {},
+  });
+  consume({ at_ms: 1, index: 0, kind: "stream_open" });
+  consume({
+    at_ms: 2,
+    index: 1,
+    kind: "prompt_progress",
+    prompt_progress: { total: 1024, processed: 8 },
+  });
+  consume({ at_ms: 3, index: 2, kind: "answer", text: "ok" });
+  assert.equal(state.inferencePhase, "resident_context_response");
 });
 
 test("runBenchCoordinator rejects a cancelled campaign before starting work", async () => {
@@ -140,7 +162,7 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
       collectSample: async () => metricSample(),
       runHttp: async (_payload, hooks) => {
         httpCalls++;
-        hooks.onPhase?.("latency_prompt");
+        hooks.onPhase?.("kv_cache_fill");
         hooks.onStreamEvent?.({ at_ms: 10, index: 1, kind: "reasoning", timings: { predicted_n: 1, predicted_ms: 10 } });
         hooks.onStreamEvent?.({ at_ms: 30, index: 2, kind: "answer", timings: { predicted_n: 2, predicted_ms: 30 }, delivery_gap_ms: 20 });
         return {
@@ -170,8 +192,8 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
     assert.equal(httpCalls, 2);
     const tokenPoints = out.runs[0].telemetry.filter(point => point.event_index != null);
     assert.equal(tokenPoints.length, 2);
-    assert.equal(tokenPoints[0].phase, "latency_reasoning");
-    assert.equal(tokenPoints[1].phase, "latency_answer");
+    assert.equal(tokenPoints[0].phase, "generation_reasoning");
+    assert.equal(tokenPoints[1].phase, "generation_answer");
     assert.equal(tokenPoints[1].event_index, 2);
     assert.equal(tokenPoints[1].server_tps, 50);
     assert.equal(tokenPoints[1].delivery_gap_ms, 20);
@@ -197,6 +219,563 @@ test("runBenchCoordinator repeats runs and aggregates in one process", async () 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("canonical kv-cache-fill batch reuses one server per repetition and erases each target", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-kv-batch-"));
+  let spawns = 0;
+  let warmups = 0;
+  let erases = 0;
+  try {
+    const rows = [1024, 2048, 4096, 8192, 16384].map((target) => ({
+      item: { id: `kv-${target}`, model: "X", model_path: "x.gguf", extra_args: "--ctx-size 32768", workload_kind: "kv-cache-fill", workload_target_tokens: target, row_role: "diagnostic" },
+      cfg: { llama_server_exe: "llama-server", bench: { prompt: "hi", n_predict: 8, port: 18080, wait_sec_ready: 1, warmup: true } },
+      runs: 3,
+      eventFile: join(root, "events.log"), appendEvents: true, logFile: join(root, `kv-${target}.log`),
+    }));
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => { spawns++; return child(); },
+      waitReady: async () => ({ ready: true, loadMs: 1, reason: "ready" }),
+      collectSample: async () => metricSample(),
+      runHttp: async (payload, deps) => {
+        if (payload.warmup) warmups++;
+        if (payload.eraseBeforeMeasured !== false) erases++;
+        deps.onPhase?.("kv_cache_fill");
+        return { ok: true, status: 200, total_request_ms: 10, timings: { prompt_n: payload.workloadTargetTokens, prompt_per_second: 100, prompt_ms: 10, predicted_n: 8, predicted_per_second: 40, predicted_ms: 10 } };
+      },
+      sleep: async () => {},
+    });
+    assert.equal(spawns, 3);
+    assert.equal(warmups, 3);
+    assert.equal(erases, 15);
+    assert.equal(out.outputs.length, 5);
+    assert.ok(out.outputs.every((row) => row.ok && row.result.run_count === 3));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("first canonical target retries a transport failure on the retained server", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-kv-retry-"));
+  let spawns = 0;
+  let readyChecks = 0;
+  let httpCalls = 0;
+  const warmups = [];
+  try {
+    const rows = [1024, 2048].map((target) => ({
+      item: {
+        id: `kv-${target}`,
+        run_config_id: "shared",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 4096",
+        workload_kind: "kv-cache-fill",
+        workload_target_tokens: target,
+        row_role: "diagnostic",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        bench: {
+          prompt: "hi",
+          n_predict: 8,
+          port: 18080,
+          wait_sec_ready: 1,
+          warmup: true,
+        },
+      },
+      runs: 1,
+      eventFile: join(root, "events.log"),
+      appendEvents: true,
+      logFile: join(root, `kv-${target}.log`),
+    }));
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => {
+        spawns++;
+        return child();
+      },
+      waitReady: async () => {
+        readyChecks++;
+        return { ready: true, loadMs: 7, reason: "ready" };
+      },
+      collectSample: async () => spawns === 0
+        ? metricSample({
+            gpu_mem_mib: 100,
+            process_vram_mib: 0,
+            shared_mib: 50,
+            ram_avail_mib: 20000,
+          })
+        : metricSample({
+            gpu_mem_mib: 5000,
+            process_vram_mib: 4000,
+            shared_mib: 550,
+            ram_avail_mib: 14000,
+          }),
+      runHttp: async (payload) => {
+        httpCalls++;
+        warmups.push(payload.warmup);
+        if (httpCalls === 1) {
+          return {
+            ok: false,
+            status: 500,
+            total_request_ms: 10,
+            timings: null,
+            error: "fetch failed: ECONNRESET",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 10,
+          timings: {
+            prompt_n: payload.workloadTargetTokens,
+            prompt_per_second: 100,
+            prompt_ms: 10,
+            predicted_n: 8,
+            predicted_per_second: 40,
+            predicted_ms: 10,
+          },
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(spawns, 1);
+    assert.equal(readyChecks, 1);
+    assert.equal(httpCalls, 3);
+    assert.deepEqual(warmups, [true, false, false]);
+    assert.equal(out.outputs[0].ok, true);
+    assert.equal(out.outputs[0].attempts.length, 2);
+    assert.equal(out.outputs[0].attempts[0].failure?.cause, "transport_error");
+    assert.equal(out.outputs[0].runs[0].load_ms, 7);
+    assert.equal(out.outputs[0].runs[0].lifecycle_owner, true);
+    assert.equal(out.outputs[0].result.vram_baseline_mib, 100);
+    assert.equal(out.outputs[0].result.ram_baseline_mib, 20000);
+    assert.equal(out.outputs[0].result.ram_used_peak_mib, 6000);
+    assert.equal(out.outputs[1].ok, true);
+    assert.equal(out.outputs[1].runs[0].load_ms, null);
+    assert.equal(out.outputs[1].result.vram_baseline_mib, 100);
+    assert.equal(out.outputs[1].result.ram_baseline_mib, 20000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a dead retained server fails closed instead of respawning midway through a canonical ladder", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-kv-dead-lifecycle-"));
+  let spawns = 0;
+  let httpCalls = 0;
+  let server;
+  const warmups = [];
+  try {
+    const rows = [1024, 2048, 4096].map((target) => ({
+      item: {
+        id: `kv-${target}`,
+        run_config_id: "shared",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 8192",
+        workload_kind: "kv-cache-fill",
+        workload_target_tokens: target,
+        row_role: "diagnostic",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        bench: {
+          prompt: "hi",
+          n_predict: 8,
+          port: 18080,
+          wait_sec_ready: 1,
+          warmup: true,
+        },
+      },
+      runs: 1,
+      eventFile: join(root, "events.log"),
+      appendEvents: true,
+      logFile: join(root, `kv-${target}.log`),
+    }));
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => {
+        spawns++;
+        server = child();
+        return server;
+      },
+      waitReady: async () => ({ ready: true, loadMs: 7, reason: "ready" }),
+      collectSample: async () => metricSample(),
+      runHttp: async (payload) => {
+        httpCalls++;
+        warmups.push(payload.warmup);
+        if (payload.workloadTargetTokens === 2048) {
+          server.exitCode = 1;
+          server.emit("exit", 1);
+          return {
+            ok: false,
+            status: 500,
+            total_request_ms: 10,
+            timings: null,
+            error: "fetch failed: ECONNRESET",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 10,
+          timings: {
+            prompt_n: payload.workloadTargetTokens,
+            prompt_per_second: 100,
+            prompt_ms: 10,
+            predicted_n: 8,
+            predicted_per_second: 40,
+            predicted_ms: 10,
+          },
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(spawns, 1);
+    assert.equal(httpCalls, 2);
+    assert.deepEqual(warmups, [true, false]);
+    assert.equal(out.outputs[0].ok, true);
+    assert.equal(out.outputs[1].ok, false);
+    assert.equal(out.outputs[1].attempts.length, 1);
+    assert.equal(out.outputs[1].failure?.cause, "transport_error");
+    assert.equal(out.outputs[1].failure?.action, "skip_larger_targets");
+    assert.equal(out.outputs[1].failure?.retryable, false);
+    assert.match(out.outputs[1].failure?.evidence ?? "", /cannot be resumed/);
+    assert.equal(out.outputs[2].ok, false);
+    assert.match(out.outputs[2].error ?? "", /not run: a lower diagnostic target failed/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a retained server that exits between retries cannot trigger a TOCTOU respawn", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-kv-retry-race-"));
+  let spawns = 0;
+  let httpCalls = 0;
+  let server;
+  let samplesUntilExit = null;
+  const warmups = [];
+  try {
+    const rows = [1024, 2048, 4096].map((target) => ({
+      item: {
+        id: `kv-${target}`,
+        run_config_id: "shared",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 8192",
+        workload_kind: "kv-cache-fill",
+        workload_target_tokens: target,
+        row_role: "diagnostic",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        bench: {
+          prompt: "hi",
+          n_predict: 8,
+          port: 18080,
+          wait_sec_ready: 1,
+          warmup: true,
+        },
+      },
+      runs: 1,
+      minimalPolling: true,
+      eventFile: join(root, "events.log"),
+      appendEvents: true,
+      logFile: join(root, `kv-${target}.log`),
+    }));
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => {
+        spawns++;
+        server = child();
+        return server;
+      },
+      waitReady: async () => ({ ready: true, loadMs: 7, reason: "ready" }),
+      collectSample: async () => {
+        if (samplesUntilExit !== null) {
+          samplesUntilExit--;
+          if (samplesUntilExit === 0) {
+            server.exitCode = 1;
+            server.emit("exit", 1);
+            samplesUntilExit = null;
+          }
+        }
+        return metricSample();
+      },
+      runHttp: async (payload) => {
+        httpCalls++;
+        warmups.push(payload.warmup);
+        if (payload.workloadTargetTokens === 2048) {
+          // One final sample still belongs to this attempt. Exit on the next
+          // attempt's initial baseline sample, after the retry was authorized.
+          samplesUntilExit = 2;
+          return {
+            ok: false,
+            status: 500,
+            total_request_ms: 10,
+            timings: null,
+            error: "fetch failed: ECONNRESET",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 10,
+          timings: {
+            prompt_n: payload.workloadTargetTokens,
+            prompt_per_second: 100,
+            prompt_ms: 10,
+            predicted_n: 8,
+            predicted_per_second: 40,
+            predicted_ms: 10,
+          },
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(spawns, 1);
+    assert.equal(httpCalls, 2);
+    assert.deepEqual(warmups, [true, false]);
+    assert.equal(out.outputs[0].ok, true);
+    assert.equal(out.outputs[1].ok, false);
+    assert.equal(out.outputs[1].attempts.length, 2);
+    assert.equal(out.outputs[1].failure?.action, "skip_larger_targets");
+    assert.equal(out.outputs[1].failure?.retryable, false);
+    assert.match(out.outputs[1].failure?.evidence ?? "", /cannot be resumed/);
+    assert.equal(out.outputs[2].ok, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reused KV cache fill rows preserve the lifecycle pre-load resource baseline", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-kv-baseline-"));
+  let spawns = 0;
+  try {
+    const rows = [1024, 2048].map((target) => ({
+      item: {
+        id: `kv-${target}`,
+        run_config_id: "shared",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 4096",
+        workload_kind: "kv-cache-fill",
+        workload_target_tokens: target,
+        row_role: "diagnostic",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        hardware: { vram_total_mib: 8192 },
+        bench: {
+          prompt: "hi",
+          n_predict: 8,
+          port: 18080,
+          wait_sec_ready: 1,
+          warmup: true,
+        },
+      },
+      runs: 1,
+      eventFile: join(root, "events.log"),
+      appendEvents: true,
+      logFile: join(root, `kv-${target}.log`),
+    }));
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => {
+        spawns++;
+        return child();
+      },
+      waitReady: async () => ({ ready: true, loadMs: 1, reason: "ready" }),
+      collectSample: async () => spawns === 0
+        ? metricSample({
+            gpu_mem_mib: 100,
+            process_vram_mib: 0,
+            shared_mib: 50,
+            ram_avail_mib: 20000,
+          })
+        : metricSample({
+            gpu_mem_mib: 5000,
+            process_vram_mib: 4000,
+            shared_mib: 550,
+            ram_avail_mib: 14000,
+          }),
+      runHttp: async (payload, deps) => {
+        deps.onPhase?.("kv_cache_fill");
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 10,
+          timings: {
+            prompt_n: payload.workloadTargetTokens,
+            prompt_per_second: 100,
+            prompt_ms: 10,
+            predicted_n: 8,
+            predicted_per_second: 40,
+            predicted_ms: 10,
+          },
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(spawns, 1);
+    for (const output of out.outputs) {
+      assert.equal(output.ok, true);
+      assert.equal(output.result.vram_baseline_mib, 100);
+      assert.equal(output.result.shared_baseline_mib, 50);
+      assert.equal(output.result.shared_model_ready_mib, 550);
+      assert.equal(output.result.shared_peak_mib, 500);
+      assert.equal(output.result.ram_used_peak_mib, 6000);
+    }
+    assert.equal(out.outputs[0].result.load_ms, 1);
+    assert.equal(out.outputs[1].result.load_ms, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reused KV cache fill rows preserve GPU and RAM baselines when WDDM shared memory is unavailable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-kv-baseline-no-shared-"));
+  let spawns = 0;
+  try {
+    const rows = [1024, 2048].map((target) => ({
+      item: {
+        id: `kv-${target}`,
+        run_config_id: "shared",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 4096",
+        workload_kind: "kv-cache-fill",
+        workload_target_tokens: target,
+        row_role: "diagnostic",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        hardware: { vram_total_mib: 8192 },
+        bench: {
+          prompt: "hi",
+          n_predict: 8,
+          port: 18080,
+          wait_sec_ready: 1,
+          warmup: true,
+        },
+      },
+      runs: 1,
+      eventFile: join(root, "events.log"),
+      appendEvents: true,
+      logFile: join(root, `kv-${target}.log`),
+    }));
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => {
+        spawns++;
+        return child();
+      },
+      waitReady: async () => ({ ready: true, loadMs: 1, reason: "ready" }),
+      collectSample: async () => spawns === 0
+        ? metricSample({
+            gpu_mem_mib: 100,
+            process_vram_mib: 0,
+            shared_mib: -1,
+            ram_avail_mib: 20000,
+          })
+        : metricSample({
+            gpu_mem_mib: 5000,
+            process_vram_mib: 4000,
+            shared_mib: -1,
+            ram_avail_mib: 14000,
+          }),
+      runHttp: async (payload) => ({
+        ok: true,
+        status: 200,
+        total_request_ms: 10,
+        timings: {
+          prompt_n: payload.workloadTargetTokens,
+          prompt_per_second: 100,
+          prompt_ms: 10,
+          predicted_n: 8,
+          predicted_per_second: 40,
+          predicted_ms: 10,
+        },
+      }),
+      sleep: async () => {},
+    });
+
+    assert.equal(spawns, 1);
+    for (const output of out.outputs) {
+      assert.equal(output.ok, true);
+      assert.equal(output.result.vram_baseline_mib, 100);
+      assert.equal(output.result.ram_baseline_mib, 20000);
+      assert.equal(output.result.ram_used_peak_mib, 6000);
+      assert.equal(output.result.shared_baseline_mib, null);
+      assert.equal(output.result.shared_model_ready_mib, null);
+      assert.equal(output.result.shared_peak_mib, null);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a higher-target batch failure still completes lower targets in later repetitions", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-kv-batch-fail-"));
+  let spawns = 0;
+  const callsByTarget = new Map();
+  try {
+    const rows = [1024, 2048, 4096, 8192].map((target) => ({
+      item: { id: `kv-${target}`, run_config_id: "shared", model: "X", model_path: "x.gguf", extra_args: "--ctx-size 16384", workload_kind: "kv-cache-fill", workload_target_tokens: target, row_role: "diagnostic", sweep: "context" },
+      cfg: { llama_server_exe: "llama-server", bench: { prompt: "hi", n_predict: 8, port: 18080, wait_sec_ready: 1, warmup: true } },
+      runs: 3,
+      eventFile: join(root, "events.log"), appendEvents: true, logFile: join(root, `kv-${target}.log`),
+    }));
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => { spawns++; return child(); },
+      waitReady: async () => ({ ready: true, loadMs: 1, reason: "ready" }),
+      collectSample: async () => metricSample(),
+      runHttp: async (payload) => {
+        const target = payload.workloadTargetTokens;
+        const count = (callsByTarget.get(target) ?? 0) + 1;
+        callsByTarget.set(target, count);
+        if (target === 4096 && count === 2) {
+          return {
+            ok: false,
+            status: 500,
+            total_request_ms: 10,
+            timings: null,
+            error: "failed to allocate buffer for kv cache: out of memory",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 10,
+          timings: { prompt_n: target, prompt_per_second: 100, prompt_ms: 10, predicted_n: 8, predicted_per_second: 40, predicted_ms: 10 },
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(spawns, 3);
+    assert.equal(out.outputs[0].ok, true);
+    assert.equal(out.outputs[0].result.run_count, 3);
+    assert.equal(out.outputs[1].ok, true);
+    assert.equal(out.outputs[1].result.run_count, 3);
+    assert.equal(out.outputs[2].ok, false);
+    assert.equal(out.outputs[2].failure?.cause, "cuda_kv_cache_oom");
+    assert.equal(out.outputs[3].ok, false);
+    assert.match(out.outputs[3].error ?? "", /incomplete: a diagnostic target failed/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("canonical kv batch rejects mismatched launch signatures", async () => {
+  const base = { cfg: { llama_server_exe: "llama-server", bench: { port: 18080 } }, runs: 1, eventFile: "events", logFile: "log" };
+  await assert.rejects(() => runBenchCoordinatorBatch([
+    { ...base, item: { id: "a", model_path: "a.gguf", workload_kind: "kv-cache-fill", workload_target_tokens: 10, row_role: "diagnostic" } },
+    { ...base, item: { id: "b", model_path: "b.gguf", workload_kind: "kv-cache-fill", workload_target_tokens: 20, row_role: "diagnostic" } },
+  ]), /identical llama-server launch signature/);
 });
 
 test("runBenchCoordinator preserves a genuinely observed zero shared delta", async () => {

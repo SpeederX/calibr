@@ -36,7 +36,20 @@ test("Report V2 Layer 2 rows follow linked candidate evidence across sessions", 
   const workload = {
     id:"fill-a",
     run_config_id:"config-a",
-    workload_id:"kv-fill:32000",
+    workload_id:"kv-cache-fill:32000",
+    workload_kind:"kv-cache-fill",
+    workload_target_tokens:32000,
+    prompt_n:32000,
+    prompt_ms:1600,
+    prompt_tps:20000,
+    eval_n:128,
+    eval_ms:640,
+    eval_tps:200,
+    resident_context_response:{
+      ok:true,
+      output_tokens:8,
+      response_latency_ms:175,
+    },
     ...session("deep-a", "2026-07-15T10:00:00.000Z"),
   };
   const unrelated = {
@@ -52,7 +65,7 @@ test("Report V2 Layer 2 rows follow linked candidate evidence across sessions", 
       modelFrontiers:[{
         localDecision:{
           candidates:[{
-            candidate:{ baseline, workloads:{ "kv-fill:32000":workload } },
+            candidate:{ baseline, workloads:{ "kv-cache-fill:32000":workload } },
             workloads:[{ result:workload }],
           }],
         },

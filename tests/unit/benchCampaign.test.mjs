@@ -228,3 +228,54 @@ test("campaign cancellation preserves completed accounting and schedules no late
   assert.equal(existsSync(join(payload.runsDir, "a.json")), true);
   assert.equal(existsSync(join(payload.runsDir, "b.json")), false);
 });
+
+test("consecutive canonical diagnostics use one batch and persist each row", async (t) => {
+  const diagnostics = [1024, 2048, 4096].map((target) => row(`kv-${target}`, {
+    run_config_id: "shared", workload_kind: "kv-cache-fill", workload_id: `kv-cache-fill:${target}`,
+    workload_target_tokens: target, row_role: "diagnostic", sweep: "context",
+  }));
+  const { root, payload } = fixture(diagnostics); t.after(() => rmSync(root, { recursive: true, force: true }));
+  let batches = 0;
+  const out = await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinator: async () => { throw new Error("canonical rows should batch"); },
+    coordinatorBatch: async (rows) => {
+      batches++;
+      assert.equal(rows.length, 3);
+      return { outputs: rows.map(({ item }) => ({ ok: true, runs: [{ ok: true }], attempts: [], result: { ok: true, id: item.id, eval_tps: 10, runs: [{}] } })) };
+    },
+  });
+  assert.equal(batches, 1);
+  assert.equal(out.counts.ok, 3);
+  assert.deepEqual(out.outcomes.map((entry) => entry.item.id), ["kv-1024", "kv-2048", "kv-4096"]);
+  assert.deepEqual(readdirSync(payload.runsDir).sort(), ["kv-1024.json", "kv-2048.json", "kv-4096.json"]);
+});
+
+test("different launch signatures and conditional diagnostics never join a batch", async (t) => {
+  const first = row("kv-a", { run_config_id: "shared", workload_kind: "kv-cache-fill", workload_target_tokens: 1024, row_role: "diagnostic", sweep: "context" });
+  const different = row("kv-b", { run_config_id: "shared", workload_kind: "kv-cache-fill", workload_target_tokens: 2048, row_role: "diagnostic", sweep: "context", extra_args: "--ctx-size 16384" });
+  const { root, payload } = fixture([first, different]); t.after(() => rmSync(root, { recursive: true, force: true }));
+  let singles = 0; let batches = 0;
+  await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinator: async ({ item }) => { singles++; return { ok: true, runs: [], result: { ok: true, id: item.id, eval_tps: 10 } }; },
+    coordinatorBatch: async () => { batches++; throw new Error("must not batch"); },
+  });
+  assert.equal(batches, 0); assert.equal(singles, 2);
+});
+
+test("a batched diagnostic failure is recorded and higher targets are skipped", async (t) => {
+  const diagnostics = [1024, 2048, 4096].map((target) => row(`fail-${target}`, {
+    run_config_id: "shared", workload_kind: "kv-cache-fill", workload_target_tokens: target,
+    row_role: "diagnostic", sweep: "context",
+  }));
+  const { root, payload } = fixture(diagnostics); t.after(() => rmSync(root, { recursive: true, force: true }));
+  const out = await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinatorBatch: async (rows) => ({ outputs: rows.map(({ item }, index) => index === 0
+      ? { ok: false, runs: [], attempts: [], failure: { cause: "cuda_kv_cache_oom", action: "skip_larger_targets", evidence: "oom" }, result: { ok: false, id: item.id, failure: { cause: "cuda_kv_cache_oom", action: "skip_larger_targets", evidence: "oom" } } }
+      : { ok: false, runs: [], attempts: [], result: { ok: false, id: item.id } }) }),
+  });
+  assert.equal(out.counts.fail, 1); assert.equal(out.counts.skip, 2);
+  assert.deepEqual(out.outcomes.map((entry) => entry.status), ["run", "skip", "skip"]);
+});

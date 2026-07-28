@@ -35,7 +35,8 @@ export interface OptimizeInventoryEntry {
 }
 
 export interface OptimizeModelInventory {
-  schema_version: 2;
+  /** v2 is legacy prefill + kv-fill coverage; v3 is canonical KV cache fill. */
+  schema_version: 2 | 3;
   benchmark_scope: "optimize-model";
   bench_session_id: string;
   bench_session_started_at: string;
@@ -90,7 +91,7 @@ function integer(value: unknown): number { return typeof value === "number" && N
 function nonEmpty(value: unknown): string | null { return typeof value === "string" && value.trim() ? value.trim() : null; }
 
 function targetWorkloadId(item: BenchItem): string {
-  return `${text(item.target_workload_kind)}:${integer(item.target_tokens)}`;
+  return `kv-cache-fill:${integer(item.target_tokens)}`;
 }
 
 function persistSummary(inventory: OptimizeModelInventory): void {
@@ -146,11 +147,10 @@ export async function initializeOptimizeModelInventory(
   if (rows.some((row) => optimizeModelTargetFingerprint(row, options.recommendationCategory, options.evalFloorProfile) !== fingerprint)) {
     throw new OptimizeInventoryError("optimize-model plan rows do not share one canonical target policy");
   }
+  if (rows.some((row) => row.target_workload_kind !== "kv-cache-fill")) {
+    throw new OptimizeInventoryError("optimize-model plan rows must use the canonical kv-cache-fill target");
+  }
   const rankingTargetId = targetWorkloadId(rows[0]!);
-  const requiredTargetIds = [
-    `prefill:${integer(rows[0]!.target_tokens)}`,
-    `kv-fill:${integer(rows[0]!.target_tokens)}`,
-  ];
   const byRunConfig = new Map<string, BenchItem[]>();
   for (const row of rows) {
     const key = text(row.run_config_id);
@@ -160,9 +160,9 @@ export async function initializeOptimizeModelInventory(
   }
   for (const [runConfigId, group] of byRunConfig) {
     const workloadIds = new Set(group.map((row) => text(row.workload_id)));
-    if (group.length !== 3 || workloadIds.size !== 3 || !workloadIds.has("baseline")
-      || requiredTargetIds.some((workloadId) => !workloadIds.has(workloadId))) {
-      throw new OptimizeInventoryError(`optimize-model placement '${runConfigId}' must contain exactly one baseline, prefill target, and KV-fill target workload`);
+    if (group.length !== 2 || workloadIds.size !== 2 || !workloadIds.has("baseline")
+      || !workloadIds.has(rankingTargetId)) {
+      throw new OptimizeInventoryError(`optimize-model placement '${runConfigId}' must contain exactly one baseline and one KV cache fill target workload`);
     }
   }
   const resolvedFloor = resolveContextFloor(options.config, options.contextFloorPreset, options.contextFloorTokens ?? null);
@@ -178,21 +178,21 @@ export async function initializeOptimizeModelInventory(
     contextProvenance: text(first.target_context_provenance),
     parallelism: integer(first.target_parallelism),
     parallelismProvenance: text(first.target_parallelism_provenance),
-    requiredWorkloads: (["prefill", "kv-fill"] as const).map((kind) => ({
-      id: `${kind}:${integer(first.target_tokens)}`,
-      kind,
+    requiredWorkloads: [{
+      id: rankingTargetId,
+      kind: "kv-cache-fill",
       targetTokens: integer(first.target_tokens),
       provenance: text(first.target_tokens_provenance),
       minimumObservedTokens: integer(first.target_minimum_observed_tokens),
       minimumObservedTokensProvenance: text(first.target_minimum_observed_tokens_provenance),
-    })),
+    }],
     rankingWorkloadId: rankingTargetId,
     resourceConstraints: [],
     contextFloorTokens: resolvedFloor?.tokens ?? null,
     contextFloorProvenance: resolvedFloor?.provenance ?? null,
   };
   const inventory: OptimizeModelInventory = {
-    schema_version: 2,
+    schema_version: 3,
     benchmark_scope: "optimize-model",
     bench_session_id: options.benchSessionId,
     bench_session_started_at: options.benchSessionStartedAt,
@@ -225,6 +225,11 @@ export async function setOptimizeModelInventoryStatus(
   reason = "",
 ): Promise<OptimizeModelInventory> {
   const inventory = await readOptimizeModelInventory(inventoryPath);
+  if (inventory.schema_version !== 3) {
+    throw new OptimizeInventoryError(
+      "legacy optimize-model inventory is read-only and cannot be resumed",
+    );
+  }
   const matches = inventory.entries.filter((entry) => entry.id === id);
   if (matches.length !== 1) throw new OptimizeInventoryError(`optimize-model inventory entry '${id}' is missing or duplicated`);
   matches[0]!.status = status;
@@ -247,10 +252,15 @@ export async function readOptimizeModelInventory(inventoryPath: string): Promise
   return migrated.inventory;
 }
 
-/** One-time, write-back migration from state-relative v1 result paths. */
+/**
+ * Preserve historical v2 semantics as-is. The only write-back migration is
+ * the established v1 path fix; old inventories are never relabelled as v3.
+ */
 export function migrateOptimizeModelInventory(value: Record<string, unknown>): { inventory: OptimizeModelInventory; changed: boolean } {
   const version = value.schema_version;
-  if (version === 2) return { inventory: value as unknown as OptimizeModelInventory, changed: false };
+  if (version === 2 || version === 3) {
+    return { inventory: value as unknown as OptimizeModelInventory, changed: false };
+  }
   if (version !== 1 || !Array.isArray(value.entries)) throw new OptimizeInventoryError("optimize-model inventory has an unsupported schema version");
   const entries = value.entries.map((entry) => {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new OptimizeInventoryError("optimize-model inventory entry is malformed");
@@ -287,6 +297,11 @@ export async function getOptimizeModelGuidedWinnerPolicyInput(
   expectedBenchSessionId: string,
 ): Promise<GuidedWinnerPolicyInput> {
   const inventory = await readOptimizeModelInventory(inventoryPath);
+  if (inventory.schema_version !== 3) {
+    throw new OptimizeInventoryError(
+      "legacy optimize-model inventory is read-only and cannot authorize a current winner",
+    );
+  }
   if (!expectedBenchSessionId || inventory.bench_session_id !== expectedBenchSessionId) {
     throw new OptimizeInventoryError("optimize-model inventory does not match the active benchmark session");
   }

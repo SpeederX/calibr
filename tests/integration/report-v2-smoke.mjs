@@ -26,25 +26,25 @@ const candidate = (index, axes, betterOn, worseOn) => ({
   candidate:{
     runConfigId:rows[index].id, model:rows[index].model,
     capabilityTotalParams:26_000_000_000, capabilitySource:"gguf-tensor-shapes",
-    baseline:rows[index], workloads:{ "kv-fill:131072":rows[index] },
-    inventoryStatusByWorkload:{ "kv-fill:131072":"observed" },
+    baseline:rows[index], workloads:{ "kv-cache-fill:131072":rows[index] },
+    inventoryStatusByWorkload:{ "kv-cache-fill:131072":"observed" },
   },
   eligible:true, baselineStatus:"observed", rankingEvalTps:axes.targetEvalTps,
-  workloads:[{ definition:{ id:"kv-fill:131072", kind:"kv-fill", targetTokens:131072 }, status:"observed", result:rows[index] }],
+  workloads:[{ definition:{ id:"kv-cache-fill:131072", kind:"kv-cache-fill", targetTokens:131072 }, status:"observed", result:rows[index] }],
   balancedAxes:axes,
   tradeoffs:[{ againstRunConfigId:rows[1 - index].id, betterOn, worseOn, equalOn:["sharedClass"] }],
   dominatedByRunConfigIds:[],
 });
 const alternatives = [
-  candidate(0, { targetEvalTps:12.4, targetPreparationMs:9100, targetPreparationSource:"kv_fill_ms", attributableVramMib:7100, ramUsedPeakMib:5300, sharedPeakMib:120, sharedClass:"below-material-shared" }, ["targetEvalTps","ramUsedPeakMib"], ["targetPreparationMs","attributableVramMib"]),
-  candidate(1, { targetEvalTps:12.1, targetPreparationMs:8700, targetPreparationSource:"kv_fill_ms", attributableVramMib:6700, ramUsedPeakMib:5800, sharedPeakMib:118, sharedClass:"below-material-shared" }, ["targetPreparationMs","attributableVramMib"], ["targetEvalTps","ramUsedPeakMib"]),
+  candidate(0, { targetEvalTps:12.4, targetPreparationMs:9100, targetPreparationSource:"prompt_ms", attributableVramMib:7100, ramUsedPeakMib:5300, sharedPeakMib:120, sharedClass:"below-material-shared" }, ["targetEvalTps","ramUsedPeakMib"], ["targetPreparationMs","attributableVramMib"]),
+  candidate(1, { targetEvalTps:12.1, targetPreparationMs:8700, targetPreparationSource:"prompt_ms", attributableVramMib:6700, ramUsedPeakMib:5800, sharedPeakMib:118, sharedClass:"below-material-shared" }, ["targetPreparationMs","attributableVramMib"], ["targetEvalTps","ramUsedPeakMib"]),
 ];
 const policy = {
   status:"no-winner", reason:"ambiguous_balanced_tradeoff", category:"best-balanced-config", session,
   constraints:{
     evalFloorTps:7, evalFloorProfile:"chat", contextTokens:131072, parallelism:1,
-    requiredWorkloads:[{ id:"kv-fill:131072", kind:"kv-fill", targetTokens:131072 }],
-    rankingWorkloadId:"kv-fill:131072",
+    requiredWorkloads:[{ id:"kv-cache-fill:131072", kind:"kv-cache-fill", targetTokens:131072 }],
+    rankingWorkloadId:"kv-cache-fill:131072",
   },
   candidates:alternatives, balancedFrontier:alternatives, winner:null,
 };
@@ -70,11 +70,11 @@ const decisionHtml = elements.get("decision-content").innerHTML;
 const coverageHtml = elements.get("coverage-content").innerHTML;
 const comparisonHtml = elements.get("comparison-content").innerHTML;
 assert.match(decisionHtml, /Faster generation \+ Lower RAM/i);
-assert.match(decisionHtml, /Lower VRAM \+ Faster context preparation/i);
+assert.match(decisionHtml, /Lower VRAM \+ Faster KV cache fill/i);
 assert.match(decisionHtml, /Shared system total: before server 50 MiB; model ready 140 MiB; whole-run peak 180 MiB; request peak 170 MiB/i);
 assert.doesNotMatch(decisionHtml, /<h3[^>]*>\s*(?:internal-a|internal-b)/i);
 assert.match(coverageHtml, /Measured/);
-assert.match(comparisonHtml, /eval -0\.3 tokens\/s/i);
+assert.match(comparisonHtml, /generation -0\.3 tokens\/s/i);
 assert.match(comparisonHtml, /VRAM -400 MiB/i);
 assert.match(comparisonHtml, /id="compare-option-first"/i);
 assert.match(comparisonHtml, /id="compare-option-second"/i);
@@ -87,7 +87,7 @@ assert.match(comparisonHtml, /lower is better/i);
 assert.match(comparisonHtml, /never used by the winner policy/i);
 const measuredHtml = elements.get("measured-content").innerHTML;
 assert.match(measuredHtml, /id="measured-filter"/i);
-assert.match(measuredHtml, /data-sort-key="eval"/i);
+assert.match(measuredHtml, /data-sort-key="evalTps"/i);
 assert.match(measuredHtml, /data-column-toggle/i);
 assert.match(measuredHtml, /Visible columns/i);
 const hardwareHtml = elements.get("hardware-content").innerHTML;
@@ -118,8 +118,11 @@ function renderV2(policyInput, dataInput, winnersInput = []) {
 const targetRow = (baselineRow, id, overrides = {}) => ({
   ...baselineRow,
   id,
-  workload_kind:"kv-fill",
-  kv_fill_ms:4321,
+  workload_id:"kv-cache-fill:131072",
+  workload_kind:"kv-cache-fill",
+  workload_target_tokens:131072,
+  prompt_n:131072,
+  prompt_ms:4321,
   eval_tps:31.25,
   vram_process_peak_mib:null,
   vram_total_peak_mib:6123,
@@ -133,14 +136,14 @@ const targetCandidate = (baselineRow, target, status = "observed", eligible = tr
     runConfigId:baselineRow.id,
     model:baselineRow.model,
     baseline:baselineRow,
-    workloads:target ? { "kv-fill:131072":target } : {},
-    inventoryStatusByWorkload:{ "kv-fill:131072":status },
+    workloads:target ? { "kv-cache-fill:131072":target } : {},
+    inventoryStatusByWorkload:{ "kv-cache-fill:131072":status },
   },
   eligible,
   baselineStatus:"observed",
   rankingEvalTps:target?.eval_tps ?? null,
   workloads:[{
-    definition:{ id:"kv-fill:131072", kind:"kv-fill", targetTokens:131072 },
+    definition:{ id:"kv-cache-fill:131072", kind:"kv-cache-fill", targetTokens:131072 },
     status,
     result:target,
   }],
@@ -163,7 +166,7 @@ const fastBaselineB = {
 };
 const fastTargetA = targetRow(fastBaselineA, "fast-target-a");
 const fastTargetB = targetRow(fastBaselineB, "fast-target-b", {
-  kv_fill_ms:5432,
+  prompt_ms:5432,
   eval_tps:30.5,
   vram_total_peak_mib:6234,
   ram_used_peak_mib:2456,
@@ -212,7 +215,7 @@ const dominatedCandidate = {
     ...alternatives[1].candidate,
     runConfigId:dominatedRow.id,
     baseline:dominatedRow,
-    workloads:{ "kv-fill:131072":dominatedRow },
+    workloads:{ "kv-cache-fill:131072":dominatedRow },
   },
   eligible:false,
   ineligibilityReasons:["test"],
@@ -299,7 +302,7 @@ const gemmaRow = {
 };
 const remapAlternative = (source, row, againstId) => ({
   ...source,
-  candidate:{ ...source.candidate, runConfigId:row.id, model:row.model, baseline:row, workloads:{ "kv-fill:131072":row } },
+  candidate:{ ...source.candidate, runConfigId:row.id, model:row.model, baseline:row, workloads:{ "kv-cache-fill:131072":row } },
   workloads:source.workloads.map(workload => ({ ...workload, result:row })),
   tradeoffs:source.tradeoffs.map(tradeoff => ({ ...tradeoff, againstRunConfigId:againstId })),
 });
@@ -473,5 +476,69 @@ assert.match(diagnosticReport.get("decision-content").innerHTML, /No recommendat
 assert.match(diagnosticReport.get("summary-content").innerHTML, /diagnostic benchmark measurements/i);
 assert.match(diagnosticReport.get("report-subtitle").textContent, /Diagnostic benchmark/i);
 assert.doesNotMatch(diagnosticReport.get("decision-content").innerHTML, /No configuration met the target/i);
+
+const canonicalFillRow = {
+  ...rows[0],
+  id:"canonical-fill",
+  workload_id:"kv-cache-fill:65536",
+  workload_kind:"kv-cache-fill",
+  workload_target_tokens:65536,
+  prompt_n:65536,
+  prompt_ms:3200,
+  prompt_tps:20480,
+  eval_n:128,
+  eval_ms:640,
+  eval_tps:200,
+  resident_context_response:{
+    ok:true,
+    output_tokens:8,
+    reused_tokens:65020,
+    recomputed_prefix_tokens:516,
+    suffix_tokens:13,
+    prompt_tokens:529,
+    prompt_ms:26,
+    prompt_tps:20346.2,
+    response_latency_ms:175,
+    total_request_ms:202,
+    error:null,
+  },
+};
+const legacyPrefillRow = {
+  ...rows[0],
+  id:"legacy-prefill",
+  workload_id:"prefill:65536",
+  workload_kind:"prefill",
+  prefill_target_tokens:65536,
+  prompt_ms:3400,
+  prompt_tps:19275,
+};
+const legacyKvFillRow = {
+  ...rows[0],
+  id:"legacy-kv-fill",
+  workload_id:"kv-fill:65536",
+  workload_kind:"kv-fill",
+  kv_fill_target_tokens:65536,
+  kv_fill_ms:3600,
+  eval_tps:190,
+};
+const workloadSemanticsReport = renderV2(
+  diagnosticPolicy,
+  [canonicalFillRow, legacyPrefillRow, legacyKvFillRow],
+);
+const workloadMeasured = workloadSemanticsReport.get("measured-content").innerHTML;
+const workloadLeaderboard = workloadSemanticsReport.get("leaderboard-content").innerHTML;
+assert.match(workloadMeasured, /KV cache fill \(ms\)/i);
+assert.match(workloadMeasured, /KV cache fill \(tokens\/s\)/i);
+assert.match(workloadMeasured, /Generation \(ms\)/i);
+assert.match(workloadMeasured, /Generation \(tokens\/s\)/i);
+assert.match(workloadMeasured, /Resident-context response latency/i);
+assert.match(workloadMeasured, /175 ms/i);
+assert.match(workloadMeasured, /8-token probe; advisory; outside ranking/i);
+assert.match(workloadMeasured, /Legacy prefill/i);
+assert.match(workloadMeasured, /Legacy KV-fill/i);
+assert.match(workloadLeaderboard, /KV cache fill 65\.5K/i);
+assert.match(workloadLeaderboard, /Legacy prefill 65\.5K/i);
+assert.match(workloadLeaderboard, /Legacy KV-fill 65\.5K/i);
+assert.doesNotMatch(workloadLeaderboard, /Resident-context response latency/i);
 
 console.log("OK: report V2 renders diagnostic, single-model, Layer 2, and evidence-specific no-winner decisions");

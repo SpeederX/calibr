@@ -42,6 +42,11 @@ for a GitHub issue.
 - Evidence about whether the configuration loaded, served the requested
   workload, stayed inside the usable memory budget, or crossed a spill or
   pressure boundary.
+- A cold KV cache fill curve at 2,048 tokens and 25/50/75/90% of selected
+  context, bounded by the usable token budget, with prompt-processing and
+  generation timings at every level. Each
+  level also reports advisory resident-context response latency: how long a new
+  question takes to begin when that context is already resident.
 - Diagnostic scopes that publish measurements without pretending a
   recommendation was attempted (`not-evaluated / recommendation_not_requested`).
 - In targeted scopes, one recommendation category evaluated against explicit
@@ -79,10 +84,14 @@ exhaustively searched.
    and then benchmark beyond the load-fit anchor because expert activation can
    change runtime behavior.
 3. **Measure.** Viable candidates run through `llama-server` with token-exact
-   prompts and matching request policies. `calibr` records throughput together
-   with RAM, process memory, VRAM/shared memory, power, temperature, utilization,
-   disk reads, load behavior, and a streaming run timeline when the platform
-   exposes those signals.
+   prompts and matching request policies. At each KV cache fill level it starts
+   from an empty slot, measures cold prompt processing and normal-length
+   generation, then sends an 8-token follow-up against the still-resident
+   context. The follow-up measures response latency and cache reuse but remains
+   outside ranking. `calibr` records those timings together with RAM, process
+   memory, VRAM/shared memory, power, temperature, utilization, disk reads, load
+   behavior, and a streaming run timeline when the platform exposes those
+   signals.
 4. **Recommend.** Failed or ineligible configurations remain visible.
    Configuration policies emit at most one global recommendation and launcher
    when every required target is measured. Best-balanced can instead expose
@@ -126,11 +135,11 @@ or `lowest-memory-usable-chat`.
   quality tie-break.
 - **best-balanced-config:** experimental and conservative; after normal target
   eligibility, keeps the Pareto frontier that maximizes target eval throughput
-  while minimizing target preparation time, attributable VRAM, system RAM, and
-  the fixed-threshold shared-growth class. It uses no weighted score, percentage
-  tolerance, or headroom veto. One non-dominated config is the winner; multiple
-  alternatives return `no-winner / ambiguous_balanced_tradeoff` and no
-  launcher.
+  while minimizing cold KV cache fill time, attributable VRAM, system RAM, and
+  the fixed-threshold shared-growth class. It uses no weighted score,
+  percentage tolerance, or headroom veto. One non-dominated config is the
+  winner; multiple alternatives return
+  `no-winner / ambiguous_balanced_tradeoff` and no launcher.
 - **best-balanced-model:** experimental; groups exact model paths by GGUF
   total-parameter capability class, compares the union of their complete local
   Best-balanced frontiers, and names a class winner only when one model owns
@@ -185,39 +194,37 @@ Guided Run sessions preselect `chat` and record it explicitly. The policy
 contract also requires context, parallelism, required target workloads, and
 provenance. The `optimize-model` Guided Run
 captures those values explicitly, measures the allocation curve as baselines,
-and promotes complete target bundles under its recorded policy. Missing target
-rows or required balanced axes return `no-winner` rather than promoting a
-baseline-only result.
+and promotes the canonical KV cache fill target under its recorded policy.
+Missing target rows or required balanced axes return `no-winner` rather than
+promoting a baseline-only result.
 
 For `optimize-model` and `compare-models`, target setup starts on
-`Recommended`. The user chooses context capacity; calibr sets a `kv-fill`
+`Recommended`. The user chooses context capacity; calibr sets a `kv-cache-fill`
 workload, parallelism `1`, and primary KV `f16`. It derives validation depth as
-`min(32000, context capacity - context reserve - generated tokens)` and records
-the absolute minimum cached evidence as
-`max(1, validation depth - 1024)` tokens. The default reserve is 512 tokens and
-the default measured generation is 128 tokens; the active configuration values
-replace those defaults. Validation depth remains editable, and a manual value
-is recorded as an explicit user choice. Switching target setup to `Custom`
-also exposes workload, parallelism, primary KV, and minimum evidence as
-independent inputs. When a custom model selection contains exactly one context,
-calibr uses it to seed the target context. With multiple selected contexts,
-context capacity reports the conflict until the user chooses one of them or
-enters another value. Context capacity must exceed the reserve plus generated
-tokens; otherwise Recommended has no valid validation depth and the run cannot
-start.
+`min(32000, context capacity - context reserve - generated tokens)` and minimum
+observed evidence as `max(1, validation depth - 1024)`. The default reserve is
+512 tokens and the default measured generation is 128 tokens; the active
+configuration values replace those defaults. Validation depth remains editable,
+and a manual value is recorded as an explicit user choice. Switching target
+setup to `Custom` also exposes parallelism, primary KV, and minimum observed
+tokens as independent inputs; KV cache fill remains the canonical workload.
+When a custom model selection contains exactly one context, calibr uses it to
+seed the target context. With multiple selected contexts, context capacity
+reports the conflict until the user chooses one of them or enters another
+value. Context capacity must exceed the reserve plus generated tokens;
+otherwise Recommended has no valid validation depth and the run cannot start.
 
 `optimize-model` resolves exactly one model path/variant and one target:
-context, parallelism, a ranking workload (`prefill` or `kv-fill`), target
-tokens, minimum observed tokens, and primary KV profile. It first measures the
-complete allocation curve as baselines, then runs an atomic prefill/KV-fill
-bundle at every successful positive-eval non-limited placement, plus any
-limited placements selected by the chosen policy. Context, allocation, and
-runtime settings never change inside that bundle: the already-measured
-baseline/context row, prefill row, and KV-fill row all describe one exact run
-config. The selected kind remains the ranking workload, but both workloads are
-required coverage. It disables adaptive run-config pruning, forces a fresh run,
-and requires full telemetry. Session, build, row identity, and a fingerprint of
-the target contract are checked before recommendation input is reconstructed.
+context, parallelism, KV cache fill target tokens, minimum observed tokens, and
+primary KV profile. It first measures the complete allocation curve as
+baselines, then runs one cold KV cache fill row at every successful
+positive-eval non-limited placement, plus any limited placements selected by
+the chosen policy. Context, allocation, and runtime settings stay identical to
+the linked baseline. The nested 8-token resident-context probe is advisory and
+never becomes a required workload or ranking axis. The scope disables adaptive
+run-config pruning, forces a fresh run, and requires full telemetry. Session,
+build, row identity, and a fingerprint of the target contract are checked
+before recommendation input is reconstructed.
 The model selector shows each catalog variant separately; for local folders it
 selects the exact GGUF file rather than an ambiguous model name.
 The exact-model picker shows the filename, GGUF topology (`MoE`, `dense`, or
@@ -269,14 +276,17 @@ and interpretation limits.
   catalog models participate. A local-folder run uses the GGUF files found in
   the selected directory instead.
 - **Benchmark scope:** `baseline` runs the fast measurement path but does not
-  auto-promote a recommendation. `baseline + load curves` adds prefill and
-  KV-fill diagnostics; target recommendation coverage still has to be complete
-  across every structurally eligible run config. `exhaustive` also disables the
-  adaptive early stop for the baseline GPU/CPU allocation curve. It preserves
-  that complete baseline curve but does not apply a target workload to every
-  run config. `optimize-model` selects one exact model, measures every planned
-  placement as a baseline, then applies target bundles only to promoted
-  placements. `compare-models` runs a target-aligned initial baseline
+  auto-promote a recommendation. `baseline + load curves` adds the cold KV
+  cache fill ladder: a 2,048-token micro level plus 25/50/75/90% of selected
+  context, bounded by the usable token budget, with an advisory resident-context
+  response-latency probe at each level. Target recommendation coverage still
+  has to be complete across every structurally eligible run config.
+  `exhaustive` also disables the adaptive
+  early stop for the baseline GPU/CPU allocation curve. It preserves that
+  complete baseline curve but does not apply a target workload to every run
+  config. `optimize-model` selects one exact model, measures every planned
+  placement as a baseline, then applies one KV cache fill target only to
+  promoted placements. `compare-models` runs a target-aligned initial baseline
   sweep across the selected model scope, keeps every model with at least one
   candidate above the eval floor, then deeply validates every
   survivor. It is substantially deeper than baseline but avoids a full matrix
@@ -294,7 +304,7 @@ and interpretation limits.
   unsafe run. `fastest` tests at most one limited placement and only when it
   strictly outperforms the best non-limited baseline. Retry tests one
   progressively slower limited placement only after the previous exact-config
-  target bundle fails, and stops at that same speed boundary. If no successful
+  target workload fails, and stops at that same speed boundary. If no successful
   positive-eval non-limited baseline exists, `fastest` tests the fastest
   limited placement and retry may walk all successful positive-eval limited
   placements. `all` includes every such limited placement, even one slower

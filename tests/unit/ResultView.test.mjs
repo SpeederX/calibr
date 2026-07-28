@@ -4,8 +4,11 @@ import React from "react";
 import { render } from "ink-testing-library";
 import {
   Layer2PolicySummary,
+  mainMeasurementSummary,
   policySummary,
+  residentContextResponseSummary,
   resultRerunRequest,
+  workloadFromResult,
 } from "../../dist/console/resultMenu/ResultView.js";
 
 const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -59,6 +62,53 @@ test("the Results rerun action enters the dedicated Node command boundary", () =
     args: ["rerun", "-Id", "row-1", "-Force"],
     label: "rerun row-1",
   });
+});
+
+test("new KV cache fill rows expose both measured passes and the advisory resident response", () => {
+  const row = {
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 65536,
+    prompt_n: 65536,
+    prompt_ms: 3200,
+    prompt_tps: 20480,
+    eval_n: 128,
+    eval_ms: 640,
+    eval_tps: 200,
+    resident_context_response: {
+      ok: true,
+      output_tokens: 8,
+      reused_tokens: 65020,
+      recomputed_prefix_tokens: 516,
+      suffix_tokens: 13,
+      prompt_tokens: 529,
+      prompt_ms: 26,
+      prompt_tps: 20346.2,
+      response_latency_ms: 175,
+      total_request_ms: 202,
+    },
+  };
+  assert.equal(workloadFromResult(row), "KV cache fill 65536 tok");
+  assert.deepEqual(mainMeasurementSummary(row), {
+    fill: "KV cache fill: 65536 tokens | 3200.0 ms | 20480.0 tokens/s",
+    generation: "generation: 128 tokens | 640.0 ms | 200.0 tokens/s",
+  });
+  const resident = residentContextResponseSummary(row);
+  assert.match(resident.headline, /Resident-context response latency: 175\.0 ms/);
+  assert.match(resident.headline, /8 output tokens \| advisory, outside ranking/);
+  assert.match(resident.detail, /reused 65020 tokens/);
+  assert.doesNotMatch(resident.headline + resident.detail, /eval|generation speed/i);
+});
+
+test("legacy workload rows stay visibly separate from the new KV cache fill workload", () => {
+  assert.equal(workloadFromResult({
+    workload_kind: "prefill",
+    prefill_target_tokens: 8192,
+  }), "legacy prefill 8192 tok");
+  assert.equal(workloadFromResult({
+    workload_kind: "kv-fill",
+    kv_fill_target_tokens: 12288,
+    kv_fill_cached_tokens: 12000,
+  }), "legacy KV-fill 12288 tok · 12000 cached");
 });
 
 test("Layer 2 results summarize exact winners, alternatives, and no-winner classes", async () => {

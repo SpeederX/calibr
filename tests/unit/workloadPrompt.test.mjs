@@ -34,16 +34,16 @@ test("buildTokenTargetPrompt uses llama-server template/tokenizer and converges 
   assert.ok(Math.abs(built.actualTokens - target) <= 12);
 });
 
-test("prepareWorkloadPrompt preserves the fill prefix for the measured KV request", async () => {
+test("prepareWorkloadPrompt builds one cold fill prompt plus a resident-context suffix", async () => {
   const prepared = await prepareWorkloadPrompt({
     baseUrl: "http://127.0.0.1:18080",
     basePrompt: "unused",
-    kind: "kv-fill",
-    kvFillTargetTokens: 256,
+    kind: "kv-cache-fill",
+    workloadTargetTokens: 256,
     fetchImpl: tokenizerMock(),
   });
-  assert.equal(prepared.kind, "kv-fill");
-  assert.ok(prepared.fillPrompt);
-  assert.ok(prepared.measuredPrompt.startsWith(prepared.fillPrompt));
-  assert.ok(prepared.measuredPrompt.length > prepared.fillPrompt.length);
+  assert.equal(prepared.kind, "kv-cache-fill");
+  assert.ok(prepared.residentContextPrompt);
+  assert.ok(prepared.residentContextPrompt.startsWith(prepared.measuredPrompt));
+  assert.ok(prepared.residentContextPrompt.length > prepared.measuredPrompt.length);
 });

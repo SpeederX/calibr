@@ -36,6 +36,49 @@ function fmtTps(n?: number): string {
   return n.toFixed(1).padStart(6);
 }
 
+function fmtMetric(n: number | null | undefined, digits = 1): string {
+  return typeof n === "number" && Number.isFinite(n) ? n.toFixed(digits) : "—";
+}
+
+export function mainMeasurementSummary(result: Result): {
+  fill: string;
+  generation: string;
+} {
+  const promptLabel = result.workload_kind === "kv-cache-fill"
+    ? "KV cache fill"
+    : result.workload_kind === "prefill"
+      ? "legacy prefill"
+      : result.workload_kind === "kv-fill"
+        ? "legacy KV-fill"
+        : "prompt processing";
+  return {
+    fill: `${promptLabel}: ${fmtMetric(result.prompt_n, 0)} tokens | ${fmtMetric(result.prompt_ms)} ms | ${fmtMetric(result.prompt_tps)} tokens/s`,
+    generation: `generation: ${fmtMetric(result.eval_n, 0)} tokens | ${fmtMetric(result.eval_ms)} ms | ${fmtMetric(result.eval_tps)} tokens/s`,
+  };
+}
+
+export function residentContextResponseSummary(result: Result): {
+  headline: string;
+  detail: string;
+  ok: boolean;
+} | null {
+  const response = result.resident_context_response;
+  if (!response || typeof response !== "object") return null;
+  const advisory = `${fmtMetric(response.output_tokens, 0)} output tokens | advisory, outside ranking`;
+  if (response.ok !== true) {
+    return {
+      headline: `Resident-context response latency: unavailable | ${advisory}`,
+      detail: response.error ? `probe error: ${response.error}` : "probe did not produce a valid visible output event",
+      ok: false,
+    };
+  }
+  return {
+    headline: `Resident-context response latency: ${fmtMetric(response.response_latency_ms)} ms | ${advisory}`,
+    detail: `reused ${fmtMetric(response.reused_tokens, 0)} tokens | recomputed prefix ${fmtMetric(response.recomputed_prefix_tokens, 0)} | suffix ${fmtMetric(response.suffix_tokens, 0)} | incremental prompt ${fmtMetric(response.prompt_tokens, 0)} tokens / ${fmtMetric(response.prompt_ms)} ms / ${fmtMetric(response.prompt_tps)} tokens/s | total ${fmtMetric(response.total_request_ms)} ms`,
+    ok: true,
+  };
+}
+
 function evidenceTag(r: Result, threshold: number): { text: string; color: string; dim?: boolean } {
   const s = classifyResult(r, threshold);
   switch (s) {
@@ -120,14 +163,17 @@ function launchProfileFromResult(result: Result): string {
   return `requested ctx ${valueOrDefault(result.requested_context_size)} -> effective ctx ${valueOrDefault(result.effective_context_size)} | cache ${cache} | ${layers}${slots}`;
 }
 
-function workloadFromResult(result: Result): string {
+export function workloadFromResult(result: Result): string {
   if (rowRoleFromResult(result) === "raw_control") return "raw llama.cpp control";
   if (rowRoleFromResult(result) === "fair_control") return "fair comparison control";
   if (result.control_kind === "vanilla-adjacent") return "legacy matched diagnostic";
-  if (result.workload_kind === "prefill") return `prefill ${result.workload_prompt_tokens ?? result.prefill_target_tokens ?? "?"} tok`;
+  if (result.workload_kind === "kv-cache-fill") {
+    return `KV cache fill ${result.workload_target_tokens ?? result.prompt_n ?? "?"} tok`;
+  }
+  if (result.workload_kind === "prefill") return `legacy prefill ${result.workload_prompt_tokens ?? result.prefill_target_tokens ?? "?"} tok`;
   if (result.workload_kind === "kv-fill") {
     const cached = result.kv_fill_cached_tokens != null ? ` · ${result.kv_fill_cached_tokens} cached` : "";
-    return `KV-fill ${result.workload_prompt_tokens ?? result.kv_fill_target_tokens ?? "?"} tok${cached}`;
+    return `legacy KV-fill ${result.workload_prompt_tokens ?? result.kv_fill_target_tokens ?? "?"} tok${cached}`;
   }
   return "baseline";
 }
@@ -163,7 +209,7 @@ export function policySummary(decision: RecommendationDecision): string {
   const floorOperator = constraints.evalFloorProfile === "crawl" ? ">" : ">=";
   const floor = constraints.evalFloorTps != null
     ? (constraints.evalFloorProfile ?? "custom") + " " + floorOperator + " " + constraints.evalFloorTps + " tok/s"
-    : "eval floor missing";
+    : "generation floor missing";
   const alternatives = balancedAlternatives(decision);
   const status = alternatives.length > 1
     ? "balanced alternatives (" + alternatives.length + ")"
@@ -185,9 +231,13 @@ function balancedAlternatives(decision: RecommendationDecision): BalancedAlterna
 function balancedAxisSummary(alternative: BalancedAlternative): string {
   const axes = alternative.balancedAxes;
   if (!axes) return "absolute axes unavailable";
-  const prepSource = axes.targetPreparationSource === "kv_fill_ms" ? "KV fill" : "prefill";
+  const prepSource = axes.targetPreparationSource === "prompt_ms"
+    ? "KV cache fill"
+    : axes.targetPreparationSource === "kv_fill_ms"
+      ? "legacy KV-fill"
+      : "legacy prefill";
   return [
-    "eval " + axes.targetEvalTps.toFixed(2) + " tok/s",
+    "generation " + axes.targetEvalTps.toFixed(2) + " tok/s",
     prepSource + " " + Math.round(axes.targetPreparationMs) + " ms",
     "VRAM " + Math.round(axes.attributableVramMib) + " MiB",
     "RAM " + Math.round(axes.ramUsedPeakMib) + " MiB",
@@ -197,8 +247,8 @@ function balancedAxisSummary(alternative: BalancedAlternative): string {
 
 function balancedTradeoffSummary(alternative: BalancedAlternative): string {
   const axisLabel = (axis: string): string => ({
-    targetEvalTps: "eval",
-    targetPreparationMs: "preparation",
+    targetEvalTps: "generation",
+    targetPreparationMs: "KV cache fill",
     attributableVramMib: "VRAM",
     ramUsedPeakMib: "RAM",
     sharedClass: "shared class",
@@ -455,7 +505,7 @@ export function ResultView({ onExit, onRun }: Props) {
       )}
       <Box marginTop={1}>
         <Text dimColor>
-          {"  "}{"model".padEnd(28)} {"variant".padEnd(10)} {"level".padEnd(7)} {"rec".padEnd(4)} {"evid".padEnd(6)} {" eval t/s"} {" prompt t/s"} {" ctx".padStart(7)} {" kv"}
+          {"  "}{"model".padEnd(28)} {"variant".padEnd(10)} {"level".padEnd(7)} {"rec".padEnd(4)} {"evid".padEnd(6)} {" gen t/s"} {" prompt t/s"} {" ctx".padStart(7)} {" kv"}
         </Text>
       </Box>
       {groups.map((g, i) => {
@@ -491,6 +541,8 @@ function DetailView({
 }) {
   const ordered = sortDrillConfigs(group.configs, threshold);
   const sel = ordered[cursor];
+  const measurements = sel ? mainMeasurementSummary(sel) : null;
+  const residentResponse = sel ? residentContextResponseSummary(sel) : null;
   return (
     <Box flexDirection="column">
       <Text bold color="cyan">{group.model}</Text>
@@ -502,7 +554,7 @@ function DetailView({
       <Box marginTop={1} flexDirection="column">
         <Box>
           <Text dimColor>
-            {"  "}{"config".padEnd(50)} {"role".padEnd(5)} {"evid".padEnd(6)} {" eval t/s"} {" prompt t/s"} {" vram".padStart(9)} {" ctx".padStart(7)} {" kv"}
+            {"  "}{"config".padEnd(50)} {"role".padEnd(5)} {"evid".padEnd(6)} {" gen t/s"} {" prompt t/s"} {" vram".padStart(9)} {" ctx".padStart(7)} {" kv"}
           </Text>
         </Box>
         {ordered.map((c, i) => {
@@ -531,10 +583,22 @@ function DetailView({
           <Text dimColor>row role: {rowRoleFromResult(sel)}</Text>
           <Text dimColor>workload: {workloadFromResult(sel)}</Text>
           <Text dimColor>launch profile: {launchProfileFromResult(sel)}</Text>
-          {sel.workload_kind !== "baseline" && (
+          {measurements && (
+            <>
+              <Text>{measurements.fill}</Text>
+              <Text>{measurements.generation}</Text>
+            </>
+          )}
+          {residentResponse && (
+            <Box marginTop={1} flexDirection="column">
+              <Text color={residentResponse.ok ? "cyan" : "yellow"}>{residentResponse.headline}</Text>
+              <Text dimColor>{residentResponse.detail}</Text>
+            </Box>
+          )}
+          {sel.workload_kind && sel.workload_kind !== "baseline" && (
             <Text dimColor>
               preparation: {sel.workload_prepare_ms ?? "—"} ms · target error: {sel.workload_target_error_tokens ?? "—"} tok
-              {sel.kv_fill_ms != null ? ` · KV fill: ${sel.kv_fill_ms} ms` : ""}
+              {sel.kv_fill_ms != null ? ` · legacy KV-fill: ${sel.kv_fill_ms} ms` : ""}
             </Text>
           )}
           {calibrationFromResult(sel) && <Text color="magenta">{calibrationFromResult(sel)}</Text>}

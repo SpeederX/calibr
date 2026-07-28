@@ -22,7 +22,7 @@ const base = {
   optimizeTarget: {
     contextTokens: 65536,
     parallelism: 1,
-    workloadKind: "kv-fill",
+    workloadKind: "kv-cache-fill",
     targetTokens: 32000,
     targetTokensProvenance: "guided-run-recommended",
     minimumObservedTokens: 30976,
@@ -47,7 +47,7 @@ test("parses the complete optimize-model vector produced by Guided Run", () => {
     contextProvenance: "guided-run-explicit",
     parallelism: 1,
     parallelismProvenance: "guided-run-explicit",
-    workloadKind: "kv-fill",
+    workloadKind: "kv-cache-fill",
     tokens: 32000,
     tokensProvenance: "guided-run-recommended",
     minimumObservedTokens: 30976,
@@ -107,7 +107,7 @@ test("parses compare-model exact paths and preserves their identity", () => {
     optimizeTarget: {
       contextTokens: 32768,
       parallelism: 1,
-      workloadKind: "kv-fill",
+      workloadKind: "kv-cache-fill",
       targetTokens: 16000,
       minimumObservedTokens: 15000,
       primaryKvProfile: "q8_0",
@@ -118,6 +118,17 @@ test("parses compare-model exact paths and preserves their identity", () => {
   assert.deepEqual(parsed.contextSizes, [32768]);
   assert.equal(parsed.target.workloadKind, null);
   assert.equal(parsed.target.primaryKvProfile, "q8_0");
+});
+
+test("accepts only runnable canonical workload values", () => {
+  assert.equal(parseGuidedWorkflowArgs(["all", "-WorkloadSweep", "kv-cache-fill"]).workloadSweep, "kv-cache-fill");
+  assert.throws(() => parseGuidedWorkflowArgs(["all", "-WorkloadSweep", "all"]), /unsupported value 'all'/);
+  assert.throws(() => parseGuidedWorkflowArgs(["all", "-WorkloadSweep", "prefill"]), /unsupported value 'prefill'/);
+  assert.throws(() => parseGuidedWorkflowArgs(["all", "-WorkloadSweep", "kv-fill"]), /unsupported value 'kv-fill'/);
+  assert.throws(
+    () => parseGuidedWorkflowArgs(["all", "-TargetWorkloadKind", "kv-fill"]),
+    /unsupported value 'kv-fill'/,
+  );
 });
 
 test("accepts report publication inputs and PowerShell-compatible defaults", () => {

@@ -26,7 +26,7 @@ function sandboxPaths(root) {
 
 function optimizeRow(id, runConfigId, workloadId, extra = {}) {
   const workload_kind = workloadId === "baseline" ? "baseline"
-    : workloadId.startsWith("prefill:") ? "prefill" : "kv-fill";
+    : "kv-cache-fill";
   return {
     id, run_config_id: runConfigId, workload_id: workloadId, workload_kind,
     benchmark_scope: "optimize-model", model: "MoE", variant: "Q4", series: "MoE",
@@ -35,7 +35,7 @@ function optimizeRow(id, runConfigId, workloadId, extra = {}) {
     label: id, row_role: "candidate", conditional_kind: null, conditional_source_id: null,
     target_context_tokens: 8192, target_context_provenance: "test",
     target_parallelism: 1, target_parallelism_provenance: "test",
-    target_workload_kind: "kv-fill", target_tokens: 8000, target_tokens_provenance: "test",
+    target_workload_kind: "kv-cache-fill", target_tokens: 8000, target_tokens_provenance: "test",
     target_minimum_observed_tokens: 7800, target_minimum_observed_tokens_provenance: "test",
     target_primary_kv_profile: "q8_0", target_primary_kv_profile_provenance: "test",
     ...extra,
@@ -45,8 +45,7 @@ function optimizeRow(id, runConfigId, workloadId, extra = {}) {
 function optimizePlacement(name, eval_tps, shared_peak_mib) {
   return [
     optimizeRow(`${name}-baseline`, name, "baseline", { eval_tps, shared_peak_mib }),
-    optimizeRow(`${name}-prefill`, name, "prefill:8000"),
-    optimizeRow(`${name}-kv`, name, "kv-fill:8000"),
+    optimizeRow(`${name}-target`, name, "kv-cache-fill:8000", { workload_target_tokens: 8000 }),
   ];
 }
 
@@ -112,10 +111,7 @@ test("optimize-model reuses baseline evidence without rerunning it and retries m
           if (baseline?.workload_kind === "baseline") return { ok: true, eval_tps: baseline.eval_tps, prompt_tps: 1, shared_peak_mib: baseline.shared_peak_mib };
           return {
             ok: true,
-            workload_prompt_tokens: item.workload_kind === "prefill" ? 8000 : null,
-            kv_fill_cached_tokens: item.workload_kind === "kv-fill"
-              ? item.id === "limited-fast-kv" ? 7000 : 8000
-              : null,
+            prompt_n: item.id === "limited-fast-target" ? 7000 : 8000,
             };
           });
         campaigns.push(campaign);
@@ -128,9 +124,9 @@ test("optimize-model reuses baseline evidence without rerunning it and retries m
   assert.equal(output.ok, true);
   assert.deepEqual(calls, [
     ["safe-baseline", "limited-fast-baseline", "limited-slower-baseline"],
-    ["safe-prefill", "safe-kv"],
-    ["limited-fast-prefill", "limited-fast-kv"],
-    ["limited-slower-prefill", "limited-slower-kv"],
+    ["safe-target"],
+    ["limited-fast-target"],
+    ["limited-slower-target"],
   ]);
   assert.ok(phaseRows[1].every((item) => (
     item.target_selection_kind === "safe-placement"
@@ -178,11 +174,10 @@ test("optimize-model with limited targets off records their target rows as not a
     { bench_session_id: "s", bench_session_started_at: "2026-07-27T00:00:00.000Z", llama_server_version: "b1" }, options);
   assert.deepEqual(calls, [
     ["safe-baseline", "limited-baseline"],
-    ["safe-prefill", "safe-kv"],
+    ["safe-target"],
   ]);
   const inventory = JSON.parse(readFileSync(join(root, "optimize-model-inventory.json"), "utf8"));
-  assert.equal(inventory.entries.find((entry) => entry.id === "limited-prefill").status, "not-applicable");
-  assert.equal(inventory.entries.find((entry) => entry.id === "limited-kv").status, "not-applicable");
+  assert.equal(inventory.entries.find((entry) => entry.id === "limited-target").status, "not-applicable");
   assert.equal(inventory.summary.planned, 0);
 });
 
@@ -217,8 +212,7 @@ test("optimize-model marks unused slower retries not applicable after a complete
           }
           return {
             ok: true,
-            workload_prompt_tokens: item.workload_kind === "prefill" ? 8000 : null,
-            kv_fill_cached_tokens: item.workload_kind === "kv-fill" ? 8000 : null,
+            prompt_n: 8000,
           };
         });
       },
@@ -233,12 +227,11 @@ test("optimize-model marks unused slower retries not applicable after a complete
 
   assert.deepEqual(calls, [
     ["safe-baseline", "limited-fast-baseline", "limited-slower-baseline"],
-    ["safe-prefill", "safe-kv"],
-    ["limited-fast-prefill", "limited-fast-kv"],
+    ["safe-target"],
+    ["limited-fast-target"],
   ]);
   const inventory = JSON.parse(readFileSync(join(root, "optimize-model-inventory.json"), "utf8"));
-  assert.equal(inventory.entries.find((entry) => entry.id === "limited-slower-prefill").status, "not-applicable");
-  assert.equal(inventory.entries.find((entry) => entry.id === "limited-slower-kv").status, "not-applicable");
+  assert.equal(inventory.entries.find((entry) => entry.id === "limited-slower-target").status, "not-applicable");
   assert.equal(inventory.summary.planned, 0);
 });
 
@@ -262,7 +255,7 @@ test("full-exhaustive diagnostic selection receives shared evidence and the limi
   const options = {
     ...parseGuidedWorkflowArgs(["all"]),
     benchmarkScope: "exhaustive",
-    workloadSweep: "all",
+    workloadSweep: "kv-cache-fill",
     limitedPlacementTargets: "fastest-with-slower-retry",
   };
   const diagnostics = await host.selectDiagnostics(
@@ -297,31 +290,26 @@ test("full-exhaustive diagnostic selection receives shared evidence and the limi
   ]);
 });
 
-test("full-exhaustive retry completion requires confirmed prefill and KV-fill coverage", async () => {
+test("full-exhaustive retry completion fails closed on server prompt_n coverage", async () => {
   const rows = [
     {
-      ...optimizeRow("limited-prefill", "limited", "prefill:8000"),
-      benchmark_scope: "exhaustive",
-    },
-    {
-      ...optimizeRow("limited-kv", "limited", "kv-fill:8000"),
+      ...optimizeRow("limited-target", "limited", "kv-cache-fill:8000", { workload_target_tokens: 8000 }),
       benchmark_scope: "exhaustive",
     },
   ];
-  let cachedTokens = 7000;
+  let promptN = 7000;
   const host = createGuidedWorkflowHost({
     effects: {
       executeCampaign: async (items) => campaignFor(items, (item) => ({
         ok: true,
-        workload_prompt_tokens: item.workload_kind === "prefill" ? 8000 : null,
-        kv_fill_cached_tokens: item.workload_kind === "kv-fill" ? cachedTokens : null,
+        prompt_n: promptN,
       })),
     },
   });
   const options = {
     ...parseGuidedWorkflowArgs(["all"]),
     benchmarkScope: "exhaustive",
-    workloadSweep: "all",
+    workloadSweep: "kv-cache-fill",
     limitedPlacementTargets: "fastest-with-slower-retry",
   };
   const runtime = { cfg: {}, llamaServer: "test", backend: "cuda" };
@@ -332,7 +320,7 @@ test("full-exhaustive retry completion requires confirmed prefill and KV-fill co
   };
 
   assert.equal((await host.execute(rows, runtime, session, options)).requiredRowsSucceeded, false);
-  cachedTokens = 8000;
+  promptN = 8000;
   assert.equal((await host.execute(rows, runtime, session, options)).requiredRowsSucceeded, true);
 });
 
@@ -363,7 +351,7 @@ test("Node workflow fails closed on a malformed explicit config", async (t) => {
   );
 });
 
-test("Node rerun reconstructs the exact workload from its stored result", async (t) => {
+test("Node rerun reconstructs only canonical workloads and rejects legacy target rows", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "calibr-rerun-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const resultsDir = join(root, "results");
@@ -377,13 +365,12 @@ test("Node rerun reconstructs the exact workload from its stored result", async 
     series: "Series",
     sweep: "offload",
     level: "high",
-    workload_kind: "kv-fill",
+    workload_kind: "kv-cache-fill",
     row_role: "diagnostic",
     model_path: "D:\\models\\model.gguf",
     mmproj_path: null,
     extra_args: "--ctx-size 4096 --gpu-layers 20",
-    prefill_target_tokens: 0,
-    kv_fill_target_tokens: 4096,
+    workload_target_tokens: 4096,
   }), "utf8");
 
   const host = createGuidedWorkflowHost({
@@ -392,9 +379,9 @@ test("Node rerun reconstructs the exact workload from its stored result", async 
   const row = await host.loadRerunRow("row-1");
   assert.equal(row.id, "row-1");
   assert.equal(row.run_config_id, "row-1");
-  assert.equal(row.workload_id, "kv-fill");
-  assert.equal(row.workload_kind, "kv-fill");
-  assert.equal(row.kv_fill_target_tokens, 4096);
+  assert.equal(row.workload_id, "kv-cache-fill");
+  assert.equal(row.workload_kind, "kv-cache-fill");
+  assert.equal(row.workload_target_tokens, 4096);
   assert.equal(row.extra_args, "--ctx-size 4096 --gpu-layers 20");
 
   writeFileSync(join(runsDir, "legacy-baseline.json"), JSON.stringify({
@@ -415,11 +402,17 @@ test("Node rerun reconstructs the exact workload from its stored result", async 
     label: "legacy KV row",
     model: "Legacy",
     variant: "Q4",
-    workload_kind: "kv_fill",
+    workload_kind: "kv-fill",
     kv_fill_target_tokens: 2048,
     model_path: "D:\\models\\legacy.gguf",
     extra_args: "--ctx-size 4096",
   }), "utf8");
-  assert.equal((await host.loadRerunRow("legacy-kv")).workload_kind, "kv-fill");
+  await assert.rejects(() => host.loadRerunRow("legacy-kv"), /legacy workload 'kv-fill' is read-only/);
+  writeFileSync(join(runsDir, "legacy-prefill.json"), JSON.stringify({
+    id: "legacy-prefill", label: "legacy prefill", model: "Legacy", variant: "Q4",
+    workload_kind: "prefill", prefill_target_tokens: 2048,
+    model_path: "D:\\models\\legacy.gguf", extra_args: "--ctx-size 4096",
+  }), "utf8");
+  await assert.rejects(() => host.loadRerunRow("legacy-prefill"), /legacy workload 'prefill' is read-only/);
   await assert.rejects(() => host.loadRerunRow("missing"), /no longer exists/);
 });

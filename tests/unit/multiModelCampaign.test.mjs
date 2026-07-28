@@ -12,7 +12,7 @@ import {
 const target = {
   contextTokens: 65536,
   parallelism: 1,
-  workloadKind: "kv-fill",
+  workloadKind: "kv-cache-fill",
   targetTokens: 60000,
   targetTokensProvenance: "guided-run-recommended",
   minimumObservedTokens: 59000,
@@ -88,12 +88,12 @@ function observedRows(sessionId, startedAt, model, modelPath, runConfigId) {
     ...common,
     id: `${runConfigId}-target`,
     label: `${runConfigId} target`,
-    workload_id: "kv-fill:60000",
-    workload_kind: "kv-fill",
+    workload_id: "kv-cache-fill:60000",
+    workload_kind: "kv-cache-fill",
     eval_tps: 18,
-    kv_fill_target_tokens: 60000,
-    kv_fill_cached_tokens: 60000,
-    kv_fill_ms: 100000,
+    workload_target_tokens: 60000,
+    prompt_n: 60000,
+    prompt_ms: 100000,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 12000,
     shared_peak_mib: 200,
@@ -107,10 +107,10 @@ function observedPolicyCandidate(rows, runConfigId, model) {
     capabilityTotalParams: 9_000_000_000,
     capabilitySource: "gguf-tensor-shapes",
     baseline: rows[0],
-    workloads: { "kv-fill:60000": rows[1] },
+    workloads: { "kv-cache-fill:60000": rows[1] },
     inventoryStatusByWorkload: {
       baseline: "observed",
-      "kv-fill:60000": "observed",
+      "kv-cache-fill:60000": "observed",
     },
   };
 }
@@ -341,10 +341,10 @@ test("a planned missing placement remains in Layer 2 input and blocks a false cl
     capabilityTotalParams: null,
     capabilitySource: null,
     baseline: null,
-    workloads: { "kv-fill:60000": null },
+    workloads: { "kv-cache-fill:60000": null },
     inventoryStatusByWorkload: {
       baseline: "planned",
-      "kv-fill:60000": "planned",
+      "kv-cache-fill:60000": "planned",
     },
   };
   const artifacts = buildMultiModelLayer2Artifacts([{

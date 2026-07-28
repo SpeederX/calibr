@@ -91,6 +91,7 @@ test("runFromPayload keeps a failed warmup non-fatal", async () => {
     {
       nowMs: () => 0,
       fetchImpl: async () => { throw new Error("warmup failed"); },
+      eraseSlot: async () => null,
       streamFetchImpl: async () => ({
         ok: true,
         status: 200,
@@ -122,8 +123,8 @@ test("diagnostic workloads keep the optional warmup on the short base prompt", a
     prompt: "short warmup",
     maxTokens: 8,
     warmup: true,
-    workloadKind: "prefill",
-    prefillTargetTokens: 128,
+    workloadKind: "kv-cache-fill",
+    workloadTargetTokens: 128,
   }, {
     workloadFetchImpl,
     eraseSlot: async () => null,
@@ -180,6 +181,7 @@ test("runFromPayload treats measured streaming failure as benchmark failure", as
     { baseUrl: "http://127.0.0.1:18080", prompt: "hi", maxTokens: 8 },
     {
       nowMs: () => 0,
+      eraseSlot: async () => null,
       streamFetchImpl: async () => { throw new Error("connection refused"); },
     },
   );
@@ -189,8 +191,9 @@ test("runFromPayload treats measured streaming failure as benchmark failure", as
   assert.equal(out.timings, null);
 });
 
-test("runFromPayload fills KV then measures a cached-prefix stream", async () => {
+test("runFromPayload measures one cold KV-cache fill and an advisory resident response", async () => {
   const requests = [];
+  let streamIndex = 0;
   const workloadFetchImpl = async (url, init) => {
     const body = JSON.parse(init.body);
     if (url.endsWith("/apply-template")) {
@@ -203,25 +206,26 @@ test("runFromPayload fills KV then measures a cached-prefix stream", async () =>
     baseUrl: "http://127.0.0.1:18080",
     prompt: "baseline",
     maxTokens: 8,
-    workloadKind: "kv-fill",
-    kvFillTargetTokens: 128,
+    workloadKind: "kv-cache-fill",
+    workloadTargetTokens: 128,
   }, {
     workloadFetchImpl,
-    fetchImpl: async (url, init) => {
-      requests.push(JSON.parse(init.body));
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ timings: { prompt_n: 128, predicted_n: 1, predicted_ms: 10 } }),
-      };
-    },
+    eraseSlot: async () => null,
+    nowMs: (() => {
+      let now = 0;
+      return () => (now += 10);
+    })(),
     streamFetchImpl: async (url, init) => {
       requests.push(JSON.parse(init.body));
+      streamIndex += 1;
+      const timings = streamIndex === 1
+        ? '{"prompt_n":128,"prompt_ms":640,"prompt_per_second":200,"predicted_n":8,"predicted_ms":400,"predicted_per_second":20,"cache_n":0}'
+        : '{"prompt_n":8,"prompt_ms":40,"prompt_per_second":200,"predicted_n":8,"predicted_ms":400,"predicted_per_second":20,"cache_n":126}';
       return {
         ok: true,
         status: 200,
         body: streamParts([
-          'data: {"choices":[{"delta":{"content":"ok"}}],"timings":{"prompt_n":8,"predicted_n":8,"predicted_ms":400,"predicted_per_second":20,"cache_n":126}}\n\n',
+          `data: {"choices":[{"delta":{"content":"ok"}}],"timings":${timings}}\n\n`,
           "data: [DONE]\n\n",
         ]),
       };
@@ -230,17 +234,28 @@ test("runFromPayload fills KV then measures a cached-prefix stream", async () =>
 
   assert.equal(out.ok, true);
   assert.equal(requests.length, 2);
-  assert.equal(requests[0].stream, false);
+  assert.equal(requests[0].stream, true);
   assert.equal(requests[0].cache_prompt, true);
   assert.equal(requests[1].stream, true);
   assert.equal(requests[1].cache_prompt, true);
   assert.ok(requests[1].messages[0].content.startsWith(requests[0].messages[0].content));
-  assert.equal(out.kv_fill_cached_tokens, 126);
-  assert.ok(out.kv_fill_ms >= 0);
+  assert.deepEqual(out.resident_context_response, {
+    ok: true,
+    output_tokens: 8,
+    reused_tokens: 126,
+    recomputed_prefix_tokens: 2,
+    suffix_tokens: 6,
+    prompt_tokens: 8,
+    prompt_ms: 40,
+    prompt_tps: 200,
+    response_latency_ms: 20,
+    total_request_ms: 40,
+    error: null,
+  });
 });
 
-test("runFromPayload preserves a KV-fill transport timeout cause and stops before the measured stream", async () => {
-  let streamed = false;
+test("runFromPayload keeps a resident-response transport failure advisory", async () => {
+  let streamCalls = 0;
   const workloadFetchImpl = async (url, init) => {
     const body = JSON.parse(init.body);
     if (url.endsWith("/apply-template")) {
@@ -256,22 +271,84 @@ test("runFromPayload preserves a KV-fill transport timeout cause and stops befor
     baseUrl: "http://127.0.0.1:18080",
     prompt: "baseline",
     maxTokens: 8,
-    workloadKind: "kv-fill",
-    kvFillTargetTokens: 128,
+    workloadKind: "kv-cache-fill",
+    workloadTargetTokens: 128,
   }, {
     workloadFetchImpl,
-    fetchImpl: async () => {
-      throw new TypeError("fetch failed", { cause });
-    },
+    eraseSlot: async () => null,
     streamFetchImpl: async () => {
-      streamed = true;
-      throw new Error("measured stream should not run");
+      streamCalls += 1;
+      if (streamCalls === 2) {
+        throw new TypeError("fetch failed", { cause });
+      }
+      return {
+        ok: true,
+        status: 200,
+        body: streamParts([
+          'data: {"choices":[{"delta":{"content":"ok"}}],"timings":{"prompt_n":128,"prompt_ms":640,"predicted_n":8,"predicted_ms":400,"predicted_per_second":20,"cache_n":0}}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+      };
     },
   });
 
-  assert.equal(out.ok, false);
-  assert.match(out.error ?? "", /^KV fill failed: fetch failed/);
-  assert.match(out.error ?? "", /UND_ERR_HEADERS_TIMEOUT/);
-  assert.match(out.error ?? "", /Headers Timeout Error/);
-  assert.equal(streamed, false);
+  assert.equal(out.ok, true);
+  assert.equal(streamCalls, 2);
+  assert.equal(out.resident_context_response.ok, false);
+  assert.match(out.resident_context_response.error ?? "", /UND_ERR_HEADERS_TIMEOUT/);
+  assert.match(out.resident_context_response.error ?? "", /Headers Timeout Error/);
+});
+
+test("a failed resident response discards partial cache and timing evidence", async () => {
+  let streamCalls = 0;
+  const workloadFetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (url.endsWith("/apply-template")) {
+      return { ok: true, status: 200, json: async () => ({ prompt: body.messages[0].content }) };
+    }
+    const count = String(body.content).trim().split(/\s+/).filter(Boolean).length;
+    return { ok: true, status: 200, json: async () => ({ tokens: Array.from({ length: count }, (_, i) => i) }) };
+  };
+  const out = await runFromPayload({
+    baseUrl: "http://127.0.0.1:18080",
+    prompt: "baseline",
+    maxTokens: 8,
+    workloadKind: "kv-cache-fill",
+    workloadTargetTokens: 128,
+  }, {
+    workloadFetchImpl,
+    eraseSlot: async () => null,
+    nowMs: (() => {
+      let now = 0;
+      return () => (now += 10);
+    })(),
+    streamFetchImpl: async () => {
+      streamCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        body: streamParts([
+          streamCalls === 1
+            ? 'data: {"choices":[{"delta":{"content":"ok"}}],"timings":{"prompt_n":128,"prompt_ms":640,"prompt_per_second":200,"predicted_n":8,"predicted_ms":400,"predicted_per_second":20,"cache_n":0}}\n\n'
+            : 'data: {"choices":[{"delta":{"content":null}}],"timings":{"prompt_n":8,"prompt_ms":40,"prompt_per_second":200,"predicted_n":8,"predicted_ms":400,"predicted_per_second":20,"cache_n":126}}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+      };
+    },
+  });
+
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.resident_context_response, {
+    ok: false,
+    output_tokens: 8,
+    reused_tokens: null,
+    recomputed_prefix_tokens: null,
+    suffix_tokens: null,
+    prompt_tokens: null,
+    prompt_ms: null,
+    prompt_tps: null,
+    response_latency_ms: null,
+    total_request_ms: null,
+    error: "first visible output was not observed",
+  });
 });

@@ -15,13 +15,13 @@ const meta = { path: "C:/models/test.gguf", model: "test", variant: "Q4_K_M", se
 const cfg = { hardware: { vram_budget_mib: 12000, cpu_cores_physical: 4, cpu_threads_logical: 8, system_ram_available_mib: 32000 }, base_args: "--no-mmap", context_candidates: [{ ctx: 4096, kv: "q8_0" }, { ctx: 8192, kv: "q8_0" }], planning: { workload_sweeps: { prefill_micro_tokens: [2048], kv_fill_ratios: [0.5], context_reserve_tokens: 512 } }, bench: { n_predict: 128 } };
 const catalogs = { modelsCatalog: [], presets: {} };
 const compareTarget = { contextTokens: 4096, contextProvenance: "test", parallelism: 1, parallelismProvenance: "test", primaryKvProfile: "q8_0", primaryKvProfileProvenance: "test" };
-const optimizeTarget = { ...compareTarget, workloadKind: "prefill", targetTokens: 2048, targetTokensProvenance: "test", minimumObservedTokens: 1024, minimumObservedTokensProvenance: "test" };
+const optimizeTarget = { ...compareTarget, workloadKind: "kv-cache-fill", targetTokens: 2048, targetTokensProvenance: "test", minimumObservedTokens: 1024, minimumObservedTokensProvenance: "test" };
 
 test("artifact identity parity covers baseline, load-curves, exhaustive, optimize, and compare contracts", () => {
   const options = [
     { benchmarkScope: "baseline" },
-    { benchmarkScope: "load-curves", workloadSweep: "prefill" },
-    { benchmarkScope: "exhaustive", workloadSweep: "all" },
+    { benchmarkScope: "load-curves", workloadSweep: "kv-cache-fill" },
+    { benchmarkScope: "exhaustive", workloadSweep: "kv-cache-fill" },
     { benchmarkScope: "optimize-model", model: "test", optimizeTarget },
     { benchmarkScope: "compare-models", compareTarget },
   ];

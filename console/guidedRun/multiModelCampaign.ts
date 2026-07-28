@@ -20,7 +20,7 @@ export type CapabilityClassFilter = CapabilityClass | null;
 export interface MultiModelTarget {
   contextTokens: number;
   parallelism: number;
-  workloadKind: "kv-fill" | "prefill";
+  workloadKind: "kv-cache-fill";
   targetTokens: number;
   targetTokensProvenance?: string;
   minimumObservedTokens: number;

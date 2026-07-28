@@ -897,7 +897,7 @@ export function MultiModelCampaignView({ campaign, onExit }: Props) {
         target: context capacity {campaign.target.contextTokens.toLocaleString("en-US")} | validation depth {campaign.target.targetTokens.toLocaleString("en-US")}
       </Text>
       <Text dimColor>
-        method: {campaign.target.workloadKind} | parallel {campaign.target.parallelism} | KV {campaign.target.primaryKvProfile} |
+        method: KV cache fill | parallel {campaign.target.parallelism} | KV {campaign.target.primaryKvProfile} |
         floor {campaign.evalFloorProfile} ({campaign.evalFloorTps} tok/s)
       </Text>
 
@@ -969,7 +969,7 @@ export function MultiModelCampaignView({ campaign, onExit }: Props) {
       )}
 
       {status === "no-candidates" && (
-        <Box marginTop={1}><Text color="yellow">No model reached the selected eval floor in the initial check.</Text></Box>
+        <Box marginTop={1}><Text color="yellow">No model reached the selected generation floor in the initial check.</Text></Box>
       )}
       {status === "incomplete" && (
         <Box marginTop={1}><Text color="yellow">Target validation is incomplete, so no cross-model recommendation was published.</Text></Box>

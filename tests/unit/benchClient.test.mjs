@@ -393,7 +393,7 @@ test("runStreamingChatCompletion separates server timing from client delivery", 
   assert.equal(result.latency.e2e_latency_ms, 80);
 });
 
-test("runStreamingChatCompletion keeps measured timings after stale KV-fill progress", async () => {
+test("runStreamingChatCompletion keeps measured timings after stale prior-request progress", async () => {
   const result = await runStreamingChatCompletion({
     baseUrl: "http://127.0.0.1:18080",
     request: buildChatCompletionRequest({ prompt: "hi", maxTokens: 4 }),

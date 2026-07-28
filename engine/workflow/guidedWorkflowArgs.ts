@@ -3,7 +3,7 @@
 // silently losing explicit target/provenance inputs.
 
 export type GuidedWorkflowCommand = "all" | "report" | "rerun";
-export type WorkloadSweep = "baseline" | "prefill" | "kv-fill" | "all";
+export type WorkloadSweep = "baseline" | "kv-cache-fill";
 export type BenchmarkScope =
   | "baseline"
   | "load-curves"
@@ -26,7 +26,7 @@ export type EvalFloorProfile =
   | "fast-chat"
   | "coding-agent"
   | "ultra-fast";
-export type TargetWorkloadKind = "prefill" | "kv-fill";
+export type TargetWorkloadKind = "kv-cache-fill";
 export type KvProfile = "f16" | "q8_0";
 export type LimitedPlacementTargetPolicy = "off" | "fastest" | "fastest-with-slower-retry" | "all";
 
@@ -81,7 +81,7 @@ export interface GuidedWorkflowOptions {
   downloadRetention: DownloadRetention;
 }
 
-const workloadSweeps = new Set<WorkloadSweep>(["baseline", "prefill", "kv-fill", "all"]);
+const workloadSweeps = new Set<WorkloadSweep>(["baseline", "kv-cache-fill"]);
 const benchmarkScopes = new Set<BenchmarkScope>([
   "baseline",
   "load-curves",
@@ -107,7 +107,7 @@ const evalFloorProfiles = new Set<EvalFloorProfile>([
   "coding-agent",
   "ultra-fast",
 ]);
-const targetWorkloadKinds = new Set<TargetWorkloadKind>(["prefill", "kv-fill"]);
+const targetWorkloadKinds = new Set<TargetWorkloadKind>(["kv-cache-fill"]);
 const kvProfiles = new Set<KvProfile>(["f16", "q8_0"]);
 const limitedPlacementTargetPolicies = new Set<LimitedPlacementTargetPolicy>([
   "off", "fastest", "fastest-with-slower-retry", "all",

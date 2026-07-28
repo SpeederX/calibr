@@ -249,7 +249,7 @@ function modelEvidenceIssuesHtml(decision) {
 
 const AXIS_LABELS = {
   targetEvalTps:"Faster generation",
-  targetPreparationMs:"Faster context preparation",
+  targetPreparationMs:"Faster KV cache fill",
   attributableVramMib:"Lower VRAM",
   ramUsedPeakMib:"Lower RAM",
   sharedClass:"Lower shared-memory pressure",
@@ -463,11 +463,12 @@ function renderSummary() {
   const target = [
     finite(constraints.contextTokens) !== null ? `<span class="tag"><b>${helpHtml("Context", "Maximum context window configured for the run. It is not proof that the full window was filled.")}</b>${fmt(constraints.contextTokens, 0)} tokens</span>` : "",
     finite(constraints.parallelism) !== null ? `<span class="tag"><b>${helpHtml("Parallel", "Number of requests the server was configured to process concurrently.")}</b>${fmt(constraints.parallelism, 0)}</span>` : "",
-    finite(constraints.evalFloorTps) !== null ? `<span class="tag"><b>${helpHtml("Eval floor", "Minimum measured generation speed required for recommendation eligibility.")}</b>${constraints.evalFloorProfile === "crawl" ? "> " : ">= "}${fmtTps(constraints.evalFloorTps)}</span>` : "",
+    finite(constraints.evalFloorTps) !== null ? `<span class="tag"><b>${helpHtml("Generation floor", "Minimum measured generation speed required for recommendation eligibility.")}</b>${constraints.evalFloorProfile === "crawl" ? "> " : ">= "}${fmtTps(constraints.evalFloorTps)}</span>` : "",
     constraints.evalFloorProfile ? `<span class="tag"><b>Profile</b>${esc(humanClass(constraints.evalFloorProfile))}</span>` : "",
-    ...required.map(workload => `<span class="tag"><b>${workload.kind === "kv-fill"
-      ? helpHtml("KV fill", "Fills the prompt cache near the target depth, then measures generation after the cached prefix is reused.")
-      : helpHtml("Prefill", "Processes a long prompt from an empty cache to measure context preparation.")}</b>${finite(workload.targetTokens) === null ? "required" : fmt(workload.targetTokens, 0) + " tokens"}</span>`),
+    ...required.map(workload => `<span class="tag"><b>${helpHtml(
+      workloadDefinitionLabel(workload),
+      workloadDefinitionHelp(workload),
+    )}</b>${finite(workload.targetTokens) === null ? "required" : fmt(workload.targetTokens, 0) + " tokens"}</span>`),
   ].filter(Boolean).join("");
   reportDocument.getElementById("summary-content").innerHTML = `
     <p class="lede">${esc(summaryLead)}</p>
@@ -483,7 +484,8 @@ function renderSummary() {
 
 function optionHtml(option, decision) {
   const axes = option.axes;
-  const prepLabel = axes?.targetPreparationSource === "kv_fill_ms" ? "KV fill" : "Context preparation";
+  const targetRow = rankingTargetRowOf(option.alternative, decision) || option.row;
+  const prepLabel = targetPreparationLabel(axes?.targetPreparationSource, targetRow);
   const id = option.alternative?.candidate?.runConfigId || option.row?.id || "unavailable";
   const args = option.row?.extra_args || "";
   const capability = finite(option.alternative?.capabilityTotalParams ?? option.alternative?.candidate?.capabilityTotalParams);
@@ -509,13 +511,16 @@ function optionHtml(option, decision) {
     <h3 class="option-name">${esc(option.name)}</h3>
     <p class="option-model"><b>${esc(option.subtitle)}</b><br>${configDescriptor(option.row)}${capability ? `<br>${fmt(capability / 1e9, 2)}B measured parameters` : ""}</p>
     <div class="axis-grid">
-      <div class="axis"><b>${fmtTps(axes?.targetEvalTps ?? option.alternative?.rankingEvalTps ?? option.row?.eval_tps)}</b><span>${helpHtml("generation at target", "Measured token-generation throughput after the target workload. Higher is better.")}</span></div>
-      <div class="axis"><b>${fmtMs(axes?.targetPreparationMs ?? option.row?.kv_fill_ms ?? option.row?.server_prefill_ms)}</b><span>${helpHtml(prepLabel, "Elapsed context-preparation time for the required target workload. Lower is better.")}</span></div>
+      <div class="axis"><b>${fmtMs(axes?.targetPreparationMs ?? measuredPreparation(targetRow))}</b><span>${helpHtml(prepLabel + " time", "Elapsed prompt processing time for the required workload. Lower is better when target depth and hardware are comparable.")}</span></div>
+      <div class="axis"><b>${fmtTps(targetRow?.prompt_tps)}</b><span>${helpHtml("KV cache fill speed", "Prompt tokens processed per second in the main measured workload.")}</span></div>
+      <div class="axis"><b>${fmtMs(targetRow?.eval_ms)}</b><span>${helpHtml("generation time", "Server-reported time spent generating the main measured output.")}</span></div>
+      <div class="axis"><b>${fmtTps(axes?.targetEvalTps ?? option.alternative?.rankingEvalTps ?? targetRow?.eval_tps)}</b><span>${helpHtml("generation speed", "Measured token-generation throughput in the main workload. Higher is better.")}</span></div>
       <div class="axis"><b>${fmtMib(axes?.attributableVramMib)}</b><span>${helpHtml("attributable VRAM", "Peak VRAM attributed to the benchmark above the measured system baseline. Lower is better when throughput is acceptable.")}</span></div>
       <div class="axis"><b>${fmtMib(axes?.ramUsedPeakMib ?? option.row?.ram_used_peak_mib)}</b><span>RAM peak</span></div>
       <div class="axis"><b>${fmtMib(axes?.sharedPeakMib ?? option.row?.shared_peak_mib)}</b><span>${helpHtml("shared growth", "Peak WDDM shared-memory growth above the pre-run baseline. It is evidence of memory pressure, not an autonomous failure verdict.")}</span></div>
       <div class="axis"><b>${esc(humanClass(axes?.sharedClass || "not classified"))}</b><span>${helpHtml("shared-memory evidence", "Baseline-adjusted shared-memory growth interpreted in the policy evidence class recorded by the engine.")}</span></div>
     </div>
+    ${residentContextAdvisoryHtml(targetRow)}
     ${launcherFor(option, decision)}
     <details><summary>Configuration details</summary><div>${exactIdentityDetails}${configDetails}${sharedTotals}</div></details>
   </article>`;
@@ -578,7 +583,10 @@ function renderCoverage() {
     const candidates = coverageCandidates(decision);
     const required = Array.isArray(decision?.constraints?.requiredWorkloads) ? decision.constraints.requiredWorkloads : [];
     if (!candidates.length) continue;
-    const headers = [{ id:"baseline", label:"Baseline" }, ...required.map(item => ({ id:item.id, label:(item.kind === "kv-fill" ? "KV fill" : "Prefill") + (finite(item.targetTokens) === null ? "" : ` ${fmt(item.targetTokens, 0)}`) }))];
+    const headers = [{ id:"baseline", label:"Baseline" }, ...required.map(item => ({
+      id:item.id,
+      label:workloadDefinitionLabel(item) + (finite(item.targetTokens) === null ? "" : ` ${fmt(item.targetTokens, 0)}`),
+    }))];
     const rows = candidates.map(candidate => {
       const row = candidate?.candidate?.baseline || {};
       const identity = decision?._layer2
@@ -612,16 +620,16 @@ const COMPARISON_METRICS = Object.freeze([
     direction:"higher",
     explanation:"Measured token-generation throughput after the target workload. Higher is better.",
     format:fmtTps,
-    delta:(value => "eval " + signedDelta(value, "tokens/s", 2)),
+    delta:(value => "generation " + signedDelta(value, "tokens/s", 2)),
   },
   {
     key:"preparation",
-    label:"Context preparation",
-    shortLabel:"Context prep",
+    label:"KV cache fill time",
+    shortLabel:"KV cache fill",
     direction:"lower",
-    explanation:"Elapsed preparation time for the required prefill or KV-fill workload. Lower is better.",
+    explanation:"Elapsed prompt processing time for the required KV cache fill workload. Legacy prefill and KV-fill rows retain their older preparation clocks and remain separate workload slices.",
     format:fmtMs,
-    delta:(value => "prep " + signedDelta(value, "ms", 0)),
+    delta:(value => "fill " + signedDelta(value, "ms", 0)),
   },
   {
     key:"vram",
@@ -732,10 +740,7 @@ function comparisonMetrics(alternative, row, decision) {
   const targetRow = alternative ? rankingTargetRowOf(alternative, decision) : row;
   return {
     generation:finite(axes?.targetEvalTps ?? alternative?.rankingEvalTps ?? targetRow?.eval_tps),
-    preparation:finite(axes?.targetPreparationMs
-      ?? (targetRow?.workload_kind === "kv-fill"
-        ? targetRow?.kv_fill_ms
-        : (targetRow?.server_prefill_ms ?? targetRow?.prompt_ms))),
+    preparation:finite(axes?.targetPreparationMs ?? measuredPreparation(targetRow)),
     vram:finite(axes?.attributableVramMib
       ?? targetRow?.vram_process_peak_mib ?? targetRow?.vram_total_peak_mib ?? targetRow?.vram_peak_mib),
     ram:finite(axes?.ramUsedPeakMib ?? targetRow?.ram_used_peak_mib),
@@ -910,7 +915,7 @@ function radarHtml(first, second) {
   return '<div class="radar-panel">'
     + '<svg viewBox="0 0 420 300" role="img" aria-labelledby="radar-title radar-description">'
     + '<title id="radar-title">Relative shape of the two selected measured configurations</title>'
-    + '<desc id="radar-description">Each available axis is normalized only between the two selected options. Generation extends outward when higher; preparation and memory extend outward when lower.'
+    + '<desc id="radar-description">Each available axis is normalized only between the two selected options. Generation extends outward when higher; KV cache fill time and memory extend outward when lower.'
     + (unavailableLabels.length ? ' Unavailable axes: ' + esc(unavailableLabels.join(", ")) + '.' : '') + '</desc>'
     + rings + axes
     + '<polygon class="radar-shape-a" points="' + firstPoints + '"></polygon>'
@@ -1005,13 +1010,75 @@ function renderComparison() {
 function workloadLabel(row) {
   if (row?.control_kind === "vanilla") return "Raw llama.cpp control";
   if (row?.control_kind === "vanilla-matched") return "Matched control";
-  if (row?.workload_kind === "kv-fill") return "KV fill";
-  if (row?.workload_kind === "prefill") return "Prefill";
+  if (row?.workload_kind === "kv-cache-fill") return "KV cache fill";
+  if (row?.workload_kind === "kv-fill") return "Legacy KV-fill";
+  if (row?.workload_kind === "prefill") return "Legacy prefill";
   return "Baseline";
 }
 
+function workloadDefinitionLabel(workload) {
+  const kind = String(workload?.kind || "").trim().toLowerCase();
+  if (kind === "kv-cache-fill") return "KV cache fill";
+  if (kind === "kv-fill") return "Legacy KV-fill";
+  if (kind === "prefill") return "Legacy prefill";
+  return humanClass(kind || "workload");
+}
+
+function workloadDefinitionHelp(workload) {
+  const kind = String(workload?.kind || "").trim().toLowerCase();
+  if (kind === "kv-cache-fill") {
+    return "Processes the full target prompt from an empty slot, then measures generation in the same main request.";
+  }
+  if (kind === "kv-fill") {
+    return "Legacy two-request cache-fill workload retained only for historical result compatibility.";
+  }
+  if (kind === "prefill") {
+    return "Legacy prompt-only workload retained only for historical result compatibility.";
+  }
+  return "Recorded benchmark workload.";
+}
+
+function targetPreparationLabel(source, row) {
+  if (source === "prompt_ms" || row?.workload_kind === "kv-cache-fill") return "KV cache fill";
+  if (source === "kv_fill_ms" || row?.workload_kind === "kv-fill") return "Legacy KV-fill";
+  if (source === "server_prefill_ms" || row?.workload_kind === "prefill") return "Legacy prefill";
+  return "Prompt processing";
+}
+
 function measuredPreparation(row) {
-  return finite(row?.workload_kind === "kv-fill" ? row?.kv_fill_ms : (row?.server_prefill_ms ?? row?.prompt_ms));
+  if (row?.workload_kind === "kv-fill") return finite(row?.kv_fill_ms);
+  if (row?.workload_kind === "prefill") return finite(row?.server_prefill_ms ?? row?.prompt_ms);
+  return finite(row?.prompt_ms);
+}
+
+function residentContextResponseOf(row) {
+  const response = row?.resident_context_response;
+  return response && typeof response === "object" ? response : null;
+}
+
+function residentContextLatency(row) {
+  const response = residentContextResponseOf(row);
+  return response?.ok === true ? finite(response?.response_latency_ms) : null;
+}
+
+function residentContextAdvisoryHtml(row) {
+  const response = residentContextResponseOf(row);
+  if (!response) return "";
+  const output = finite(response?.output_tokens);
+  const suffix = output === null ? "recorded probe" : `${fmt(output, 0)}-token probe`;
+  if (response?.ok !== true) {
+    return '<div class="notice warn"><b>Resident-context response latency unavailable.</b> '
+      + esc(response?.error || "The short follow-up probe did not produce a valid visible output event.")
+      + " This advisory probe is outside ranking.</div>";
+  }
+  return '<div class="notice"><b>Resident-context response latency: ' + fmtMs(response?.response_latency_ms)
+    + ".</b> " + esc(suffix) + "; advisory, outside ranking."
+    + "<br><span class=\"muted\">Reused " + fmt(response?.reused_tokens, 0)
+    + " tokens; recomputed prefix " + fmt(response?.recomputed_prefix_tokens, 0)
+    + "; suffix " + fmt(response?.suffix_tokens, 0)
+    + "; incremental prompt " + fmt(response?.prompt_tokens, 0) + " tokens / " + fmtMs(response?.prompt_ms)
+    + " / " + fmtTps(response?.prompt_tps) + "; total request " + fmtMs(response?.total_request_ms)
+    + ".</span></div>";
 }
 
 function measuredVram(row) {
@@ -1066,10 +1133,12 @@ function leaderboardModelLabel(row) {
 
 const LEADERBOARD_COLUMNS = Object.freeze([
   { key:"model", label:"Model and configuration", numeric:false, defaultDirection:"asc", explanation:"Exact model identity and measured run configuration." },
-  { key:"workload", label:"Workload", numeric:false, defaultDirection:"asc", explanation:"Recorded baseline, prefill, KV-fill, or control workload." },
+  { key:"workload", label:"Workload", numeric:false, defaultDirection:"asc", explanation:"Recorded KV cache fill, baseline, legacy workload, or control." },
   { key:"status", label:"Status", numeric:false, defaultDirection:"asc", explanation:"Whether this result row completed with valid measurements." },
-  { key:"eval", label:"Eval", numeric:true, defaultDirection:"desc", explanation:"Measured token-generation throughput in tokens per second. Higher values sort first by default." },
-  { key:"preparation", label:"Preparation", numeric:true, defaultDirection:"asc", explanation:"Measured context-preparation time in milliseconds. Lower values sort first by default." },
+  { key:"promptMs", label:"KV cache fill (ms)", numeric:true, defaultDirection:"asc", explanation:"Main-request prompt_ms. For the new workload this is the KV cache fill time. Lower values sort first by default only inside a matching workload slice." },
+  { key:"promptTps", label:"KV cache fill (tokens/s)", numeric:true, defaultDirection:"desc", explanation:"Main-request prompt_tps. Higher values sort first by default only inside a matching workload slice." },
+  { key:"evalMs", label:"Generation (ms)", numeric:true, defaultDirection:"asc", explanation:"Main-request eval_ms for the recorded output length. Lower values sort first by default only inside a matching workload slice." },
+  { key:"evalTps", label:"Generation (tokens/s)", numeric:true, defaultDirection:"desc", explanation:"Main-request eval_tps. Higher values sort first by default." },
   { key:"vram", label:"VRAM peak", numeric:true, defaultDirection:"asc", explanation:"Absolute peak VRAM in MiB. Lower values sort first by default." },
   { key:"ram", label:"RAM peak", numeric:true, defaultDirection:"asc", explanation:"Absolute peak host RAM in MiB. Lower values sort first by default." },
   { key:"shared", label:"Shared", numeric:true, defaultDirection:"asc", explanation:"Peak WDDM shared-memory growth above the pre-run baseline, in MiB. Lower values sort first by default." },
@@ -1085,7 +1154,7 @@ const leaderboardState = {
   model:"all",
   workload:"all",
   status:"all",
-  sortKey:"eval",
+  sortKey:"evalTps",
   sortDirection:"desc",
 };
 
@@ -1093,8 +1162,10 @@ function leaderboardSortValue(row, key) {
   if (key === "model") return leaderboardModelLabel(row) + " " + configDescriptor(row);
   if (key === "workload") return workloadLabel(row);
   if (key === "status") return measuredStatusText(row);
-  if (key === "eval") return finite(row?.eval_tps);
-  if (key === "preparation") return measuredPreparation(row);
+  if (key === "promptMs") return finite(row?.prompt_ms);
+  if (key === "promptTps") return finite(row?.prompt_tps);
+  if (key === "evalMs") return finite(row?.eval_ms);
+  if (key === "evalTps") return finite(row?.eval_tps);
   if (key === "vram") return measuredVram(row);
   if (key === "ram") return finite(row?.ram_used_peak_mib);
   if (key === "shared") return finite(row?.shared_peak_mib);
@@ -1162,8 +1233,10 @@ function leaderboardRowHtml(row, position) {
     + '<td><div class="config-title">' + esc(leaderboardModelLabel(row)) + '</div><div class="config-subtitle">' + configDescriptor(row) + '</div></td>'
     + '<td>' + esc(workloadLabel(row)) + '</td>'
     + '<td>' + leaderboardStatusHtml(row) + '</td>'
+    + '<td class="num">' + fmtMs(row?.prompt_ms) + '</td>'
+    + '<td class="num">' + fmtTps(row?.prompt_tps) + '</td>'
+    + '<td class="num">' + fmtMs(row?.eval_ms) + '</td>'
     + '<td class="num">' + fmtTps(row?.eval_tps) + '</td>'
-    + '<td class="num">' + fmtMs(measuredPreparation(row)) + '</td>'
     + '<td class="num">' + fmtMib(measuredVram(row)) + '</td>'
     + '<td class="num">' + fmtMib(row?.ram_used_peak_mib) + '</td>'
     + '<td class="num">' + fmtMib(row?.shared_peak_mib) + '</td></tr>';
@@ -1193,6 +1266,9 @@ function positiveRecordedNumber(value) {
 }
 
 function leaderboardSliceTarget(row, workloadKind) {
+  if (workloadKind === "kv-cache-fill") {
+    return positiveRecordedNumber(row?.workload_target_tokens) ?? positiveRecordedNumber(row?.target_tokens);
+  }
   if (workloadKind === "kv-fill") {
     return positiveRecordedNumber(row?.kv_fill_target_tokens) ?? positiveRecordedNumber(row?.target_tokens);
   }
@@ -1218,7 +1294,7 @@ function leaderboardWorkloadSlice(row) {
     ?? positiveRecordedNumber(row?.effective_n_parallel);
   const cacheTypeK = String(row?.requested_cache_type_k || "").trim().toLowerCase();
   const cacheTypeV = String(row?.requested_cache_type_v || "").trim().toLowerCase();
-  const targetRequired = workloadKind === "kv-fill" || workloadKind === "prefill";
+  const targetRequired = workloadKind === "kv-cache-fill" || workloadKind === "kv-fill" || workloadKind === "prefill";
   const comparable = workloadKind !== "unknown"
     && Boolean(workloadId)
     && (!targetRequired || targetTokens !== null)
@@ -1237,10 +1313,12 @@ function leaderboardWorkloadSlice(row) {
   if (!comparable) {
     fingerprint.push(rowReference(row)?.key || `unlinked-row-${VIEW.indexOf(row)}`);
   }
-  const workloadTitle = workloadKind === "kv-fill"
-    ? "KV fill"
+  const workloadTitle = workloadKind === "kv-cache-fill"
+    ? "KV cache fill"
+    : workloadKind === "kv-fill"
+      ? "Legacy KV-fill"
     : workloadKind === "prefill"
-      ? "Prefill"
+      ? "Legacy prefill"
       : workloadKind === "baseline"
         ? (row?.control_kind ? workloadLabel(row) : "Baseline")
         : humanClass(workloadKind);
@@ -1252,8 +1330,9 @@ function leaderboardWorkloadSlice(row) {
     contextTokens === null ? "Context not recorded" : `${fmt(contextTokens, 0)} context`,
     parallelism === null ? "Parallelism not recorded" : `parallel ${fmt(parallelism, 0)}`,
     `KV ${kvProfile}`,
+    workloadKind === "kv-fill" || workloadKind === "prefill" ? "legacy workload contract" : "",
     comparable ? "comparable dimensions recorded" : "comparability incomplete",
-  ].join(" | ");
+  ].filter(Boolean).join(" | ");
   return {
     key:fingerprint.join("\u001f"),
     title,
@@ -1265,9 +1344,9 @@ function leaderboardWorkloadSlice(row) {
 }
 
 function leaderboardSliceSort(left, right) {
-  const kindOrder = { baseline:0, prefill:1, "kv-fill":2, unknown:3 };
-  const leftKind = kindOrder[left.workloadKind] ?? 3;
-  const rightKind = kindOrder[right.workloadKind] ?? 3;
+  const kindOrder = { baseline:0, "kv-cache-fill":1, prefill:2, "kv-fill":3, unknown:4 };
+  const leftKind = kindOrder[left.workloadKind] ?? 4;
+  const rightKind = kindOrder[right.workloadKind] ?? 4;
   return leftKind - rightKind
     || (left.targetTokens ?? Number.MAX_SAFE_INTEGER) - (right.targetTokens ?? Number.MAX_SAFE_INTEGER)
     || left.title.localeCompare(right.title, undefined, { numeric:true, sensitivity:"base" })
@@ -1403,10 +1482,13 @@ function renderLeaderboard() {
 
 const MEASURED_COLUMNS = Object.freeze([
   { key:"model", label:"Model and configuration", numeric:false, explanation:"Exact model identity and the user-facing run configuration." },
-  { key:"workload", label:"Workload", numeric:false, explanation:"The measured baseline, prefill, KV-fill, or control workload." },
+  { key:"workload", label:"Workload", numeric:false, explanation:"The measured KV cache fill, baseline, clearly labeled legacy workload, or control." },
   { key:"status", label:"Status", numeric:false, explanation:"Whether this result row completed with valid measurements." },
-  { key:"eval", label:"Eval", numeric:true, explanation:"Measured token-generation throughput. Higher is better." },
-  { key:"preparation", label:"Preparation", numeric:true, explanation:"Measured context-preparation time for this workload. Lower is better." },
+  { key:"promptMs", label:"KV cache fill (ms)", numeric:true, explanation:"Main-request prompt_ms. For the new workload this is the KV cache fill time." },
+  { key:"promptTps", label:"KV cache fill (tokens/s)", numeric:true, explanation:"Main-request prompt_tps. For the new workload this is the KV cache fill speed." },
+  { key:"evalMs", label:"Generation (ms)", numeric:true, explanation:"Main-request eval_ms for the recorded output length." },
+  { key:"evalTps", label:"Generation (tokens/s)", numeric:true, explanation:"Main-request eval_tps. Higher is better for matching workloads." },
+  { key:"resident", label:"Resident-context response latency", numeric:true, explanation:"Client request start to first visible output for the nested 8-token follow-up probe. Advisory and outside ranking." },
   { key:"vram", label:"VRAM peak", numeric:true, explanation:"Peak VRAM reported for this result row." },
   { key:"ram", label:"RAM peak", numeric:true, explanation:"Peak host RAM observed for this result row." },
   { key:"shared", label:"Shared", numeric:true, explanation:"Peak WDDM shared-memory growth above the pre-run baseline." },
@@ -1424,8 +1506,11 @@ function measuredSortValue(row, key) {
   if (key === "model") return modelIdentityLabel({ model:row?.model, variant:row?.variant, modelPath:row?.model_path }) + " " + configDescriptor(row);
   if (key === "workload") return workloadLabel(row);
   if (key === "status") return measuredStatusText(row);
-  if (key === "eval") return finite(row?.eval_tps);
-  if (key === "preparation") return measuredPreparation(row);
+  if (key === "promptMs") return finite(row?.prompt_ms);
+  if (key === "promptTps") return finite(row?.prompt_tps);
+  if (key === "evalMs") return finite(row?.eval_ms);
+  if (key === "evalTps") return finite(row?.eval_tps);
+  if (key === "resident") return residentContextLatency(row);
   if (key === "vram") return measuredVram(row);
   if (key === "ram") return finite(row?.ram_used_peak_mib);
   if (key === "shared") return finite(row?.shared_peak_mib);
@@ -1464,7 +1549,6 @@ function filteredMeasuredRows() {
 }
 
 function measuredCellHtml(row, key) {
-  const prep = row?.workload_kind === "kv-fill" ? row?.kv_fill_ms : (row?.server_prefill_ms ?? row?.prompt_ms);
   const vram = row?.vram_process_peak_mib ?? row?.vram_total_peak_mib ?? row?.vram_peak_mib;
   const status = row?.ok === true ? '<span class="status ok">Measured</span>' : (row?.ok === false ? '<span class="status bad">Failed</span>' : '<span class="status warn">Unknown</span>');
   const identityLabel = modelIdentityLabel({
@@ -1475,8 +1559,21 @@ function measuredCellHtml(row, key) {
   if (key === "model") return '<div class="config-title">' + esc(identityLabel) + '</div><div class="config-subtitle">' + configDescriptor(row) + '</div>';
   if (key === "workload") return esc(workloadLabel(row));
   if (key === "status") return status;
-  if (key === "eval") return fmtTps(row?.eval_tps);
-  if (key === "preparation") return fmtMs(prep);
+  if (key === "promptMs") return fmtMs(row?.prompt_ms);
+  if (key === "promptTps") return fmtTps(row?.prompt_tps);
+  if (key === "evalMs") return fmtMs(row?.eval_ms);
+  if (key === "evalTps") return fmtTps(row?.eval_tps);
+  if (key === "resident") {
+    const response = residentContextResponseOf(row);
+    if (!response) return "-";
+    if (response?.ok !== true) {
+      return '<span class="status warn" title="' + esc(response?.error || "Probe unavailable")
+        + '">Unavailable</span><div class="config-subtitle">advisory; outside ranking</div>';
+    }
+    return fmtMs(response?.response_latency_ms)
+      + '<div class="config-subtitle">' + fmt(response?.output_tokens, 0)
+      + '-token probe; advisory; outside ranking</div>';
+  }
   if (key === "vram") return fmtMib(vram);
   if (key === "ram") return fmtMib(row?.ram_used_peak_mib);
   if (key === "shared") return fmtMib(row?.shared_peak_mib);

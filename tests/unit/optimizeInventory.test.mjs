@@ -31,7 +31,7 @@ function item(id, workloadId, extra = {}) {
     target_context_provenance: "guided-run-explicit",
     target_parallelism: 1,
     target_parallelism_provenance: "guided-run-explicit",
-    target_workload_kind: "kv-fill",
+    target_workload_kind: "kv-cache-fill",
     target_tokens: 8000,
     target_tokens_provenance: "guided-run-explicit",
     target_minimum_observed_tokens: 7800,
@@ -44,7 +44,7 @@ function item(id, workloadId, extra = {}) {
 
 async function initialize(root) {
   const inventoryPath = join(root, "optimize-model-inventory.json");
-  const items = [item("baseline", "baseline"), item("prefill", "prefill:8000"), item("target", "kv-fill:8000")];
+  const items = [item("baseline", "baseline"), item("target", "kv-cache-fill:8000")];
   const inventory = await initializeOptimizeModelInventory({
     items, inventoryPath, config,
     benchSessionId: session.id, benchSessionStartedAt: session.started, llamaServerVersion: session.llama,
@@ -68,18 +68,25 @@ function resultFrom(item, fingerprint, overrides = {}) {
   };
 }
 
-test("optimize inventory preserves the PowerShell coverage schema and fingerprint", async (t) => {
+test("optimize inventory writes the canonical two-row v3 coverage schema and fingerprint", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "calibr-optimize-inventory-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { inventoryPath, items, inventory } = await initialize(root);
-  assert.equal(inventory.schema_version, 2);
-  assert.equal(inventory.summary.total, 3);
-  assert.deepEqual(inventory.summary, { total: 3, planned: 3, observed: 0, failed: 0, skipped: 0, not_applicable: 0 });
+  assert.equal(inventory.schema_version, 3);
+  assert.equal(inventory.summary.total, 2);
+  assert.deepEqual(inventory.summary, { total: 2, planned: 2, observed: 0, failed: 0, skipped: 0, not_applicable: 0 });
   assert.equal(inventory.target_fingerprint, optimizeModelTargetFingerprint(items[0], "best-balanced-config", "fast-chat"));
   assert.equal(inventory.policy_contract.constraints.contextFloorTokens, 4096);
   assert.equal(inventory.policy_contract.constraints.contextFloorProvenance, "preset:chat");
-  assert.equal(inventory.entries[1].result_path, "runs/prefill.json");
-  assert.deepEqual(inventory.policy_contract.constraints.requiredWorkloads.map((workload) => workload.id), ["prefill:8000", "kv-fill:8000"]);
+  assert.equal(inventory.entries[1].result_path, "runs/target.json");
+  assert.deepEqual(inventory.policy_contract.constraints.requiredWorkloads, [{
+    id: "kv-cache-fill:8000",
+    kind: "kv-cache-fill",
+    targetTokens: 8000,
+    provenance: "guided-run-explicit",
+    minimumObservedTokens: 7800,
+    minimumObservedTokensProvenance: "guided-run-explicit",
+  }]);
   assert.equal(existsSync(inventoryPath), true);
   assert.deepEqual(JSON.parse(readFileSync(inventoryPath, "utf8")).summary, inventory.summary);
 });
@@ -95,14 +102,33 @@ test("reads a v1 inventory once and writes schema 2 paths relative to the result
   assert.equal(JSON.parse(readFileSync(inventoryPath, "utf8")).schema_version, 2);
 });
 
+test("reads a legacy v2 inventory without relabelling it as v3", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "calibr-optimize-inventory-v2-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const inventoryPath = join(root, "inventory.json");
+  const legacy = { schema_version: 2, entries: [{ id: "one", result_path: "runs/one.json" }] };
+  await writeFile(inventoryPath, JSON.stringify(legacy), "utf8");
+  const read = await readOptimizeModelInventory(inventoryPath);
+  assert.equal(read.schema_version, 2);
+  assert.deepEqual(JSON.parse(readFileSync(inventoryPath, "utf8")), legacy);
+  await assert.rejects(
+    () => setOptimizeModelInventoryStatus(inventoryPath, "one", "observed"),
+    /legacy optimize-model inventory is read-only/,
+  );
+  await assert.rejects(
+    () => getOptimizeModelGuidedWinnerPolicyInput(inventoryPath, root, "legacy-session"),
+    /legacy optimize-model inventory is read-only/,
+  );
+});
+
 test("status updates atomically preserve coverage accounting", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "calibr-optimize-inventory-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { inventoryPath } = await initialize(root);
   const updated = await setOptimizeModelInventoryStatus(inventoryPath, "target", "not-applicable", "capacity rescue was unnecessary");
-  assert.equal(updated.entries[2].status, "not-applicable");
-  assert.equal(updated.entries[2].status_reason, "capacity rescue was unnecessary");
-  assert.deepEqual(updated.summary, { total: 3, planned: 2, observed: 0, failed: 0, skipped: 0, not_applicable: 1 });
+  assert.equal(updated.entries[1].status, "not-applicable");
+  assert.equal(updated.entries[1].status_reason, "capacity rescue was unnecessary");
+  assert.deepEqual(updated.summary, { total: 2, planned: 1, observed: 0, failed: 0, skipped: 0, not_applicable: 1 });
   assert.equal((await readdir(root)).some((name) => name.endsWith(".tmp")), false);
 });
 
@@ -111,25 +137,22 @@ test("guided winner input rejects a stale or substituted result but marks a miss
   t.after(() => rm(root, { recursive: true, force: true }));
   const { inventoryPath, items, inventory } = await initialize(root);
   await setOptimizeModelInventoryStatus(inventoryPath, "baseline", "observed");
-  await setOptimizeModelInventoryStatus(inventoryPath, "prefill", "observed");
   await setOptimizeModelInventoryStatus(inventoryPath, "target", "observed");
   await mkdir(join(root, "runs"), { recursive: true });
   await writeFile(join(root, "runs", "baseline.json"), JSON.stringify(resultFrom(items[0], inventory.target_fingerprint)), "utf8");
-  await writeFile(join(root, "runs", "prefill.json"), JSON.stringify(resultFrom(items[1], inventory.target_fingerprint)), "utf8");
-  await writeFile(join(root, "runs", "target.json"), JSON.stringify(resultFrom(items[2], inventory.target_fingerprint)), "utf8");
+  await writeFile(join(root, "runs", "target.json"), JSON.stringify(resultFrom(items[1], inventory.target_fingerprint)), "utf8");
   const input = await getOptimizeModelGuidedWinnerPolicyInput(inventoryPath, root, session.id);
   assert.equal(input.candidates.length, 1);
-  assert.equal(input.candidates[0].inventoryStatusByWorkload["kv-fill:8000"], "observed");
-  assert.equal(input.candidates[0].inventoryStatusByWorkload["prefill:8000"], "observed");
+  assert.equal(input.candidates[0].inventoryStatusByWorkload["kv-cache-fill:8000"], "observed");
 
-  await writeFile(join(root, "runs", "target.json"), JSON.stringify(resultFrom(items[2], inventory.target_fingerprint, { bench_session_id: "old-session" })), "utf8");
+  await writeFile(join(root, "runs", "target.json"), JSON.stringify(resultFrom(items[1], inventory.target_fingerprint, { bench_session_id: "old-session" })), "utf8");
   await assert.rejects(() => getOptimizeModelGuidedWinnerPolicyInput(inventoryPath, root, session.id), /does not belong to the inventory session/);
 
-  await writeFile(join(root, "runs", "target.json"), JSON.stringify(resultFrom(items[2], inventory.target_fingerprint)), "utf8");
-  await rm(join(root, "runs", "prefill.json"));
+  await writeFile(join(root, "runs", "target.json"), JSON.stringify(resultFrom(items[1], inventory.target_fingerprint)), "utf8");
+  await rm(join(root, "runs", "target.json"));
   const missing = await getOptimizeModelGuidedWinnerPolicyInput(inventoryPath, root, session.id);
-  assert.equal(missing.candidates[0].inventoryStatusByWorkload["prefill:8000"], "missing");
-  assert.equal(missing.candidates[0].workloads["prefill:8000"], null);
+  assert.equal(missing.candidates[0].inventoryStatusByWorkload["kv-cache-fill:8000"], "missing");
+  assert.equal(missing.candidates[0].workloads["kv-cache-fill:8000"], null);
 });
 
 test("winner input omits baseline-only placements whose target bundle is not applicable", async (t) => {
@@ -138,13 +161,11 @@ test("winner input omits baseline-only placements whose target bundle is not app
   const inventoryPath = join(root, "optimize-model-inventory.json");
   const primary = [
     item("baseline", "baseline"),
-    item("prefill", "prefill:8000"),
-    item("target", "kv-fill:8000"),
+    item("target", "kv-cache-fill:8000"),
   ];
   const omitted = [
     item("limited-baseline", "baseline", { run_config_id: "config-b" }),
-    item("limited-prefill", "prefill:8000", { run_config_id: "config-b" }),
-    item("limited-target", "kv-fill:8000", { run_config_id: "config-b" }),
+    item("limited-target", "kv-cache-fill:8000", { run_config_id: "config-b" }),
   ];
   const inventory = await initializeOptimizeModelInventory({
     items: [...primary, ...omitted], inventoryPath, config,
@@ -154,7 +175,6 @@ test("winner input omits baseline-only placements whose target bundle is not app
   });
   for (const row of primary) await setOptimizeModelInventoryStatus(inventoryPath, row.id, "observed");
   await setOptimizeModelInventoryStatus(inventoryPath, "limited-baseline", "observed");
-  await setOptimizeModelInventoryStatus(inventoryPath, "limited-prefill", "not-applicable", "policy off");
   await setOptimizeModelInventoryStatus(inventoryPath, "limited-target", "not-applicable", "policy off");
   await mkdir(join(root, "runs"), { recursive: true });
   for (const row of primary) {
@@ -173,6 +193,6 @@ test("inventory initialization refuses mixed targets and incomplete placement co
   const root = await mkdtemp(join(tmpdir(), "calibr-optimize-inventory-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const common = { inventoryPath: join(root, "inventory.json"), config, benchSessionId: session.id, benchSessionStartedAt: session.started, llamaServerVersion: session.llama, recommendationCategory: "best-balanced-config", evalFloorProfile: "fast-chat" };
-  await assert.rejects(() => initializeOptimizeModelInventory({ ...common, items: [item("baseline", "baseline")] }), /baseline, prefill target, and KV-fill target workload/);
-  await assert.rejects(() => initializeOptimizeModelInventory({ ...common, items: [item("baseline", "baseline"), item("prefill", "prefill:8000"), item("target", "kv-fill:8000", { variant: "Q4_0" })] }), /exactly one model_path\/variant/);
+  await assert.rejects(() => initializeOptimizeModelInventory({ ...common, items: [item("baseline", "baseline")] }), /baseline and one KV cache fill target workload/);
+  await assert.rejects(() => initializeOptimizeModelInventory({ ...common, items: [item("baseline", "baseline"), item("target", "kv-cache-fill:8000", { variant: "Q4_0" })] }), /exactly one model_path\/variant/);
 });

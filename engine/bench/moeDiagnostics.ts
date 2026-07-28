@@ -6,7 +6,7 @@ import {
   type PlanConfig,
   type PlanItem,
   type PlanOptions,
-  type PlanWorkload,
+  workloadProfilesForContext,
 } from "../planning/planCore.js";
 
 export type MoeDiagnosticWorkloadSweep = NonNullable<PlanOptions["workloadSweep"]>;
@@ -51,11 +51,6 @@ function finite(value: unknown): number | null {
 }
 
 function numberOrZero(value: unknown): number { return finite(value) ?? 0; }
-function integerOr(value: unknown, fallback: number): number {
-  const number = finite(value);
-  return number === null ? fallback : Math.trunc(number);
-}
-
 function sourceContext(source: MoeDiagnosticPlanRow, config: PlanConfig): number {
   const match = /--ctx-size\s+(\d+)/.exec(source.extra_args || "");
   if (match) return Number(match[1]);
@@ -70,37 +65,6 @@ function isCandidateBaselineMoe(row: MoeDiagnosticPlanRow): boolean {
     || (!row.row_role && !row.control_kind && (!row.workload_kind || row.workload_kind === "baseline"));
 }
 
-function workloadProfilesForDiagnosticContext(
-  contextSize: number, config: PlanConfig, mode: MoeDiagnosticWorkloadSweep,
-): PlanWorkload[] {
-  if (mode === "baseline") return [];
-  const settings = config.planning?.workload_sweeps;
-  const maxTarget = Math.max(0, contextSize - integerOr(settings?.context_reserve_tokens, 512)
-    - integerOr(config.bench?.n_predict, 128));
-  const profiles: PlanWorkload[] = [];
-  const seen = new Set<string>();
-  const add = (profile: PlanWorkload): void => {
-    const target = profile.kind === "prefill" ? numberOrZero(profile.prefillTokens) : numberOrZero(profile.kvFillTokens);
-    const key = `${profile.kind}:${target}`;
-    if (target > 0 && target <= maxTarget && !seen.has(key)) { seen.add(key); profiles.push(profile); }
-  };
-  if (mode === "prefill" || mode === "all") {
-    const micro = settings?.prefill_micro_tokens?.length ? settings.prefill_micro_tokens
-      : settings?.prefill_ratios?.length ? [2048]
-        : settings?.prefill_tokens?.length ? settings.prefill_tokens : [2048];
-    for (const value of micro) add({ kind: "prefill", prefillTokens: numberOrZero(value) });
-    for (const value of settings?.prefill_ratios ?? []) {
-      const ratio = finite(value) ?? 0;
-      if (ratio > 0 && ratio < 1) add({ kind: "prefill", prefillTokens: Math.floor(contextSize * ratio) });
-    }
-  }
-  if (mode === "kv-fill" || mode === "all") for (const value of settings?.kv_fill_ratios ?? []) {
-    const ratio = finite(value) ?? 0;
-    if (ratio > 0 && ratio < 1) add({ kind: "kv-fill", kvFillTokens: Math.floor(contextSize * ratio) });
-  }
-  return profiles;
-}
-
 function appendSourceBundle(
   source: MoeDiagnosticPlanRow,
   config: PlanConfig,
@@ -112,25 +76,27 @@ function appendSourceBundle(
   thresholdMib: number,
 ): MoeDiagnosticPlanRow[] {
   const appended: MoeDiagnosticPlanRow[] = [];
-  for (const profile of workloadProfilesForDiagnosticContext(sourceContext(source, config), config, mode)) {
-    const target = profile.kind === "prefill" ? numberOrZero(profile.prefillTokens) : numberOrZero(profile.kvFillTokens);
-    const suffix = profile.kind === "prefill" ? `prefill_${target}` : `kvfill_${target}`;
+  for (const profile of workloadProfilesForContext(sourceContext(source, config), config, mode)) {
+    const target = numberOrZero(profile.targetTokens);
+    const suffix = `kv_cache_fill_${target}`;
     const id = `${source.id}__${suffix}`;
     if (existingIds.has(id)) continue;
-    appended.push({
+    const row: MoeDiagnosticPlanRow = {
       ...source, id, label: `${source.label} [${profile.kind}=${target}]`,
-      workload_kind: profile.kind ?? "baseline",
-      workload_id: profile.kind === "prefill" ? `prefill:${target}` : `kv-fill:${target}`,
+      workload_kind: "kv-cache-fill",
+      workload_id: `kv-cache-fill:${target}`,
       row_role: "diagnostic",
-      prefill_target_tokens: numberOrZero(profile.prefillTokens),
-      kv_fill_target_tokens: numberOrZero(profile.kvFillTokens),
+      workload_target_tokens: target,
       diagnostic_source_id: source.id,
       limited_placement_target_policy: policy,
       target_selection_kind: kind,
       target_selection_rank: rank,
       target_selection_source_id: source.id,
       target_shared_threshold_mib: thresholdMib,
-    });
+    };
+    delete row.prefill_target_tokens;
+    delete row.kv_fill_target_tokens;
+    appended.push(row);
     existingIds.add(id);
   }
   return appended;

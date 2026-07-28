@@ -104,8 +104,17 @@ export interface Result {
   ok: boolean;
   ready?: boolean;
   error?: string | null;
+  prompt_n?: number | null;
+  prompt_ms?: number | null;
   prompt_tps?: number;
+  eval_n?: number | null;
+  eval_ms?: number | null;
   eval_tps?: number;
+  workload_id?: string | null;
+  workload_kind?: "baseline" | "kv-cache-fill" | "prefill" | "kv-fill" | string | null;
+  workload_target_tokens?: number | null;
+  prefill_target_tokens?: number | null;
+  kv_fill_target_tokens?: number | null;
   vram_peak_mib?: number;
   shared_baseline_mib?: number | null;
   shared_model_ready_mib?: number | null;
@@ -190,7 +199,6 @@ export interface Result {
   // bench POST, or pre-extended-metrics legacy result JSONs).
   ttft_sec?: number | null;
   load_ms?: number | null;
-  prompt_ms?: number | null;
   ttfr_ms?: number | null;
   e2e_ttft_ms?: number | null;
   ttfh_ms?: number | null;
@@ -212,6 +220,19 @@ export interface Result {
   workload_target_error_tokens?: number | null;
   kv_fill_ms?: number | null;
   kv_fill_cached_tokens?: number | null;
+  resident_context_response?: {
+    ok?: boolean | null;
+    output_tokens?: number | null;
+    reused_tokens?: number | null;
+    recomputed_prefix_tokens?: number | null;
+    suffix_tokens?: number | null;
+    prompt_tokens?: number | null;
+    prompt_ms?: number | null;
+    prompt_tps?: number | null;
+    response_latency_ms?: number | null;
+    total_request_ms?: number | null;
+    error?: string | null;
+  } | null;
   total_request_ms?: number | null;
   latency_total_request_ms?: number | null;
   latency_error?: string | null;
@@ -325,7 +346,7 @@ export type RecommendationBalancedAxisId =
 export interface RecommendationBalancedAxes {
   targetEvalTps: number;
   targetPreparationMs: number;
-  targetPreparationSource: "server_prefill_ms" | "kv_fill_ms";
+  targetPreparationSource: "prompt_ms" | "server_prefill_ms" | "kv_fill_ms";
   attributableVramMib: number;
   attributableVramSource: "vram_process_peak_mib" | "vram_total_peak_mib_minus_baseline";
   ramUsedPeakMib: number;

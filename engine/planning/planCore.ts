@@ -59,10 +59,8 @@ export interface PlanConfig {
       kv_v?: string | null;
     } | null;
     workload_sweeps?: {
-      prefill_micro_tokens?: number[] | null;
-      prefill_ratios?: number[] | null;
-      prefill_tokens?: number[] | null;
-      kv_fill_ratios?: number[] | null;
+      kv_cache_fill_micro_tokens?: number[] | null;
+      kv_cache_fill_ratios?: number[] | null;
       context_reserve_tokens?: number | null;
     } | null;
   };
@@ -106,7 +104,7 @@ export interface PlanOptions {
   contextSizes?: number[] | null;
   presetMaxCtx?: number | null;
   presetCtxSizes?: number[] | null;
-  workloadSweep?: "baseline" | "prefill" | "kv-fill" | "all";
+  workloadSweep?: "baseline" | "kv-cache-fill";
   benchmarkScope?: "baseline" | "load-curves" | "exhaustive" | "optimize-model" | "compare-models";
   optimizeTarget?: OptimizeModelPlanTarget | null;
   compareTarget?: CompareModelsPlanTarget | null;
@@ -183,7 +181,7 @@ export interface OptimizeModelPlanTarget extends CompareModelsPlanTarget {
   contextProvenance: string;
   parallelism: number;
   parallelismProvenance: string;
-  workloadKind: "prefill" | "kv-fill";
+  workloadKind: "kv-cache-fill";
   targetTokens: number;
   targetTokensProvenance: string;
   minimumObservedTokens: number;
@@ -212,7 +210,7 @@ export interface PlanItem {
   gguf_total_parameter_count_source: "gguf-tensor-shapes" | null | undefined;
   gguf_active_parameter_count: number | null | undefined;
   gguf_active_parameter_count_source: "gguf-gemma4-moe-v1" | null | undefined;
-  workload_kind: "baseline" | "prefill" | "kv-fill";
+  workload_kind: "baseline" | "kv-cache-fill" | "prefill" | "kv-fill";
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
   row_role: RowRole;
   fair_control_target_id?: string | null;
@@ -220,8 +218,10 @@ export interface PlanItem {
   fair_control_reason?: string | null;
   conditional_kind?: "kv_rescue" | null;
   conditional_source_id?: string | null;
-  prefill_target_tokens: number;
-  kv_fill_target_tokens: number;
+  workload_target_tokens?: number;
+  /** Legacy result/plan fields retained for read compatibility only. */
+  prefill_target_tokens?: number;
+  kv_fill_target_tokens?: number;
   label: string;
   extra_args: string;
   mmap_mode?: "mmap-disabled" | "mmap-default" | "mmap-forced-after-oom" | "not-measured";
@@ -233,7 +233,7 @@ export interface PlanItem {
   target_context_provenance?: string | null;
   target_parallelism?: number | null;
   target_parallelism_provenance?: string | null;
-  target_workload_kind?: "prefill" | "kv-fill" | null;
+  target_workload_kind?: "kv-cache-fill" | "prefill" | "kv-fill" | null;
   target_tokens?: number | null;
   target_tokens_provenance?: string | null;
   target_minimum_observed_tokens?: number | null;
@@ -401,22 +401,23 @@ function strategyContextCandidates(
 }
 
 export interface PlanWorkload {
-  kind?: PlanItem["workload_kind"];
-  prefillTokens?: number;
-  kvFillTokens?: number;
+  kind?: "baseline" | "kv-cache-fill";
+  targetTokens?: number;
+}
+
+function planWorkloadTargetTokens(workload: PlanWorkload): number {
+  return asInt(workload.targetTokens);
 }
 
 export function planWorkloadIdentity(workload: PlanWorkload = {}): string {
   const kind = workload.kind ?? "baseline";
-  if (kind === "prefill") return `prefill=${asInt(workload.prefillTokens)}`;
-  if (kind === "kv-fill") return `kvfill=${asInt(workload.kvFillTokens)}`;
+  if (kind !== "baseline") return `kvcachefill=${planWorkloadTargetTokens(workload)}`;
   return "";
 }
 
 export function planWorkloadId(workload: PlanWorkload = {}): string {
   const kind = workload.kind ?? "baseline";
-  if (kind === "prefill") return `prefill:${asInt(workload.prefillTokens)}`;
-  if (kind === "kv-fill") return `kv-fill:${asInt(workload.kvFillTokens)}`;
+  if (kind !== "baseline") return `kv-cache-fill:${planWorkloadTargetTokens(workload)}`;
   return "baseline";
 }
 
@@ -431,40 +432,26 @@ export function workloadProfilesForContext(
   const nPredict = asInt(cfg.bench?.n_predict, 128);
   const maxTarget = Math.max(0, contextSize - reserve - nPredict);
   const out: PlanWorkload[] = [];
-  const seen = new Set<string>();
-  const add = (workload: PlanWorkload): void => {
-    const target = workload.kind === "prefill" ? workload.prefillTokens : workload.kvFillTokens;
-    const key = `${workload.kind}:${asInt(target)}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(workload);
+  const seen = new Set<number>();
+  const add = (value: unknown): void => {
+    const target = asInt(value);
+    if (target <= 0 || target > maxTarget || seen.has(target)) return;
+    seen.add(target);
+    out.push({ kind: "kv-cache-fill", targetTokens: target });
   };
 
-  if (mode === "prefill" || mode === "all") {
-    const microTargets = settings?.prefill_micro_tokens
-      ?? (settings?.prefill_ratios ? [2048] : settings?.prefill_tokens ?? [2048]);
-    for (const value of microTargets) {
-      const tokens = asInt(value);
-      if (tokens > 0 && tokens <= maxTarget) add({ kind: "prefill", prefillTokens: tokens });
-    }
-    for (const value of settings?.prefill_ratios ?? []) {
-      const ratio = typeof value === "number" && Number.isFinite(value) ? value : 0;
-      const tokens = Math.floor(contextSize * ratio);
-      if (ratio > 0 && ratio < 1 && tokens > 0 && tokens <= maxTarget) {
-        add({ kind: "prefill", prefillTokens: tokens });
-      }
-    }
+  const microTargets = settings?.kv_cache_fill_micro_tokens ?? [2048];
+  for (const value of microTargets) add(value);
+
+  const ratios = settings?.kv_cache_fill_ratios ?? [0.25, 0.5, 0.75, 0.9];
+  for (const value of ratios) {
+    const ratio = typeof value === "number" && Number.isFinite(value) ? value : 0;
+    if (ratio > 0 && ratio < 1) add(Math.floor(contextSize * ratio));
   }
-  if (mode === "kv-fill" || mode === "all") {
-    for (const value of settings?.kv_fill_ratios ?? [0.25, 0.5, 0.75, 0.9]) {
-      const ratio = typeof value === "number" && Number.isFinite(value) ? value : 0;
-      const tokens = Math.floor(contextSize * ratio);
-      if (ratio > 0 && ratio < 1 && tokens > 0 && tokens <= maxTarget) {
-        add({ kind: "kv-fill", kvFillTokens: tokens });
-      }
-    }
-  }
-  return out;
+  return out.sort(
+    (left, right) =>
+      planWorkloadTargetTokens(left) - planWorkloadTargetTokens(right),
+  );
 }
 
 export function newPlanItem(
@@ -479,15 +466,28 @@ export function newPlanItem(
   targetContract?: OptimizeModelPlanTarget | null,
 ): PlanItem {
   const sanitizedModel = `${meta.model}_${meta.variant}`.replace(/[^\w]/g, "_").slice(0, 40);
-  const workloadKind = workload.kind ?? "baseline";
-  const workloadIdentity = planWorkloadIdentity(workload);
+  const requestedWorkloadKind = workload.kind ?? "baseline";
+  if (
+    requestedWorkloadKind !== "baseline"
+    && requestedWorkloadKind !== "kv-cache-fill"
+  ) {
+    throw new Error(
+      `legacy workload ${String(requestedWorkloadKind)} is read-only and cannot be planned`,
+    );
+  }
+  const workloadTargetTokens = planWorkloadTargetTokens(workload);
+  const workloadKind = requestedWorkloadKind;
+  const canonicalWorkload: PlanWorkload = workloadKind === "baseline"
+    ? {}
+    : { kind: workloadKind, targetTokens: workloadTargetTokens };
+  const workloadIdentity = planWorkloadIdentity(canonicalWorkload);
   const identityLabel = workloadIdentity ? `${label}_${workloadIdentity}` : label;
   const sanitizedRunConfigLabel = label.replace(/[^\w]/g, "_").slice(0, 80);
   const sanitizedLabel = identityLabel.replace(/[^\w]/g, "_").slice(0, 80);
   return {
     id: `${sanitizedModel}__${sanitizedLabel}`,
     run_config_id: `${sanitizedModel}__${sanitizedRunConfigLabel}`,
-    workload_id: planWorkloadId(workload),
+    workload_id: planWorkloadId(canonicalWorkload),
     model_path: meta.path,
     mmproj_path: meta.mmproj,
     model: meta.model,
@@ -507,8 +507,7 @@ export function newPlanItem(
     workload_kind: workloadKind,
     control_kind: controlKind,
     row_role: inferRowRole({ control_kind: controlKind, workload_kind: workloadKind }),
-    prefill_target_tokens: asInt(workload.prefillTokens),
-    kv_fill_target_tokens: asInt(workload.kvFillTokens),
+    workload_target_tokens: workloadTargetTokens,
     label: `${meta.model} ${meta.variant} @ ${identityLabel}`,
     extra_args: extraArgs,
     mmap_mode: mmapPolicy?.mode ?? (hasFlag(extraArgs, "--no-mmap") ? "mmap-disabled" : "mmap-default"),
@@ -520,7 +519,9 @@ export function newPlanItem(
     target_context_provenance: targetContract?.contextProvenance ?? null,
     target_parallelism: targetContract?.parallelism ?? null,
     target_parallelism_provenance: targetContract?.parallelismProvenance ?? null,
-    target_workload_kind: targetContract?.workloadKind ?? null,
+    target_workload_kind: targetContract?.workloadKind === undefined
+      ? null
+      : "kv-cache-fill",
     target_tokens: targetContract?.targetTokens ?? null,
     target_tokens_provenance: targetContract?.targetTokensProvenance ?? null,
     target_minimum_observed_tokens: targetContract?.minimumObservedTokens ?? null,
@@ -573,8 +574,8 @@ function validateOptimizeTarget(
       + `(${contextReserveTokens} reserved + ${generatedTokens} generated)`,
     );
   }
-  if (target.workloadKind !== "prefill" && target.workloadKind !== "kv-fill") {
-    throw new Error("optimize-model workload kind must be prefill or kv-fill");
+  if (target.workloadKind !== "kv-cache-fill") {
+    throw new Error("optimize-model workload kind must be kv-cache-fill");
   }
   if (target.primaryKvProfile !== "f16" && target.primaryKvProfile !== "q8_0") {
     throw new Error("optimize-model primary KV profile must be f16 or q8_0");
@@ -602,25 +603,18 @@ function optimizePlacementItems(
   conditionalSourceId: string | null = null,
 ): PlanItem[] {
   const baseline = newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy, target);
-  // The selected target workload remains the ranking workload, but every
-  // placement carries the complete target bundle.  This keeps context,
-  // prefill, and KV-fill evidence on exactly the same allocation.
-  const prefill = newPlanItem(
+  const targetRow = newPlanItem(
     meta, sweep, level, args, label,
-    { kind: "prefill", prefillTokens: target.targetTokens }, null, mmapPolicy, target,
+    { kind: "kv-cache-fill", targetTokens: target.targetTokens }, null, mmapPolicy, target,
   );
-  const kvFill = newPlanItem(
-    meta, sweep, level, args, label,
-    { kind: "kv-fill", kvFillTokens: target.targetTokens }, null, mmapPolicy, target,
-  );
-  for (const item of [baseline, prefill, kvFill]) {
+  for (const item of [baseline, targetRow]) {
     item.placement_kv_profile = placementKvProfile;
     if (conditionalSourceId) {
       item.conditional_kind = "kv_rescue";
       item.conditional_source_id = conditionalSourceId;
     }
   }
-  return [baseline, prefill, kvFill];
+  return [baseline, targetRow];
 }
 
 function matchedVanillaBaselines(

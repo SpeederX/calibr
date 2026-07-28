@@ -21,7 +21,7 @@ function guidedConstraints(overrides = {}) {
     parallelismProvenance: "guided-run-explicit",
     requiredWorkloads: [{
       id: "target-fill",
-      kind: "kv-fill",
+      kind: "kv-cache-fill",
       targetTokens: 16000,
       provenance: "guided-run-explicit",
       minimumObservedTokens: 15000,
@@ -51,10 +51,11 @@ function guidedCandidate(overrides = {}) {
   };
   const target = {
     ok: true,
-    workload_kind: "kv-fill",
-    kv_fill_target_tokens: 16000,
-    kv_fill_cached_tokens: 16000,
-    kv_fill_ms: 1000,
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 16000,
+    workload_prompt_tokens: 16000,
+    prompt_n: 16000,
+    prompt_ms: 1000,
     eval_tps: 18,
     model_path: "C:/models/model.gguf",
     variant: "Q8_0",

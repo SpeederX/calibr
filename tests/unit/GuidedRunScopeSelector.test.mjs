@@ -105,7 +105,7 @@ test("diagnostic setup does not ask for recommendation controls", async () => {
     const frame = lastFrame();
     assert.match(frame, /guided run - configure/);
     assert.doesNotMatch(frame, /recommendation:/);
-    assert.doesNotMatch(frame, /eval floor:/);
+    assert.doesNotMatch(frame, /generation floor:/);
     assert.match(frame, /start guided run/);
   } finally {
     unmount();
@@ -155,7 +155,7 @@ test("targeted Recommended setup exposes derived defaults without extra inputs",
     assert.match(frame, /target setup:\s+Recommended/);
     assert.match(frame, /context capacity:\s+65536 tokens/);
     assert.match(frame, /validation depth:\s+32000 tokens/);
-    assert.match(frame, /kv-fill - parallel 1 - KV f16 - confirm >= 30976 cached tokens/);
+    assert.match(frame, /KV cache fill - parallel 1 - KV f16 - confirm >= 30976 processed tokens/);
     assert.match(frame, /start Compare models/);
   } finally {
     unmount();
@@ -181,7 +181,7 @@ test("targeted Recommended setup scales validation depth below 32K", async () =>
     const frame = lastFrame();
     assert.match(frame, /context capacity:\s+16384 tokens/);
     assert.match(frame, /validation depth:\s+15744 tokens/);
-    assert.match(frame, /confirm >= 14720 cached tokens/);
+    assert.match(frame, /confirm >= 14720 processed tokens/);
   } finally {
     unmount();
   }
@@ -257,7 +257,7 @@ test("Recommended keeps an explicit validation override when the setup is revisi
     await tick();
     assert.match(lastFrame(), /target setup:\s+Recommended \(modified\)/);
     assert.match(lastFrame(), /validation depth:\s+16000 tokens/);
-    assert.match(lastFrame(), /confirm >= 14976 cached tokens/);
+    assert.match(lastFrame(), /confirm >= 14976 processed tokens/);
   } finally {
     unmount();
   }
@@ -324,7 +324,7 @@ test("Custom validation depth cannot consume reserved and generated tokens", asy
   );
   try {
     await tick();
-    for (let index = 0; index < 21; index += 1) {
+    for (let index = 0; index < 20; index += 1) {
       stdin.write("\x1B[B");
       await tick(5);
     }

@@ -10,7 +10,7 @@ import {
   selectCampaignPlan,
 } from "../../dist/engine/bench/campaignCore.js";
 
-function item(id, extra = {}) { return { id, run_config_id: id, workload_id: "baseline", model_path: "m.gguf", mmproj_path: null, model: "m", variant: "q4", series: "m", sweep: "context", level: "low", reasoning_mode: null, template_note: null, model_size_bytes: null, gguf_context_length: 8192, gguf_architecture: null, gguf_total_parameter_count: null, gguf_total_parameter_count_source: null, gguf_active_parameter_count: null, gguf_active_parameter_count_source: null, workload_kind: "baseline", row_role: "candidate", prefill_target_tokens: 0, kv_fill_target_tokens: 0, label: id, extra_args: "--ctx-size 8192 --cache-type-k q8_0 --cache-type-v q8_0", ...extra }; }
+function item(id, extra = {}) { return { id, run_config_id: id, workload_id: "baseline", model_path: "m.gguf", mmproj_path: null, model: "m", variant: "q4", series: "m", sweep: "context", level: "low", reasoning_mode: null, template_note: null, model_size_bytes: null, gguf_context_length: 8192, gguf_architecture: null, gguf_total_parameter_count: null, gguf_total_parameter_count_source: null, gguf_active_parameter_count: null, gguf_active_parameter_count_source: null, workload_kind: "baseline", row_role: "candidate", workload_target_tokens: 0, label: id, extra_args: "--ctx-size 8192 --cache-type-k q8_0 --cache-type-v q8_0", ...extra }; }
 
 test("campaign selection preserves plan order and filters", () => {
   const rows = [item("a"), item("b", { model: "other", level: "high" })];
@@ -20,7 +20,7 @@ test("campaign selection preserves plan order and filters", () => {
 
 test("optimize workload waits for its paired baseline and conditional KV rescue needs capacity evidence", () => {
   const base = item("base", { benchmark_scope: "optimize-model" });
-  const workload = item("work", { benchmark_scope: "optimize-model", run_config_id: "base", workload_kind: "prefill" });
+  const workload = item("work", { benchmark_scope: "optimize-model", run_config_id: "base", workload_kind: "kv-cache-fill", workload_target_tokens: 4096 });
   const rescue = item("rescue", { conditional_kind: "kv_rescue", conditional_source_id: "base" });
   const state = createCampaignState([base, workload, rescue]);
   assert.equal(nextCampaignCommand(state).kind, "run");
@@ -33,7 +33,8 @@ test("optimize target phases can inherit an observed baseline without rerunning 
   const target = item("work", {
     benchmark_scope: "optimize-model",
     run_config_id: "observed-config",
-    workload_kind: "prefill",
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 4096,
   });
   const state = createCampaignState([target], {
     initialBaselineReadyRunConfigIds: ["observed-config"],
@@ -45,7 +46,8 @@ test("optimize rescue target phases inherit both baseline and conditional-source
   const target = item("rescue-work", {
     benchmark_scope: "optimize-model",
     run_config_id: "rescue-config",
-    workload_kind: "kv-fill",
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 4096,
     conditional_kind: "kv_rescue",
     conditional_source_id: "primary-baseline",
   });
@@ -60,7 +62,8 @@ test("a target-only phase can activate its same-placement Q4 rescue from inherit
   const primary = item("primary-kv", {
     benchmark_scope: "optimize-model",
     run_config_id: "primary-config",
-    workload_kind: "kv-fill",
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 4096,
   });
   const rescueBaseline = item("rescue-baseline", {
     benchmark_scope: "optimize-model",
@@ -84,7 +87,8 @@ test("an exact rerun bypasses campaign eligibility and cannot expand into more r
   const optimizeWorkload = item("work", {
     benchmark_scope: "optimize-model",
     run_config_id: "base",
-    workload_kind: "prefill",
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 4096,
   });
   const optimizeState = createCampaignState([optimizeWorkload], { exactRerun: true });
   assert.equal(nextCampaignCommand(optimizeState).kind, "run");

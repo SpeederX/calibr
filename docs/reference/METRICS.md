@@ -14,9 +14,10 @@ treated as historical evidence and re-run before they are used for current
 recommendations or report claims.
 
 Increment it when a result field is added/removed or when the meaning of a
-derived metric changes. Schema v13 adds explicit run/workload linkage, GGUF
-parameter-count provenance, and the canonical configuration and
-capability-group decision contracts.
+derived metric changes. Schema v15 replaces the former prefill/KV-fill workload
+pair with one cold `kv-cache-fill` contract and adds the nested
+`resident_context_response` advisory measurement. New rows are not comparable
+with those legacy workload rows and are never reconstructed from them.
 
 ## Capability and recommendation provenance
 
@@ -65,7 +66,7 @@ Recommendation linkage is explicit:
 
 ```text
 run_config_id = stable baseline run-config identifier
-workload_id   = baseline | prefill:<target_tokens> | kv-fill:<target_tokens>
+workload_id   = baseline | kv-cache-fill:<target_tokens>
 ```
 
 The policy input records category; eval floor, context, parallelism, required
@@ -87,9 +88,11 @@ for a new targeted session, but still records the selected profile and absolute
 value explicitly in the policy input. Relative fields and units such as
 percentages, ratios, fractions, or saturation are invalid winner constraints in
 V1.
-Each required workload also declares `minimumObservedTokens` and its
-provenance. For prefill this gates `workload_prompt_tokens`; for KV-fill it
-gates `kv_fill_cached_tokens`. The policy supplies no implicit tolerance.
+Each required workload declares an absolute `workload_target_tokens` value and
+its provenance, plus `minimumObservedTokens` and its provenance.
+`workload_prompt_tokens` is the client-constructed, chat-templated prompt size.
+Server `prompt_n` is the fail-closed observed depth: missing server evidence or
+an observed depth below the explicit minimum cannot satisfy required coverage.
 
 `lowest-memory-usable-chat` additionally constrains eligibility by
 `contextFloorTokens` / `contextFloorProvenance`: a run config's context must
@@ -113,7 +116,7 @@ maximumValidationDepthTokens =
   contextCapacityTokens - contextReserveTokens - generatedTokens
 validationDepthTokens =
   min(32000, maximumValidationDepthTokens)
-workload_id           = kv-fill:<validation_depth_tokens>
+workload_id           = kv-cache-fill:<validation_depth_tokens>
 parallelism           = 1
 primaryKvProfile      = f16
 minimumObservedTokens = max(1, validation_depth_tokens - 1024)
@@ -123,12 +126,12 @@ The default context reserve is 512 tokens and the default generated-token
 budget is 128; Guided Run reads their active configured values before deriving
 the maximum. Validation depth is therefore 32,000 tokens when it fits and is
 scaled down for smaller contexts. All values are absolute token counts or exact
-run settings and remain in the target provenance. Auto-derived validation and
+run settings and remain in target provenance. Auto-derived validation and
 minimum evidence use `guided-run-recommended`; editing validation depth changes
 their provenance to `guided-run-explicit`. The 1024-token difference is the
-preset's planned evidence boundary, not a tolerance added by the winner policy.
-`Custom` also records the user-selected workload, parallelism, primary KV, and
-minimum observed tokens independently. When
+preset's planned evidence boundary, not an implicit tolerance in the policy.
+`Custom` records validation depth, parallelism, primary KV, and minimum observed
+tokens independently, while the canonical workload remains `kv-cache-fill`. When
 `contextCapacityTokens <= contextReserveTokens + generatedTokens`, no positive
 validation depth exists and the targeted run is invalid.
 
@@ -232,7 +235,7 @@ target-row axes:
 | Axis | Direction | Source |
 |---|---|---|
 | Target eval | maximize | `eval_tps` |
-| Target preparation | minimize | `server_prefill_ms` for prefill; `kv_fill_ms` for KV-fill |
+| Target preparation | minimize | `prompt_ms` from the cold `kv-cache-fill` row |
 | Attributable VRAM | minimize | `vram_process_peak_mib`, else `max(0, vram_total_peak_mib - vram_baseline_mib)` |
 | System RAM | minimize | `ram_used_peak_mib` |
 | Shared class | minimize | `below-material-shared` below 500 MiB; `shared-allocated` from 500 through 1023 MiB; `pressure-evidence` at 1024 MiB or above |
@@ -287,21 +290,20 @@ Consumer-side rejection reasons include
 `latest_session_provenance_missing`, `recommendation_session_mismatch`, and
 `recommendation_candidate_provenance_mismatch`.
 
-`optimize-model` also writes `state/optimize-model-inventory.json` (schema 2).
+`optimize-model` also writes `state/optimize-model-inventory.json` (schema 3).
 It records the exact row inventory and status, policy contract, target
 fingerprint, benchmark session ID/start, and llama.cpp build. Every result row
 is stamped with `target_fingerprint`. Candidate reconstruction requires exact
 inventory/result IDs, `run_config_id`, `workload_id`, model, variant, model
 path, session, target fingerprint, and build linkage; stale or mixed rows are
 not silently admitted. Each `result_path` is relative to the results root and
-uses `runs/<id>.json`. A schema-1 inventory with the former
-`results/<id>.json` spelling is migrated once and written back as schema 2 when
-it is read.
-Target rows for a placement that was not promoted, or for a slower retry that
-was no longer needed, are `not-applicable`; their observed baseline remains in
-the full-curve inventory but the baseline-only group is not a winner candidate.
-By contrast, `planned`, `skipped`, or missing evidence inside a promoted target
-bundle remains an incomplete-coverage result.
+uses `runs/<id>.json`. Earlier inventory schemas remain compatibility input
+only; they do not authorize legacy prefill/KV-fill rows as current target
+evidence. A target row for a placement that was not promoted, or for a slower
+retry that was no longer needed, is `not-applicable`; its observed baseline
+remains in the full-curve inventory but the baseline-only group is not a winner
+candidate. By contrast, `planned`, `skipped`, or missing evidence for a
+promoted target remains an incomplete-coverage result.
 
 `compare-models` also writes `results/decisions/layer2-campaign-inventory.json` and
 `results/decisions/layer2-policy-input.json`. The first records the shallow session and every
@@ -322,7 +324,7 @@ calibr deliberately keeps two clocks separate:
 
 | Clock | Source | Measures |
 |---|---|---|
-| Server | llama-server `timings` and `prompt_progress` | Prefill and token generation inside llama.cpp |
+| Server | llama-server `timings` and `prompt_progress` | Cold prompt processing and token generation inside llama.cpp |
 | Client | monotonic timestamps around `fetch` and SSE parsing | HTTP setup, stream delivery, and user-observed latency |
 
 Server metrics describe inference. Client metrics describe delivery. A client
@@ -375,22 +377,31 @@ from a missing or zero baseline.
 
 ## Request sequence
 
-Each measured configuration runs:
+Each run-config repetition loads llama-server once. A cold KV cache fill curve
+then runs:
 
-1. an optional non-streaming warm-up;
-2. a KV-slot reset after a successful warm-up;
-3. one full-length streaming request with fixed output length,
-   `timings_per_token`, and `return_progress`.
+1. one optional non-streaming warm-up;
+2. a KV-slot erase;
+3. one cold streaming request at the planned token level, with the configured
+   normal output length, `timings_per_token`, and `return_progress`;
+4. one nested streaming resident-context request with 8 output tokens;
+5. a KV-slot erase before the next planned level.
 
-The measured streaming request is the single source for official `prompt_tps`,
-`eval_tps`, TTFT, ITL, delivery, and timeline metrics. Final throughput comes
-from llama-server's internal `timings`, not client timestamps. The request uses
-`ignore_eos`, a fixed seed, and the configured `n_predict`, so every run does
-the same amount of decode work.
+The cold streaming request is the source for official `prompt_n`, `prompt_ms`,
+`prompt_tps`, `eval_n`, `eval_ms`, `eval_tps`, TTFT, ITL, delivery, and
+timeline metrics. Final throughput comes from llama-server's internal
+`timings`, not client timestamps. The request uses `ignore_eos`, a fixed seed,
+and the configured `n_predict` (128 by default), so every cold level does the
+same amount of decode work.
 
-If the installed llama-server cannot erase the slot after a successful warm-up,
-calibr rejects the measurement. With multimodal servers on builds where slot
-erase is unsupported, calibr skips the optional warm-up instead.
+The resident-context request is deliberately short. Only its first-visible
+output latency, total request time, cache reuse/recomputation, suffix size, and
+incremental prompt timings are published. Its 8-token eval throughput is not a
+ranking metric or a sustained-generation claim.
+
+If the installed llama-server cannot erase the slot where the protocol requires
+a cold start, calibr rejects the affected measurement. It never treats a
+resident next level as a cold KV cache fill.
 
 Streaming production drains and parses SSE while the request is active so the
 normal coordinator can emit timeline events. Server-reported timings remain the
@@ -401,26 +412,43 @@ time.
 
 These values use llama-server's internal clock.
 
-### `server_prefill_ms`
+### `prompt_n`
 
-Prompt-processing duration reported as `prompt_ms`.
+Prompt tokens llama-server reports processing in the cold measured request.
+For `kv-cache-fill`, this is the observed KV cache fill depth and the
+fail-closed coverage signal:
 
 ```text
-server_prefill_ms = prompt_ms
+observed depth is sufficient when prompt_n >= minimumObservedTokens
 ```
 
-This is model work, not HTTP overhead. Larger prompts and KV pressure can make
-it grow substantially.
+`workload_prompt_tokens` remains the prompt size constructed by calibr before
+submission. It helps diagnose token-construction error but cannot replace a
+missing server `prompt_n`.
+
+### `prompt_ms`
+
+Cold prompt-processing duration reported by llama-server:
+
+```text
+prompt_ms = timings.prompt_ms
+```
+
+This is model work, not HTTP overhead. It measures how long it took to establish
+the requested context in the KV cache from an empty slot. Larger prompts and KV
+pressure can make it grow substantially. `server_prefill_ms` remains readable
+for historical rows, but the schema-v15 workload and Best-balanced preparation
+axis use `prompt_ms` without a legacy fallback.
 
 ### `prompt_tps`
 
-Prompt-processing throughput:
+Cold prompt-processing throughput:
 
 ```text
 prompt_tps = prompt_n / (prompt_ms / 1000)
 ```
 
-Higher is better. It measures prefill, not generation.
+Higher is better. It measures KV cache fill, not output generation.
 
 ### `server_ttft_ms`
 
@@ -435,19 +463,39 @@ sample for the first decoded token. calibr leaves it null rather than deriving
 it from client delivery timestamps. Decode timing samples and final
 `prompt_ms` come only from non-`prompt_progress` frames in the measured
 request. `prompt_progress` remains useful live telemetry, but cannot supply
-official TTFT, TPOT, ITL, or prefill timing because llama-server can attach the
-preceding request's timing state to those frames.
+official TTFT, TPOT, ITL, or cold prompt timing because llama-server can attach
+the preceding request's timing state to those frames.
+
+### `eval_n`
+
+Output tokens reported by llama-server for the cold measured request:
+
+```text
+eval_n = timings.predicted_n
+```
+
+This count includes reasoning tokens when the model emits them.
+
+### `eval_ms`
+
+Server time spent generating those output tokens:
+
+```text
+eval_ms = timings.predicted_ms
+```
+
+It excludes the preceding cold `prompt_ms`.
 
 ### `eval_tps`
 
 Official sustained decode throughput from the measured streaming request:
 
 ```text
-eval_tps = predicted_n / (predicted_ms / 1000)
+eval_tps = eval_n / (eval_ms / 1000)
 ```
 
-This is the primary generation-speed metric used by the existing winner
-policies. It includes reasoning tokens when the model generates reasoning.
+This is the primary generation-speed metric used by winner policies. It comes
+from the normal-length cold request, not the 8-token resident-context probe.
 
 ### `tpot_ms`
 
@@ -510,6 +558,58 @@ client_ttft_ms =
 This measures when generated text becomes observable to the client. Older
 results store this concept as `e2e_ttft_ms`.
 
+### `resident_context_response`
+
+Advisory object nested in a successful cold `kv-cache-fill` row:
+
+```text
+resident_context_response = {
+  ok,
+  output_tokens: 8,
+  reused_tokens,
+  recomputed_prefix_tokens,
+  suffix_tokens,
+  prompt_tokens,
+  prompt_ms,
+  prompt_tps,
+  response_latency_ms,
+  total_request_ms,
+  error
+}
+```
+
+The request runs immediately after the cold request, before slot erase.
+`output_tokens` is the fixed requested output budget, not a statement that an
+8-token eval rate is reliable. `ok` records request success and `error` retains
+the failure evidence when it is false.
+
+Cache/prompt fields come only from the resident request's final llama.cpp
+timings and the cold request's final observed `prompt_n`:
+
+```text
+reused_tokens             = resident timings.cache_n
+prompt_tokens             = resident timings.prompt_n
+recomputed_prefix_tokens  =
+  max(0, cold prompt_n - reused_tokens)
+suffix_tokens             =
+  max(0, reused_tokens + prompt_tokens - cold prompt_n)
+prompt_ms                 = resident timings.prompt_ms
+prompt_tps                = resident timings.prompt_per_second
+```
+
+Here `prompt_tokens` means tokens not served from cache and actually processed
+by llama.cpp in the resident request. If a required timing input is missing or
+non-finite, the dependent value is `null`; calibr does not estimate it from the
+constructed prompt.
+
+`response_latency_ms` is the client-clock interval from submitting the
+resident request until the first non-empty reasoning or answer SSE delta.
+`total_request_ms` ends when that fixed 8-token stream closes; it is not the
+completion time of a generic answer. These values answer how long a follow-up
+takes to begin with context already resident and expose the probe envelope.
+They do not enter winner eligibility, Pareto axes, ranking, recommendation
+text, or launcher selection.
+
 ### `e2e_first_reasoning_ms`
 
 Time until the first non-empty `reasoning_content` delta reaches the client.
@@ -556,75 +656,64 @@ arrives at the client. They are not token latency because one delta can contain
 zero, one, or multiple token pieces and several SSE events can arrive in one
 network read.
 
-## Diagnostic workload sweeps
+## KV cache fill workloads
 
-The baseline row remains the launch payload; prefill and KV-fill rows never
-replace it. A baseline candidate becomes policy-eligible only when every
-required linked target workload is present and successful across the complete
-run-config surface. Current diagnostic curves are attached to the largest valid
-context config for the model. Default targets are context-relative: one small prefill micro target
-plus 25/50/75/90% of the selected context for prefill, and the same ratios for
-KV-fill. Targets that collide with the context reserve or generated-token
-budget are dropped.
+The baseline row remains the launch payload; a `kv-cache-fill` row is linked
+measurement evidence and is not an independent launcher. A baseline candidate
+becomes policy-eligible only when every required linked target workload is
+present and successful across the complete run-config surface.
 
-`optimize-model` is distinct from those diagnostic curves. It accepts one exact
-model path/variant and one explicit ranking target (`prefill` or `kv-fill`). It
-measures the complete baseline allocation curve first, then promotes target
-bundles for every successful positive-eval non-limited placement and for any
-limited placements selected by the policy. A bundle is atomic: its
-baseline/context, prefill, and KV-fill measurements use the same context,
-placement, and runtime settings. Both target workloads are required coverage;
-the selected target kind remains the ranking workload. The complete baseline
-surface is executed fresh with full telemetry and without adaptive run-config
-pruning. Target rows remain linked evidence for the baseline launch payload;
-they are not independent launchers.
+Diagnostic curves are attached to the largest valid context config for the
+model. The default ladder combines:
 
-### Prefill workload
+```text
+micro level    = 2048 tokens
+context levels = 25%, 50%, 75%, and 90% of selected context
+```
 
-calibr builds deterministic text, applies llama-server's chat template, and
-uses the same server's `/tokenize` endpoint until the formatted prompt is near
-the requested token target. The measured streaming request then processes that
-prompt from an empty slot.
+Targets are rounded to token counts, bounded by the context reserve and
+generated-token budget, and deduplicated. A target is valid only while:
+
+```text
+workload_target_tokens
+  <= context size - context reserve - generated tokens
+```
+
+For every level calibr builds deterministic text, applies llama-server's chat
+template, and uses the same server's `/tokenize` endpoint until the formatted
+prompt is near the target. The slot is erased immediately before the measured
+stream, so the server must construct the KV cache cold. The request then
+generates the normal configured output length.
 
 ```text
 workload_target_error_tokens =
-  workload_prompt_tokens - prefill_target_tokens
+  workload_prompt_tokens - workload_target_tokens
 ```
 
-`prompt_ms`, `prompt_tps`, memory, utilization, and latency therefore describe
-one long-prompt prefill followed by normal generation.
+`workload_prompt_tokens` and `workload_target_error_tokens` describe client-side
+construction. The row is confirmed only by server `prompt_n`. Missing
+`prompt_n`, a failed request, or `prompt_n` below the target contract's
+`minimumObservedTokens` cannot satisfy required coverage. `prompt_ms` is the
+exact preparation-time axis used by Best-balanced for schema-v15 rows.
 
-### KV-fill workload
+After a successful cold request, calibr runs the nested
+`resident_context_response` probe before erasing the slot for the next level.
+This probe observes the response latency of a follow-up against resident
+context; it does not turn the cold row into a cache-reuse workload and never
+becomes a second eligibility requirement.
 
-calibr prepares the same token-targeted prefix, submits it to the selected slot
-with prompt caching enabled, then sends the measured streaming request with the
-same prefix plus a short suffix.
+`optimize-model` accepts one exact model path/variant and one explicit
+`kv-cache-fill` target. It measures the complete baseline allocation curve
+first, then promotes one target row for every successful positive-eval
+non-limited placement and for limited placements selected by policy. Baseline
+and target use the same context, placement, and runtime settings. The complete
+baseline surface is executed fresh with full telemetry and without adaptive
+run-config pruning.
 
-```text
-kv_fill_cached_tokens = measured request timings.cache_n
-```
-
-This field is the confirmation signal: it reports how much of the prepared
-prefix llama-server actually reused. `kv_fill_ms` is the client-observed
-duration of the preparation request. It is not an official throughput metric,
-but Best-balanced uses its absolute duration as the KV-fill preparation-cost
-axis. Official `prompt_tps`, `eval_tps`, and latency still come from the
-following measured stream. Because that stream reuses the cached prefix, its
-`prompt_n` and `prompt_tps` describe only prompt work not served from cache;
-they do not describe throughput for filling the full target depth. A KV-fill
-whose `kv_fill_cached_tokens` is missing or below the
-target's explicit absolute `minimumObservedTokens` is unconfirmed and cannot
-satisfy required winner coverage. V1 does not invent a target-versus-cache
-tolerance: the target definition must provide the minimum and provenance, and
-the observed count remains in the decision record.
-
-Targets are bounded by:
-
-```text
-target <= context size - context reserve - generated tokens
-```
-
-The reserve covers chat-template overhead and the measured suffix.
+Legacy workload kinds `prefill` and `kv-fill` remain readable only for
+historical result files. They used different request/cache states. calibr does
+not convert them to `kv-cache-fill`, use them for schema-v15 required coverage,
+or place them in a comparable ranking slice.
 
 ### Adaptive speed-sweep fields
 
@@ -684,13 +773,20 @@ New telemetry points use these phases:
 
 | Phase | Meaning |
 |---|---|
-| `kv_fill` | Unscored cached-prefix preparation before the measured stream |
-| `latency_prompt` | Prompt processing or stream setup before generated text |
-| `latency_reasoning` | A non-empty reasoning delta was received |
-| `latency_answer` | A non-empty final-answer delta was received |
+| `cache_reset` | KV slot erase before a cold measurement |
+| `kv_cache_fill` | Cold prompt processing in the main measured request |
+| `generation` | Main-request output generation before a typed output delta |
+| `generation_reasoning` | A non-empty main-request reasoning delta was received |
+| `generation_answer` | A non-empty main-request final-answer delta was received |
+| `resident_context_response` | Advisory 8-token follow-up against the still-resident context |
 
-Legacy results can contain `latency_eval`; the report continues to display
-them.
+Within a canonical row, streamed `event_kind` values are `stream_open`,
+`prompt_progress`, `reasoning`, and `answer`. Historical telemetry can retain
+`event_kind = prefill`; it is not emitted for schema-v15 rows.
+
+Legacy results can contain `kv_fill`, `throughput`, `latency_prompt`,
+`latency_eval`, `latency_reasoning`, and `latency_answer`; the report continues
+to display them without reinterpreting them as schema-v15 phases.
 
 Timeline generation speed is computed from cumulative server timings:
 
@@ -741,7 +837,7 @@ gate: a successful baseline at or above it is treated as limited and is not
 promoted by the default `off` policy. A row whose existing
 `measurement_confidence` is `limited` is also limited for promotion;
 conditional Q4 rescue remains conditional and limited. This is intentionally
-narrower than an OOM, spill, paging, or safety conclusion. A target bundle may
+narrower than an OOM, spill, paging, or safety conclusion. A target workload may
 still succeed; the optional policy records that observed result rather than
 inferring it from shared memory alone.
 
@@ -749,7 +845,7 @@ The policy values are exact. `off` promotes no limited placement. `fastest`
 promotes at most the fastest successful positive-eval limited placement, only
 when it is strictly faster than the best successful positive-eval non-limited
 baseline. `fastest-with-slower-retry` uses the same boundary and tests one
-limited placement at a time until a complete same-config prefill/KV-fill bundle
+limited placement at a time until its same-config cold KV cache fill target
 succeeds. If no such non-limited baseline exists, `fastest` selects the fastest
 limited placement and the retry chain contains every successful positive-eval
 limited placement. `all` promotes every successful positive-eval limited
@@ -786,6 +882,13 @@ shared_peak_mib =
 This formula applies when both the baseline and at least one later shared-memory
 sample were observed. Without post-baseline coverage, `shared_peak_mib` remains
 `null` rather than inferring zero from the baseline alone.
+
+For one canonical diagnostic ladder repetition, every level shares one
+llama-server lifecycle. All of those rows retain the same pre-load
+`vram_baseline_mib`, `ram_baseline_mib`, and `shared_baseline_mib`, and the same
+`shared_model_ready_mib`. Level-specific peaks are still sampled independently
+and their deltas use that lifecycle baseline. A reused row emits
+`load_ms = null`; it is neither a second load nor a zero-duration load.
 
 Repeated-run result rows independently aggregate each field with the same
 median convention used by the other run metrics.
@@ -842,11 +945,13 @@ decision rule.
 ### `decode_usability`, `response_usability`, and `usability`
 
 `decode_usability` is the absolute decode-speed band derived from `eval_tps`.
-`response_usability` is derived from the best available first-response /
-prefill-latency proxy (`e2e_ttft_ms`, `client_ttft_ms`, `ttfr_ms`,
-`server_prefill_ms`, or `prompt_ms`). Top-level `usability` follows
-`decode_usability`; response latency remains a separate interactivity signal so
-long-context rows are not globally demoted merely because prefill is large.
+`response_usability` is derived from the best available first-response signal
+(`client_ttft_ms` or `prompt_ms`, with historical aliases still readable).
+Top-level `usability` follows `decode_usability`; response latency remains a
+separate interactivity signal so long-context rows are not globally demoted
+merely because cold prompt processing is long.
+`resident_context_response.response_latency_ms` is reported separately as
+advisory resident-context evidence and does not alter either usability label.
 
 Decode thresholds:
 
@@ -957,8 +1062,9 @@ moe_shared_ambiguous         = CPU expert mapping and GPU spill are not separabl
 ```
 
 `estimated_cliff_tokens` is available only when comparable clean context points
-support an allocation slope. `cliff_degradation_pct` compares measured KV-fill
-throughput beyond that estimate with the clean pre-cliff trend:
+support an allocation slope. `cliff_degradation_pct` is retained for historical
+KV-fill rows, where it compared eval throughput beyond that estimate with the
+clean pre-cliff trend:
 
 ```text
 cliff_degradation_pct = max(0, (expected_eval - measured_eval) / expected_eval) * 100
@@ -971,7 +1077,9 @@ recommendation; new rows emit `degradation = unknown`. The other degradation
 values remain readable for older result files. `context_growth_confidence` is
 `measured` or `unavailable`; `context_growth_source` states which comparable
 profile supplied the slope. The next-step cost, headroom, risk, and reason
-fields carry the corresponding prediction provenance.
+fields carry the corresponding prediction provenance. Schema-v15 cold
+`kv-cache-fill` rows do not enter the historical cliff-degradation derivation
+and are not reinterpreted as legacy KV-fill evidence.
 
 ### `mmap_mode`
 
@@ -1108,7 +1216,7 @@ process_virtual_headroom_gap_mib = process_virtual_bytes_peak_mib - process_work
 
 - `not-observed`: no material disk-read signal in available telemetry;
 - `load-read`: disk read around load/setup, without request-phase evidence;
-- `runtime-read`: disk read during request work such as prefill/eval/KV-fill;
+- `runtime-read`: disk read during cold prompt processing or generation;
 - `not-measured`: disk counters or phase attribution are missing.
 
 These fields are diagnostic. They do not by themselves make a winner claim and
@@ -1244,6 +1352,17 @@ With an even number of samples calibr uses the lower middle value. This keeps a
 single optimistic spike from winning. Risk metrics such as peak power,
 temperature, RAM growth, and disk throughput use the maximum.
 
+Each repetition retains its own `resident_context_response`. The aggregate
+object takes numeric medians from successful resident probes only. It keeps
+`output_tokens = 8`; when no resident probe succeeds, its numeric fields are
+`null`.
+
+Aggregate `resident_context_response.ok` is true only when every requested
+resident probe succeeded. If one or more fail, `ok` is false and `error`
+summarizes the count plus the first cause, while medians from any successful
+probes remain available. A resident failure never changes the enclosing cold
+row's `ok`, retry policy, eligibility, or ranking.
+
 ### `eval_spread_pct`
 
 Relative decode variability across the repeated runs of one config:
@@ -1273,7 +1392,8 @@ Failed attempts can carry a `failure` object:
 
 ```text
 phase           = preflight | compatibility | spawn | load | context_init |
-                  readiness | warmup | workload_prepare | kv_fill |
+                  readiness | warmup | workload_prepare | kv_cache_fill |
+                  kv_fill (legacy) |
                   completion | persistence | telemetry | unknown
 cause           = model_missing | unsupported_architecture |
                   unsupported_argument | incompatible_cache_profile |
@@ -1295,6 +1415,19 @@ evidence        = concise normalized source message
 An `engine_assert` is a compatibility/profile failure, not OOM evidence.
 Ambiguous exits, readiness timeouts, transport errors, and invalid completions
 are not interpreted as capacity failures merely because the run did not finish.
+For a canonical `kv-cache-fill` target, an exhausted request timeout or
+transport error uses phase `kv_cache_fill` and action `skip_larger_targets`.
+The current target remains failed and deeper targets are not attempted; it is
+not downgraded to the baseline-only `skip_config_continue` action. Historical
+cached-prefix rows retain the legacy `kv_fill` phase label.
+
+Canonical retries reuse the retained llama-server process. If that process
+exits after the repetition has already entered the ladder, retrying on a newly
+loaded process would mix lifecycle provenance. The current failure therefore
+becomes `action = skip_larger_targets`, `retryable = false`, and
+`retry_exhausted = false`; the evidence states that the retained lifecycle was
+lost. Before any successful level exists, the first level may instead restart
+the process and use the normal retry budget.
 
 `native_telemetry_unavailable` uses phase `telemetry`, action
 `abort_benchmark`, and `retryable = false`. It means the mandatory packaged
@@ -1306,6 +1439,22 @@ no telemetry field names, units, sampling clocks, aggregation formulas, or
 workload construction.
 
 ## Compatibility
+
+Metric schema version 15 defines cold `kv-cache-fill` rows, normalized
+`prompt_n`/`prompt_ms`/`prompt_tps` and `eval_n`/`eval_ms`/`eval_tps`, and the
+nested `resident_context_response` advisory object. It deliberately does not
+convert the former workload pair:
+
+| Legacy value or field | Compatibility meaning |
+|---|---|
+| `workload_kind = prefill` | Historical cold long-prompt workload; not schema-v15 target evidence |
+| `workload_kind = kv-fill` | Historical prepared-prefix/cache-reuse workload; not schema-v15 target evidence |
+| `prefill_target_tokens`, `kv_fill_target_tokens` | Historical per-kind targets; never inferred as `workload_target_tokens` |
+| `kv_fill_ms`, `kv_fill_cached_tokens` | Historical preparation/reuse fields; not aliases for cold `prompt_ms` or `resident_context_response` |
+| `server_prefill_ms` | Historical prompt-duration field; readable, but no fallback for the schema-v15 Best-balanced preparation axis |
+
+These rows can still be displayed in historical reports, but they remain in
+separate comparison slices and cannot satisfy a new required workload.
 
 Metric schema version 14 adds the absolute WDDM shared-memory provenance fields
 while preserving the meaning of `shared_peak_mib`. Version 13 adds explicit

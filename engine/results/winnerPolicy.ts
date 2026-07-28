@@ -111,6 +111,8 @@ export interface WinnerPolicyResult {
   variant?: string | null;
   model_path?: string | null;
   ok?: boolean;
+  prompt_n?: number | null;
+  prompt_ms?: number | null;
   eval_tps?: number | null;
   gpu_power_peak_w?: number | null;
   shared_peak_mib?: number | null;
@@ -142,6 +144,8 @@ export interface WinnerPolicyResult {
   requested_n_cpu_moe?: number | null;
   requested_cache_type_k?: string | null;
   requested_cache_type_v?: string | null;
+  workload_target_tokens?: number | null;
+  /** Legacy target fields retained for historical result evaluation. */
   prefill_target_tokens?: number | null;
   kv_fill_target_tokens?: number | null;
   workload_prompt_tokens?: number | null;
@@ -163,7 +167,7 @@ export interface WinnerPolicyResult {
 
 export interface GuidedRequiredWorkload {
   id: string;
-  kind: "prefill" | "kv-fill";
+  kind: "kv-cache-fill";
   targetTokens: number | null;
   provenance: string | null;
   minimumObservedTokens: number | null;
@@ -231,7 +235,7 @@ export type GuidedBalancedSharedClass =
 export interface GuidedBalancedAxes {
   targetEvalTps: number;
   targetPreparationMs: number;
-  targetPreparationSource: "server_prefill_ms" | "kv_fill_ms";
+  targetPreparationSource: "prompt_ms" | "server_prefill_ms" | "kv_fill_ms";
   attributableVramMib: number;
   attributableVramSource: "vram_process_peak_mib" | "vram_total_peak_mib_minus_baseline";
   ramUsedPeakMib: number;
@@ -501,7 +505,8 @@ export function validateGuidedWinnerConstraints(constraints: GuidedWinnerConstra
   const ids = new Set<string>();
   for (const workload of required) {
     const id = nonEmpty(workload?.id);
-    if (!id || ids.has(id) || (workload.kind !== "prefill" && workload.kind !== "kv-fill")
+    if (!id || ids.has(id)
+      || workload.kind !== "kv-cache-fill"
       || positiveInteger(workload.targetTokens) === null) {
       errors.add("required_workload_invalid");
     }
@@ -618,16 +623,14 @@ export function guidedKvProfile(result: WinnerPolicyResult | null): { profile: W
   return { profile: "f16-bf16", rank: 3 };
 }
 
-function workloadTargetTokens(result: WinnerPolicyResult, kind: GuidedRequiredWorkload["kind"]): number | null {
-  return kind === "prefill"
-    ? positiveInteger(result.prefill_target_tokens)
-    : positiveInteger(result.kv_fill_target_tokens);
+function workloadTargetTokens(result: WinnerPolicyResult): number | null {
+  return positiveInteger(result.workload_target_tokens);
 }
 
-function workloadObservedTokens(result: WinnerPolicyResult, kind: GuidedRequiredWorkload["kind"]): number | null {
-  return kind === "prefill"
-    ? positiveInteger(result.workload_prompt_tokens)
-    : positiveInteger(result.kv_fill_cached_tokens);
+function workloadObservedTokens(result: WinnerPolicyResult): number | null {
+  // v15 eligibility is intentionally fail-closed on llama-server's observed
+  // prompt depth. workload_prompt_tokens is only construction provenance.
+  return positiveInteger(result.prompt_n);
 }
 
 function observeRequiredWorkload<T extends WinnerPolicyResult>(
@@ -644,18 +647,18 @@ function observeRequiredWorkload<T extends WinnerPolicyResult>(
       definition,
       status: "failed",
       evalTps: optionalFiniteNumber(row.eval_tps),
-      observedTokens: workloadObservedTokens(row, definition.kind),
+      observedTokens: workloadObservedTokens(row),
       result: row,
       failure,
     };
   }
   const expectedTokens = positiveInteger(definition.targetTokens);
   const minimumObservedTokens = positiveInteger(definition.minimumObservedTokens);
-  const observedTokens = workloadObservedTokens(row, definition.kind);
+  const observedTokens = workloadObservedTokens(row);
   const valid = row.ok === true
     && row.workload_kind === definition.kind
     && expectedTokens !== null
-    && workloadTargetTokens(row, definition.kind) === expectedTokens;
+    && workloadTargetTokens(row) === expectedTokens;
   if (valid && (minimumObservedTokens === null || observedTokens === null || observedTokens < minimumObservedTokens)) {
     return {
       definition,
@@ -712,9 +715,7 @@ function balancedAxesForWorkload<T extends WinnerPolicyResult>(
   const targetEvalTps = optionalFiniteNumber(workload.evalTps);
   if (targetEvalTps === null || targetEvalTps < 0) missing.push("targetEvalTps");
 
-  const targetPreparationSource = workload.definition.kind === "prefill"
-    ? "server_prefill_ms"
-    : "kv_fill_ms";
+  const targetPreparationSource = "prompt_ms";
   const targetPreparationMs = optionalFiniteNumber(row[targetPreparationSource]);
   if (targetPreparationMs === null || targetPreparationMs < 0) missing.push("targetPreparationMs");
 
@@ -1146,7 +1147,7 @@ function verifiedQ4Rescue<T extends WinnerPolicyResult>(
     if (isRankingWorkload) {
       if (!rankingDefinition
         || row.workload_kind !== rankingDefinition.kind
-        || workloadTargetTokens(row, rankingDefinition.kind) !== positiveInteger(rankingDefinition.targetTokens)) {
+        || workloadTargetTokens(row) !== positiveInteger(rankingDefinition.targetTokens)) {
         return false;
       }
       const rowWorkloadId = nonEmpty(row.workload_id);
@@ -2072,7 +2073,7 @@ export const CATEGORY_DEFINITIONS: Readonly<Record<DescribableWinnerCategory, Ca
   },
   "best-balanced-config": {
     objective_metric: "Build an exact Pareto frontier over five observed target-row axes: maximize "
-      + "eval tokens/s; minimize preparation time (server_prefill_ms or kv_fill_ms); minimize "
+      + "eval tokens/s; minimize cold KV cache fill time (prompt_ms); minimize "
       + "attributable VRAM; minimize ram_used_peak_mib; minimize the shared-allocation class. No "
       + "weights, percentage tolerance, epsilon, or headroom veto.",
     eligibility_constraints: [

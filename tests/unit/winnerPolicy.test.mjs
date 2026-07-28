@@ -19,7 +19,7 @@ function guidedConstraints(overrides = {}) {
     parallelismProvenance: "guided-run-explicit",
     requiredWorkloads: [{
       id: "target-fill",
-      kind: "kv-fill",
+      kind: "kv-cache-fill",
       targetTokens: 65000,
       provenance: "guided-run-explicit",
       minimumObservedTokens: 64000,
@@ -46,10 +46,11 @@ function guidedCandidate(overrides = {}) {
   };
   const target = {
     ok: true,
-    workload_kind: "kv-fill",
-    kv_fill_target_tokens: 65000,
-    kv_fill_cached_tokens: 65000,
-    kv_fill_ms: 100000,
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 65000,
+    workload_prompt_tokens: 65000,
+    prompt_n: 65000,
+    prompt_ms: 100000,
     eval_tps: 18,
     model_path: "C:/models/model.gguf",
     requested_context_size: 65536,
@@ -189,12 +190,12 @@ test("missing and failed required workloads propagate to no-winner", () => {
   assert.ok(decision.candidates[1].evidence.some((item) => item.code === "workload_failure"));
 });
 
-test("KV-fill must reach the explicit absolute cache minimum before it can satisfy target coverage", () => {
+test("KV cache fill must reach the explicit absolute cache minimum before it can satisfy target coverage", () => {
   const candidate = guidedCandidate({
     workloads: {
       "target-fill": {
         ...guidedCandidate().workloads["target-fill"],
-        kv_fill_cached_tokens: 1,
+        prompt_n: 1,
       },
     },
   });
@@ -216,7 +217,7 @@ test("required workload confirmation minimum and provenance are mandatory absolu
     constraints: guidedConstraints({
       requiredWorkloads: [{
         id: "target-fill",
-        kind: "kv-fill",
+        kind: "kv-cache-fill",
         targetTokens: 65000,
         provenance: "guided-run-explicit",
         minimumObservedTokens: null,
@@ -728,14 +729,14 @@ test("right-sized accepts only exact GGUF tensor-shape capability provenance", (
 test("best-balanced keeps opposing throughput and memory tradeoffs ambiguous", () => {
   const throughputMemory = balancedCandidate("throughput-memory", {
     eval_tps: 12,
-    kv_fill_ms: 120000,
+    prompt_ms: 120000,
     vram_process_peak_mib: 7800,
     ram_used_peak_mib: 13000,
     shared_peak_mib: 220,
   });
   const vramPreparation = balancedCandidate("vram-preparation", {
     eval_tps: 11,
-    kv_fill_ms: 110000,
+    prompt_ms: 110000,
     vram_process_peak_mib: 7400,
     ram_used_peak_mib: 13500,
     shared_peak_mib: 220,
@@ -767,14 +768,14 @@ test("best-balanced keeps opposing throughput and memory tradeoffs ambiguous", (
 test("best-balanced emits a winner only for a singleton Pareto frontier", () => {
   const dominant = balancedCandidate("dominant", {
     eval_tps: 25,
-    kv_fill_ms: 80000,
+    prompt_ms: 80000,
     vram_process_peak_mib: 6000,
     ram_used_peak_mib: 10000,
     shared_peak_mib: 499,
   });
   const dominated = balancedCandidate("dominated", {
     eval_tps: 20,
-    kv_fill_ms: 90000,
+    prompt_ms: 90000,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 12000,
     shared_peak_mib: 500,
@@ -859,13 +860,13 @@ test("best-balanced never uses headroom as a Pareto axis or tie-break", () => {
 test("best-balanced applies absolute user constraints before Pareto", () => {
   const fast = balancedCandidate("fast", {
     eval_tps: 25,
-    kv_fill_ms: 80000,
+    prompt_ms: 80000,
     vram_process_peak_mib: 6000,
     ram_used_peak_mib: 14000,
   });
   const lean = balancedCandidate("lean", {
     eval_tps: 20,
-    kv_fill_ms: 90000,
+    prompt_ms: 90000,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 10000,
   });
@@ -897,18 +898,18 @@ test("best-balanced reads every Pareto axis from the target workload, not baseli
     vram_process_peak_mib: 1000,
     ram_used_peak_mib: 1000,
     shared_peak_mib: 0,
-    kv_fill_ms: 1,
+    prompt_ms: 1,
   };
   const targetSlow = balancedCandidate("target-slow", {
     eval_tps: 18,
-    kv_fill_ms: 120000,
+    prompt_ms: 120000,
     vram_process_peak_mib: 8000,
     ram_used_peak_mib: 14000,
     shared_peak_mib: 600,
   }, { baseline: misleadingBaseline });
   const targetFast = balancedCandidate("target-fast", {
     eval_tps: 22,
-    kv_fill_ms: 90000,
+    prompt_ms: 90000,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 11000,
     shared_peak_mib: 200,
@@ -928,7 +929,7 @@ test("best-balanced reports missing target axes as incomplete evidence", () => {
   const decision = evaluateGuidedWinnerPolicy({
     category: "best-balanced-config",
     constraints: guidedConstraints(),
-    candidates: [balancedCandidate("missing-preparation", { kv_fill_ms: null })],
+    candidates: [balancedCandidate("missing-preparation", { prompt_ms: null })],
   });
 
   assert.equal(decision.status, "no-winner");
@@ -1048,7 +1049,7 @@ test("best-balanced requires strict baseline-target file and placement identity"
   assert.equal(valid.winner?.candidate.runConfigId, "both-null");
 });
 
-test("best-balanced uses server prefill duration for a prefill target", () => {
+test("legacy prefill constraints are invalid/read-only and cannot authorize a winner", () => {
   const prefill = {
     ...guidedCandidate().workloads["target-fill"],
     workload_kind: "prefill",
@@ -1075,9 +1076,51 @@ test("best-balanced uses server prefill duration for a prefill target", () => {
     candidates: [guidedCandidate({ workloads: { "target-prefill": prefill } })],
   });
 
-  assert.equal(decision.status, "winner");
-  assert.equal(decision.winner?.balancedAxes?.targetPreparationMs, 45678);
-  assert.equal(decision.winner?.balancedAxes?.targetPreparationSource, "server_prefill_ms");
+  assert.equal(decision.status, "no-winner");
+  assert.equal(decision.reason, "invalid_constraints");
+  assert.ok(decision.constraintErrors.includes("required_workload_invalid"));
+  assert.equal(decision.winner, null);
+});
+
+test("canonical KV cache fill eligibility is fail-closed on prompt_n and ranks preparation by prompt_ms", () => {
+  const constraints = guidedConstraints({
+    requiredWorkloads: [{
+      id: "kv-cache-fill:65000",
+      kind: "kv-cache-fill",
+      targetTokens: 65000,
+      provenance: "guided-run-explicit",
+      minimumObservedTokens: 64000,
+      minimumObservedTokensProvenance: "guided-run-explicit",
+    }],
+    rankingWorkloadId: "kv-cache-fill:65000",
+  });
+  const target = {
+    ...guidedCandidate().workloads["target-fill"],
+    workload_id: "kv-cache-fill:65000",
+    workload_kind: "kv-cache-fill",
+    workload_target_tokens: 65000,
+    workload_prompt_tokens: 65000,
+    prompt_n: null,
+    prompt_ms: 43210,
+    server_prefill_ms: 99999,
+  };
+  const missingObservedDepth = evaluateGuidedWinnerPolicy({
+    category: "best-balanced-config",
+    constraints,
+    candidates: [guidedCandidate({ workloads: { "kv-cache-fill:65000": target } })],
+  });
+  assert.ok(missingObservedDepth.candidates[0].ineligibilityReasons.includes("required_workload_cache_unconfirmed"));
+
+  const observed = evaluateGuidedWinnerPolicy({
+    category: "best-balanced-config",
+    constraints,
+    candidates: [guidedCandidate({
+      workloads: { "kv-cache-fill:65000": { ...target, prompt_n: 65000 } },
+    })],
+  });
+  assert.equal(observed.status, "winner");
+  assert.equal(observed.winner?.balancedAxes?.targetPreparationMs, 43210);
+  assert.equal(observed.winner?.balancedAxes?.targetPreparationSource, "prompt_ms");
 });
 
 test("best-balanced admits q4 only as a verified rescue and prefers an available primary", () => {
@@ -1256,14 +1299,14 @@ test("best-balanced-model emits one decision per observed capability class in st
 test("best-balanced-model preserves cross-model Pareto alternatives inside one class", () => {
   const fast = layer2Candidate("fast", "fast-8b", 8_000_000_000, {
     eval_tps: 28,
-    kv_fill_ms: 110000,
+    prompt_ms: 110000,
     vram_process_peak_mib: 7600,
     ram_used_peak_mib: 13000,
     shared_peak_mib: 600,
   });
   const lean = layer2Candidate("lean", "lean-12b", 12_000_000_000, {
     eval_tps: 18,
-    kv_fill_ms: 80000,
+    prompt_ms: 80000,
     vram_process_peak_mib: 6000,
     ram_used_peak_mib: 10000,
     shared_peak_mib: 200,
@@ -1280,14 +1323,14 @@ test("best-balanced-model preserves cross-model Pareto alternatives inside one c
 test("best-balanced-model never orders models by total parameters within a class", () => {
   const lowerParams = layer2Candidate("lower-dominant", "model-8b", 8_000_000_000, {
     eval_tps: 30,
-    kv_fill_ms: 70000,
+    prompt_ms: 70000,
     vram_process_peak_mib: 5500,
     ram_used_peak_mib: 9000,
     shared_peak_mib: 100,
   });
   const higherParams = layer2Candidate("higher-dominated", "model-12b", 12_000_000_000, {
     eval_tps: 20,
-    kv_fill_ms: 90000,
+    prompt_ms: 90000,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 12000,
     shared_peak_mib: 700,
@@ -1302,21 +1345,21 @@ test("best-balanced-model never orders models by total parameters within a class
 test("best-balanced-model can select one model while retaining its local config frontier", () => {
   const modelAFast = layer2Candidate("a-fast", "model-a", 9_000_000_000, {
     eval_tps: 25,
-    kv_fill_ms: 90000,
+    prompt_ms: 90000,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 11000,
     shared_peak_mib: 200,
   });
   const modelALean = layer2Candidate("a-lean", "model-a", 9_000_000_000, {
     eval_tps: 20,
-    kv_fill_ms: 80000,
+    prompt_ms: 80000,
     vram_process_peak_mib: 6000,
     ram_used_peak_mib: 10000,
     shared_peak_mib: 200,
   });
   const modelB = layer2Candidate("b-dominated", "model-b", 12_000_000_000, {
     eval_tps: 18,
-    kv_fill_ms: 100000,
+    prompt_ms: 100000,
     vram_process_peak_mib: 7500,
     ram_used_peak_mib: 12000,
     shared_peak_mib: 600,
@@ -1420,7 +1463,7 @@ test("best-balanced-model rejects mixed primary KV target identities across mode
 test("best-balanced-model suppresses q4 rescue when any class-level primary point is eligible", () => {
   const primary = layer2Candidate("a-primary", "model-a", 8_000_000_000, {
     eval_tps: 18,
-    kv_fill_ms: 90000,
+    prompt_ms: 90000,
     vram_process_peak_mib: 7000,
     ram_used_peak_mib: 11000,
     shared_peak_mib: 200,
@@ -1457,7 +1500,7 @@ test("best-balanced-model suppresses q4 rescue when any class-level primary poin
       "target-fill": {
         ...guidedCandidate().workloads["target-fill"],
         eval_tps: 30,
-        kv_fill_ms: 60000,
+        prompt_ms: 60000,
         vram_process_peak_mib: 5000,
         ram_used_peak_mib: 8000,
         shared_peak_mib: 100,
@@ -1489,7 +1532,7 @@ test("q4 rescue ignores allocation failure from a non-ranking workload", () => {
       "larger-fill": {
         ...guidedCandidate().workloads["target-fill"],
         workload_id: "larger-fill",
-        kv_fill_target_tokens: 65400,
+        workload_target_tokens: 65400,
         ok: false,
         eval_tps: null,
         failure: {
@@ -1532,7 +1575,7 @@ test("q4 rescue ignores allocation failure from a non-ranking workload", () => {
 test("best-balanced-model treats duplicate display names as distinct exact variants", () => {
   const fast = layer2Candidate("shared-bf16-fast", "shared-model", 9_000_000_000, {
     eval_tps: 28,
-    kv_fill_ms: 110000,
+    prompt_ms: 110000,
     vram_process_peak_mib: 7600,
     ram_used_peak_mib: 13000,
     shared_peak_mib: 600,
@@ -1542,7 +1585,7 @@ test("best-balanced-model treats duplicate display names as distinct exact varia
   });
   const lean = layer2Candidate("shared-q4-lean", "shared-model", 9_000_000_000, {
     eval_tps: 18,
-    kv_fill_ms: 80000,
+    prompt_ms: 80000,
     vram_process_peak_mib: 6000,
     ram_used_peak_mib: 10000,
     shared_peak_mib: 200,

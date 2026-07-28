@@ -39,7 +39,8 @@ test("retries a diagnostic timeout, then prunes larger targets after exhaustion"
     ok: false,
     ready: true,
     error: "This operation was aborted",
-    workloadKind: "kv-fill",
+    workloadKind: "kv-cache-fill",
+    canonicalDiagnostic: true,
     attempt: 1,
     maxAttempts: 3,
   });
@@ -47,7 +48,8 @@ test("retries a diagnostic timeout, then prunes larger targets after exhaustion"
     ok: false,
     ready: true,
     error: "This operation was aborted",
-    workloadKind: "kv-fill",
+    workloadKind: "kv-cache-fill",
+    canonicalDiagnostic: true,
     attempt: 3,
     maxAttempts: 3,
   });
@@ -62,15 +64,48 @@ test("classifies a preserved Undici header-timeout code as a diagnostic timeout"
     ok: false,
     ready: true,
     error: "fetch failed; caused by [UND_ERR_HEADERS_TIMEOUT] Headers Timeout Error",
-    workloadKind: "kv-fill",
+    workloadKind: "kv-cache-fill",
+    canonicalDiagnostic: true,
     attempt: 3,
     maxAttempts: 3,
   });
 
   assert.equal(failure?.cause, "request_timeout");
-  assert.equal(failure?.phase, "kv_fill");
+  assert.equal(failure?.phase, "kv_cache_fill");
   assert.equal(failure?.action, "skip_larger_targets");
   assert.equal(failure?.retry_exhausted, true);
+});
+
+test("exhausted canonical fill transport errors prune larger targets", () => {
+  const failure = classifyRuntimeFailure({
+    ok: false,
+    ready: true,
+    error: "fetch failed: ECONNRESET",
+    workloadKind: "kv-cache-fill",
+    canonicalDiagnostic: true,
+    attempt: 3,
+    maxAttempts: 3,
+  });
+
+  assert.equal(failure?.cause, "transport_error");
+  assert.equal(failure?.phase, "kv_cache_fill");
+  assert.equal(failure?.action, "skip_larger_targets");
+});
+
+test("a non-ladder KV cache fill transport failure skips only its config", () => {
+  const failure = classifyRuntimeFailure({
+    ok: false,
+    ready: true,
+    error: "fetch failed: ECONNRESET",
+    workloadKind: "kv-cache-fill",
+    canonicalDiagnostic: false,
+    attempt: 3,
+    maxAttempts: 3,
+  });
+
+  assert.equal(failure?.cause, "transport_error");
+  assert.equal(failure?.phase, "kv_cache_fill");
+  assert.equal(failure?.action, "skip_config_continue");
 });
 
 test("does not infer OOM from shared allocation alone", () => {

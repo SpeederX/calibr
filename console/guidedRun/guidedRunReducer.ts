@@ -23,11 +23,11 @@ export const GUIDED_SELECTABLE_CAPABILITY_CLASSES = CAPABILITY_CLASSES.filter(
 export const ALL_RUNS_VALUES: number[] = [0, 1, 3, 5];
 export const DOWNLOAD_RETENTION_VALUES = ["cleanup", "keep-all"] as const;
 export type DownloadRetention = (typeof DOWNLOAD_RETENTION_VALUES)[number];
-const WORKLOAD_SWEEP_VALUES = ["baseline", "prefill", "kv-fill", "all"] as const;
+const WORKLOAD_SWEEP_VALUES = ["baseline", "kv-cache-fill"] as const;
 export type WorkloadSweep = (typeof WORKLOAD_SWEEP_VALUES)[number];
 export const BENCHMARK_SCOPE_VALUES = ["baseline", "load-curves", "exhaustive", "optimize-model", "compare-models"] as const;
 export type BenchmarkScope = (typeof BENCHMARK_SCOPE_VALUES)[number];
-export const TARGET_WORKLOAD_KIND_VALUES = ["kv-fill", "prefill"] as const;
+export const TARGET_WORKLOAD_KIND_VALUES = ["kv-cache-fill"] as const;
 export type TargetWorkloadKind = (typeof TARGET_WORKLOAD_KIND_VALUES)[number];
 export const PRIMARY_KV_PROFILE_VALUES = ["f16", "q8_0"] as const;
 export type PrimaryKvProfile = (typeof PRIMARY_KV_PROFILE_VALUES)[number];
@@ -81,17 +81,15 @@ export function retentionLabel(policy: DownloadRetention): string {
 
 export function workloadSweepLabel(mode: WorkloadSweep): string {
   switch (mode) {
-    case "prefill": return "baseline + prefill curve";
-    case "kv-fill": return "baseline + KV-fill curve";
-    case "all": return "baseline + prefill + KV-fill (heavy)";
+    case "kv-cache-fill": return "baseline + KV cache fill ladder";
     default: return "baseline only";
   }
 }
 
 export function benchmarkScopeLabel(scope: BenchmarkScope): string {
   switch (scope) {
-    case "load-curves": return "baseline + prefill/KV load tests";
-    case "exhaustive": return "exhaustive (load tests + complete speed scan)";
+    case "load-curves": return "baseline + KV cache fill ladder";
+    case "exhaustive": return "exhaustive (KV cache fill ladder + complete speed scan)";
     case "optimize-model": return "optimize one model (test all planned allocations)";
     case "compare-models": return "Compare models (screen, then validate)";
     default: return "baseline (fast calibration only)";
@@ -166,7 +164,7 @@ export function recommendationCategoryLabel(category: RecommendationCategory | n
 export function evalFloorProfileLabel(profile: EvalFloorProfile | null): string {
   if (!profile) return "<choose>";
   const operator = profile === "crawl" ? ">" : ">=";
-  return profile + " (eval " + operator + " " + evalFloorTps(profile) + " tok/s)";
+  return profile + " (generation " + operator + " " + evalFloorTps(profile) + " tok/s)";
 }
 
 export function policyForBenchmarkScope(scope: BenchmarkScope): {
@@ -176,8 +174,8 @@ export function policyForBenchmarkScope(scope: BenchmarkScope): {
   compareModels: boolean;
 } {
   switch (scope) {
-    case "load-curves": return { workloadSweep: "all", fullSpeedCurve: false, optimizeModel: false, compareModels: false };
-    case "exhaustive": return { workloadSweep: "all", fullSpeedCurve: true, optimizeModel: false, compareModels: false };
+    case "load-curves": return { workloadSweep: "kv-cache-fill", fullSpeedCurve: false, optimizeModel: false, compareModels: false };
+    case "exhaustive": return { workloadSweep: "kv-cache-fill", fullSpeedCurve: true, optimizeModel: false, compareModels: false };
     case "optimize-model": return { workloadSweep: "baseline", fullSpeedCurve: true, optimizeModel: true, compareModels: false };
     case "compare-models": return { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: true };
     default: return { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: false };
@@ -544,7 +542,7 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
     throw new Error("targeted campaigns require full telemetry for balanced resource evidence");
   }
   if (targetedScope && (!o.recommendationCategory || !o.evalFloorProfile)) {
-    throw new Error("targeted campaigns require a recommendation category and eval floor profile");
+    throw new Error("targeted campaigns require a recommendation category and generation floor profile");
   }
   const effectiveDownloadRetention = targetedScope && o.fetchCatalog
     ? "keep-all"
@@ -850,7 +848,7 @@ export function computeTargetSetupTogglePatch(
   return {
     targetCustom: false,
     targetParallelism: 1,
-    targetWorkloadKind: "kv-fill",
+    targetWorkloadKind: "kv-cache-fill",
     targetPrimaryKvProfile: "f16",
     targetTokens: recommendedTarget,
     targetTokensProvenance: GUIDED_RECOMMENDED_TARGET_PROVENANCE,

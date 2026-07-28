@@ -29,9 +29,26 @@ export interface BenchRunnerPayload {
   reasoningOff?: boolean;
   timeoutMs?: number;
   workloadKind?: WorkloadKind;
-  prefillTargetTokens?: number;
-  kvFillTargetTokens?: number;
+  workloadTargetTokens?: number;
+  residentContextResponse?: boolean;
+  residentContextOutputTokens?: number;
+  eraseBeforeMeasured?: boolean;
 }
+
+export interface ResidentContextResponseMetrics {
+  ok: boolean;
+  output_tokens: number;
+  reused_tokens: number | null;
+  recomputed_prefix_tokens: number | null;
+  suffix_tokens: number | null;
+  prompt_tokens: number | null;
+  prompt_ms: number | null;
+  prompt_tps: number | null;
+  response_latency_ms: number | null;
+  total_request_ms: number | null;
+  error: string | null;
+}
+
 export interface BenchRunnerOutput {
   ok: boolean;
   status: number;
@@ -58,8 +75,7 @@ export interface BenchRunnerOutput {
   workload_prepare_ms: number | null;
   workload_prompt_tokens: number | null;
   workload_target_error_tokens: number | null;
-  kv_fill_ms: number | null;
-  kv_fill_cached_tokens: number | null;
+  resident_context_response: ResidentContextResponseMetrics | null;
   error?: string;
 }
 
@@ -69,7 +85,14 @@ export interface BenchRunnerDeps {
   eraseSlot?: (baseUrl: string, slotId: number) => Promise<string | null>;
   nowMs?: () => number;
   workloadFetchImpl?: WorkloadFetch;
-  onPhase?: (phase: "warmup" | "kv_fill" | "latency_prompt") => void;
+  onPhase?: (
+    phase:
+      | "warmup"
+      | "cache_reset"
+      | "kv_cache_fill"
+      | "generation"
+      | "resident_context_response"
+  ) => void;
   onStreamEvent?: RunStreamingChatCompletionOptions["onStreamEvent"];
 }
 
@@ -114,8 +137,7 @@ export async function runFromPayload(
       baseUrl: payload.baseUrl,
       basePrompt: payload.prompt,
       kind: payload.workloadKind,
-      prefillTargetTokens: payload.prefillTargetTokens,
-      kvFillTargetTokens: payload.kvFillTargetTokens,
+      workloadTargetTokens: payload.workloadTargetTokens,
       fetchImpl: deps.workloadFetchImpl,
     });
   } catch (error) {
@@ -143,45 +165,31 @@ export async function runFromPayload(
 
     if (!warmup.ok) {
       warmupError = warmup.error ?? `HTTP ${warmup.status}`;
-    } else {
-      const resetError = await (deps.eraseSlot ?? eraseLlamaSlot)(
-        payload.baseUrl,
-        slotId,
-      );
-      if (resetError) {
-        return {
-          ...failure(`cache reset failed: ${resetError}`),
-          status: 0,
-        };
-      }
     }
   }
 
-  let kvFillMs: number | null = null;
-  if (prepared.kind === "kv-fill" && prepared.fillPrompt) {
-    deps.onPhase?.("kv_fill");
-    const fill = await runNonStreamingChatCompletion({
-      baseUrl: payload.baseUrl,
-      request: requestFor(payload, slotId, prepared.fillPrompt, 1, false, true),
-      fetchImpl: deps.fetchImpl,
-      nowMs: deps.nowMs,
-      timeoutMs: payload.timeoutMs,
-    });
-    kvFillMs = fill.total_request_ms;
-
-    if (!fill.ok) {
+  if (payload.eraseBeforeMeasured !== false) {
+    deps.onPhase?.("cache_reset");
+    const resetError = await (deps.eraseSlot ?? eraseLlamaSlot)(
+      payload.baseUrl,
+      slotId,
+    );
+    if (resetError) {
       return {
-        ...failure(`KV fill failed: ${fill.error ?? `HTTP ${fill.status}`}`),
-        status: fill.status,
+        ...failure(`cache reset failed: ${resetError}`),
+        status: 0,
         workload_prepare_ms: workloadPrepareMs,
-        workload_prompt_tokens: prepared.actualTokens,
-        workload_target_error_tokens: prepared.targetErrorTokens,
-        kv_fill_ms: kvFillMs,
+        workload_prompt_tokens:
+          prepared.kind === "baseline" ? null : prepared.actualTokens,
+        workload_target_error_tokens:
+          prepared.kind === "baseline" ? null : prepared.targetErrorTokens,
       };
     }
   }
 
-  deps.onPhase?.("latency_prompt");
+  deps.onPhase?.(
+    prepared.kind === "kv-cache-fill" ? "kv_cache_fill" : "generation",
+  );
   const measured = await runStreamingChatCompletion({
     baseUrl: payload.baseUrl,
     request: requestFor(
@@ -190,13 +198,96 @@ export async function runFromPayload(
       prepared.measuredPrompt,
       payload.maxTokens,
       true,
-      prepared.kind === "kv-fill",
+      prepared.kind === "kv-cache-fill",
     ),
     fetchImpl: deps.streamFetchImpl,
     nowMs: deps.nowMs,
     timeoutMs: payload.timeoutMs,
     onStreamEvent: deps.onStreamEvent,
   });
+
+  let residentContextResponse: ResidentContextResponseMetrics | null = null;
+  if (
+    measured.ok
+    && prepared.kind === "kv-cache-fill"
+    && prepared.residentContextPrompt
+    && payload.residentContextResponse !== false
+  ) {
+    const outputTokens = Math.max(
+      1,
+      Math.trunc(payload.residentContextOutputTokens ?? 8),
+    );
+    deps.onPhase?.("resident_context_response");
+    const resident = await runStreamingChatCompletion({
+      baseUrl: payload.baseUrl,
+      request: requestFor(
+        payload,
+        slotId,
+        prepared.residentContextPrompt,
+        outputTokens,
+        true,
+        true,
+      ),
+      fetchImpl: deps.streamFetchImpl,
+      nowMs: deps.nowMs,
+      timeoutMs: payload.timeoutMs,
+    });
+    const timings = resident.latency.timings;
+    const reusedTokens =
+      typeof timings?.cache_n === "number" && Number.isFinite(timings.cache_n)
+        ? timings.cache_n
+        : null;
+    const promptTokens =
+      typeof timings?.prompt_n === "number" && Number.isFinite(timings.prompt_n)
+        ? timings.prompt_n
+        : null;
+    const coldObservedPrefix =
+      typeof measured.latency.timings?.prompt_n === "number"
+      && Number.isFinite(measured.latency.timings.prompt_n)
+        ? measured.latency.timings.prompt_n
+        : null;
+    const reconstructedPromptTokens =
+      reusedTokens !== null && promptTokens !== null
+        ? reusedTokens + promptTokens
+        : null;
+    const responseLatency = resident.latency.client_ttft_ms;
+    const responseObserved = resident.ok && responseLatency !== null;
+    residentContextResponse = {
+      ok: responseObserved,
+      output_tokens: outputTokens,
+      reused_tokens: responseObserved ? reusedTokens : null,
+      recomputed_prefix_tokens:
+        !responseObserved
+          || reusedTokens === null
+          || coldObservedPrefix === null
+          ? null
+          : Math.max(0, coldObservedPrefix - reusedTokens),
+      suffix_tokens:
+        !responseObserved
+          || reconstructedPromptTokens === null
+          || coldObservedPrefix === null
+          ? null
+          : Math.max(0, reconstructedPromptTokens - coldObservedPrefix),
+      prompt_tokens: responseObserved ? promptTokens : null,
+      prompt_ms:
+        responseObserved
+          && typeof timings?.prompt_ms === "number"
+          && Number.isFinite(timings.prompt_ms)
+          ? timings.prompt_ms
+          : null,
+      prompt_tps:
+        responseObserved
+          && typeof timings?.prompt_per_second === "number"
+          && Number.isFinite(timings.prompt_per_second)
+          ? timings.prompt_per_second
+          : null,
+      response_latency_ms: responseObserved ? responseLatency : null,
+      total_request_ms: responseObserved ? resident.total_request_ms : null,
+      error: responseObserved
+        ? null
+        : resident.error ?? "first visible output was not observed",
+    };
+  }
 
   const latency = measured.ok ? measured.latency : null;
   return {
@@ -225,9 +316,7 @@ export async function runFromPayload(
       prepared.kind === "baseline" ? null : prepared.actualTokens,
     workload_target_error_tokens:
       prepared.kind === "baseline" ? null : prepared.targetErrorTokens,
-    kv_fill_ms: kvFillMs,
-    kv_fill_cached_tokens:
-      prepared.kind === "kv-fill" ? (latency?.timings?.cache_n ?? null) : null,
+    resident_context_response: residentContextResponse,
     // Legacy alias retained while existing result/report readers still carry
     // the old two-request field name. It now equals total_request_ms.
     latency_total_request_ms: measured.total_request_ms,
@@ -264,8 +353,7 @@ function failure(error: string): BenchRunnerOutput {
     workload_prepare_ms: null,
     workload_prompt_tokens: null,
     workload_target_error_tokens: null,
-    kv_fill_ms: null,
-    kv_fill_cached_tokens: null,
+    resident_context_response: null,
     error,
   };
 }

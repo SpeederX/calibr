@@ -181,6 +181,7 @@
   .compare-panel.cols-1 { grid-template-columns:minmax(0,1fr); }
   .compare-panel.cols-2 { grid-template-columns:minmax(0,1fr) minmax(280px,360px); }
   .compare-panel.cols-3 { grid-template-columns:minmax(0,1fr) minmax(250px,330px) minmax(250px,330px); align-items:stretch;}
+  .compare-panel.cols-4 { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:stretch; }
   @media (max-width: 920px) { .compare-panel { grid-template-columns:1fr !important; } }
   .compare-card { background:#242424; border:1px solid var(--c-border); border-radius:6px;
                   padding:8px 10px 6px; min-width:0; display:flex; flex-direction:column; }
@@ -329,7 +330,7 @@
     <aside class="timeline-panel" id="timeline-panel">
       <h3>Run timeline</h3>
       <div class="meta" id="timeline-title"></div>
-      <p class="meta">One measured streaming pass; KV-fill workloads first prepare a cached prefix in the same slot. Official generation throughput uses llama-server's internal clock. For KV-fill, prompt throughput covers only uncached work in the follow-up request, not the full cache fill; delivery gaps use the client clock.</p>
+      <p class="meta">The main measured pass performs the KV cache fill and then generation. A nested 8-token resident-context follow-up may record response latency as an advisory outside ranking. Older prefill and KV-fill rows keep their historical clocks and are labeled legacy.</p>
       <div class="timeline-controls">
         <label>Run <select id="timeline-run"></select></label>
       </div>
@@ -337,8 +338,8 @@
         <span class="legend-item" style="color:#22c55e"><span class="legend-line"></span>VRAM</span>
         <span class="legend-item" style="color:#f59e0b"><span class="legend-line"></span>RAM Δ</span>
         <span class="legend-item" style="color:#8b5cf6"><span class="legend-line"></span>server generation</span>
-        <span class="legend-item"><span class="legend-box" style="background:#0f766e"></span>KV fill</span>
-        <span class="legend-item"><span class="legend-box" style="background:#f59e0b"></span>prefill</span>
+        <span class="legend-item"><span class="legend-box" style="background:#0f766e"></span>legacy KV-fill preparation</span>
+        <span class="legend-item"><span class="legend-box" style="background:#f59e0b"></span>prompt processing / KV cache fill</span>
         <span class="legend-item"><span class="legend-box" style="background:#7c3aed"></span>reasoning</span>
         <span class="legend-item"><span class="legend-box" style="background:#2563eb"></span>answer</span>
       </div>
@@ -353,11 +354,12 @@
       <thead><tr><th>Metric</th><th>Measures</th><th>Readable formula</th><th>Why it is useful</th></tr></thead>
       <tbody>
         <tr><td><code>load_ms</code></td><td>Cold server/model startup until <code>/v1/models</code> is ready.</td><td><code>ready time - process start</code></td><td>Separates one-time model loading cost from request latency.</td></tr>
-        <tr><td><code>server_prefill_ms</code> / <code>prompt_tps</code></td><td>Prompt work in the measured streaming request on llama-server's internal clock.</td><td><code>prompt_ms</code>; <code>prompt tokens / prompt seconds</code></td><td>For normal prefill this describes the long prompt. After KV-fill it describes only prompt work not served from the reused cache, not throughput for filling the full target.</td></tr>
-        <tr><td><code>kv_fill_ms</code></td><td>Client-observed duration of the KV-cache preparation request.</td><td><code>preparation response complete - preparation request start</code></td><td>Records absolute KV-fill preparation cost; Best-balanced uses it as a preparation-time axis, not as official throughput.</td></tr>
+        <tr><td><code>prompt_n</code> / <code>prompt_ms</code> / <code>prompt_tps</code></td><td>KV cache fill in the main measured request.</td><td><code>prompt tokens</code>; <code>prompt processing time</code>; <code>prompt tokens / prompt seconds</code></td><td>Shows both the absolute fill time and throughput at the recorded context depth.</td></tr>
+        <tr><td><code>eval_n</code> / <code>eval_ms</code> / <code>eval_tps</code></td><td>Generation in the main measured request.</td><td><code>generated tokens</code>; <code>generation time</code>; <code>generated tokens / generation seconds</code></td><td>Separates the fixed output duration from sustained generation speed.</td></tr>
+        <tr><td><code>resident_context_response.response_latency_ms</code></td><td>Client request start to the first visible output event with context already resident.</td><td><code>first visible SSE output - follow-up request start</code></td><td>Advisory 8-token interaction latency. It is outside ranking and its short generation speed is not reported.</td></tr>
+        <tr><td><code>server_prefill_ms</code> / <code>kv_fill_ms</code></td><td>Legacy prefill and two-request KV-fill clocks.</td><td>Historical server prompt time or client preparation-request duration.</td><td>Retained only to render old result rows; legacy workloads remain separate from the current KV cache fill workload.</td></tr>
         <tr><td><code>server_ttft_ms</code></td><td>Server-side time through prefill and first-token decode.</td><td><code>prompt_ms + predicted_ms @ token 1</code></td><td>Canonical model TTFT; available only when the server emits first-token timing.</td></tr>
         <tr><td><code>tpot_ms</code> / <code>itl_p95_ms</code></td><td>Average and p95 steady-state server inter-token latency.</td><td><code>delta predicted_ms / delta predicted_n</code>, excluding token 1</td><td>Exposes decode stalls hidden by average throughput.</td></tr>
-        <tr><td><code>eval_tps</code></td><td>Decode throughput for generated tokens.</td><td><code>generated tokens / decode seconds</code></td><td>Main sustained generation-speed metric.</td></tr>
         <tr><td><code>gpu_energy_wh</code></td><td>Estimated GPU-board energy used across all measured repetitions of a config.</td><td><code>sum((power[i-1] + power[i]) / 2 * elapsed hours)</code></td><td>Shows the total energy cost of benchmarking, rather than only peak power.</td></tr>
         <tr><td><code>run_duration_ms</code></td><td>Sum of measured wall-clock run durations for a config.</td><td><code>sum(run end - run start)</code></td><td>Makes repeated-run cost and campaign duration auditable across date boundaries.</td></tr>
         <tr><td><code>ttfh_ms</code></td><td>Client time until HTTP response headers are available.</td><td><code>headers received - request start</code></td><td>Separates connection/HTTP setup from streamed model output.</td></tr>
@@ -381,7 +383,7 @@
     <h2>Models and measured configurations</h2>
     <span class="info-tip" tabindex="0" aria-label="VRAM and WDDM explanation">?
       <span class="tip-panel" role="tooltip">
-        <p><b>A. Fully in VRAM:</b> model weights, KV cache and compute buffers fit in GPU memory. This is the clean case; eval tokens/s usually stays stable.</p>
+        <p><b>A. Fully in VRAM:</b> model weights, KV cache and compute buffers fit in GPU memory. This is the clean case; generation tokens/s usually stays stable.</p>
         <p><b>B. Near the cliff:</b> VRAM is almost saturated. Small changes in context, KV type, background apps, or MoE routing can push the run over the edge.</p>
         <p><b>C. Shared allocation:</b> Windows WDDM may expose GPU-addressable system RAM. This is allocation evidence; spill, paging, or unsafe claims require target-workload, allocation-failure, or storage evidence.</p>
         <p><b>Baseline:</b> Baseline is determined empirically by measuring system VRAM before starting the benchmark and before each configuration. Formula: baseline % = VRAM used before run / total VRAM × 100.</p>
@@ -399,8 +401,8 @@
     <summary><b>Canonical session recommendation</b> <span class="meta" id="leaderboard-count"></span></summary>
     <p class="meta">The unique global recommended config when one exists, compared on the selected metric. Balanced alternatives remain in their separate tradeoff table. Switch the metric with the tabs.</p>
     <div class="tabs" id="leaderboard-tabs">
-      <div class="tab active" data-metric="eval">Eval tokens/s</div>
-      <div class="tab" data-metric="prompt">Prompt tokens/s</div>
+      <div class="tab active" data-metric="eval">Generation tokens/s</div>
+      <div class="tab" data-metric="prompt">KV cache fill tokens/s</div>
       <div class="tab" data-metric="memory">VRAM + RAM</div>
       <div class="tab" data-metric="latency">Latency</div>
       <div class="tab" data-metric="vram">VRAM peak</div>
@@ -412,7 +414,7 @@
   <p class="meta">Configs where GPU-addressable system memory grew during the run
     (WDDM shared memory on Windows, GTT on AMD/Linux) or where the observed VRAM
     peak left only a small absolute driver-budget headroom. Confirming paging or
-    degradation requires prefill/KV-fill evidence on the same run configuration.
+    degradation requires KV cache fill evidence on the same run configuration.
     <b>Optimize model</b> validates every planned run configuration; load-curve
     and exhaustive diagnostic scopes attach target evidence only to their selected
     anchor. This list can therefore be empty on a baseline-only campaign.</p>
@@ -431,14 +433,16 @@
         <th class="col-extra">Level <span class="th-help" title="Curated hardware level: low, middle, high, or ultra.">?</span></th>
         <th>Model <span class="th-help" title="Model name grouped in the report winner list.">?</span></th>
         <th>Config <span class="th-help" title="llama-server flags used for this benchmark: context, GPU layers, KV cache, threads, and related settings.">?</span></th>
-        <th>Workload <span class="th-help" title="A baseline identifies a run config; explicit required prefill/KV-fill evidence determines target eligibility and ranking. Controls remain diagnostic.">?</span></th>
+        <th>Workload <span class="th-help" title="A baseline identifies a run config; explicit KV cache fill evidence determines target eligibility and ranking. Historical prefill/KV-fill rows are labeled legacy and kept separate.">?</span></th>
         <th class="num col-extra">TTFT s <span class="th-help" title="Server TTFT when per-token timings are available; otherwise client TTFT or the legacy fallback.">?</span></th>
         <th class="num col-extra">Stream ms <span class="th-help" title="Client time to the first SSE frame, which may contain no generated text. Legacy name: TTFR.">?</span></th>
-        <th class="num col-extra">Prompt ms <span class="th-help" title="llama.cpp prompt processing / prefill time for the input prompt.">?</span></th>
-        <th class="num">Prompt t/s <span class="th-help" title="Prompt processing throughput in the measured request. For KV-fill rows this covers only uncached follow-up work, not filling the complete cached prefix.">?</span></th>
+        <th class="num col-extra">KV fill ms <span class="th-help" title="prompt_ms: KV cache fill time in the main measured request. Legacy rows retain their historical prompt clock.">?</span></th>
+        <th class="num">KV fill t/s <span class="th-help" title="prompt_tps: KV cache fill throughput in the main measured request.">?</span></th>
         <th class="num col-extra">Prompt rel % <span class="th-help" title="Prompt throughput normalized within the currently visible rows: (value - visible minimum) / (visible maximum - visible minimum). If all values are equal, every row is treated as 100%.">?</span></th>
-        <th class="num">Eval t/s <span class="th-help" title="Decode throughput for generated tokens. This is the main speed metric used by winner selection.">?</span></th>
-        <th class="num col-extra">Eval rel % <span class="th-help" title="Eval throughput normalized within the currently visible rows: (value - visible minimum) / (visible maximum - visible minimum). If all values are equal, every row is treated as 100%.">?</span></th>
+        <th class="num col-extra">Generation ms <span class="th-help" title="eval_ms: generation time for the recorded main-request output length.">?</span></th>
+        <th class="num">Generation t/s <span class="th-help" title="eval_tps: sustained generation throughput used by winner selection.">?</span></th>
+        <th class="num col-extra">Generation rel % <span class="th-help" title="Generation throughput normalized within the currently visible rows: (value - visible minimum) / (visible maximum - visible minimum). If all values are equal, every row is treated as 100%.">?</span></th>
+        <th class="num col-extra">Resident response <span class="th-help" title="Resident-context response latency from the nested 8-token follow-up. Advisory and outside ranking.">?</span></th>
         <th class="num">VRAM run <span class="th-help" title="Baseline-adjusted run VRAM: total system peak minus VRAM already used before the run. Hover for baseline and total peak.">?</span></th>
         <th class="num col-extra">Shared alloc <span class="th-help" title="Material shared-memory growth is pressure evidence; it is not autonomous proof of paging, failure, or unsafety.">?</span></th>
         <th class="num col-extra">RAM Δ <span class="th-help" title="Peak system RAM increase observed during the run, in MiB.">?</span></th>
@@ -638,8 +642,8 @@ function balancedAlternatives(decision) {
 }
 
 const BALANCED_AXIS_LABELS = {
-  targetEvalTps: 'eval',
-  targetPreparationMs: 'preparation',
+  targetEvalTps: 'generation',
+  targetPreparationMs: 'KV cache fill',
   attributableVramMib: 'VRAM',
   ramUsedPeakMib: 'RAM',
   sharedClass: 'shared class',
@@ -654,9 +658,13 @@ function balancedAxisNames(axisIds) {
 function balancedAxesHtml(alternative) {
   const axes = alternative && alternative.balancedAxes;
   if (!axes) return '<span class="meta">Absolute axes unavailable.</span>';
-  const prep = axes.targetPreparationSource === 'kv_fill_ms' ? 'KV fill' : 'prefill';
+  const prep = axes.targetPreparationSource === 'prompt_ms'
+    ? 'KV cache fill'
+    : axes.targetPreparationSource === 'kv_fill_ms'
+      ? 'legacy KV-fill'
+      : 'legacy prefill';
   const entries = [
-    ['Target eval', Number.isFinite(+axes.targetEvalTps) ? (+axes.targetEvalTps).toFixed(2) + ' tokens/s' : '-'],
+    ['Target generation', Number.isFinite(+axes.targetEvalTps) ? (+axes.targetEvalTps).toFixed(2) + ' tokens/s' : '-'],
     [prep, Number.isFinite(+axes.targetPreparationMs) ? Math.round(+axes.targetPreparationMs) + ' ms (' + escapeHtml(axes.targetPreparationSource || '') + ')' : '-'],
     ['Attributable VRAM', Number.isFinite(+axes.attributableVramMib) ? Math.round(+axes.attributableVramMib) + ' MiB (' + escapeHtml(axes.attributableVramSource || '') + ')' : '-'],
     ['RAM peak', Number.isFinite(+axes.ramUsedPeakMib) ? Math.round(+axes.ramUsedPeakMib) + ' MiB' : '-'],
@@ -747,7 +755,7 @@ function renderPolicyBar() {
   const constraints = decision.constraints || {};
   const profile = constraints.evalFloorProfile || 'not selected';
   const floor = Number.isFinite(+constraints.evalFloorTps)
-    ? profile + ' (eval ' + (profile === 'crawl' ? '> ' : '>= ') + constraints.evalFloorTps + ' tokens/s)'
+    ? profile + ' (generation ' + (profile === 'crawl' ? '> ' : '>= ') + constraints.evalFloorTps + ' tokens/s)'
     : profile;
   const notEvaluated = decision.status === 'not-evaluated' || decision.reason === 'recommendation_not_requested';
   document.getElementById('policy-category').textContent = notEvaluated ? 'not applicable' : decision.category || 'not selected';
@@ -946,7 +954,7 @@ function preferredFairControl(configs) {
     || null;
 }
 function isLoadCurveRow(c) {
-  return c.workload_kind === 'prefill' || c.workload_kind === 'kv-fill';
+  return c.workload_kind === 'kv-cache-fill' || c.workload_kind === 'prefill' || c.workload_kind === 'kv-fill';
 }
 function isDiagnosticRow(c) {
   return rowRole(c) === 'diagnostic' || rowRole(c) === 'fair_control' || isVanillaMatched(c) || isLoadCurveRow(c);
@@ -1010,8 +1018,8 @@ function vanillaControlFor(configs, ref) {
 // `dir:'down'` means lower is better (ratio = vanilla/config) so that a
 // better config always bulges OUTWARD past the vanilla reference ring.
 const RADAR_AXES = [
-  { key:'eval',   label:'eval t/s',   dir:'up',   unit:'t/s', get:d => +d.eval_tps || 0 },
-  { key:'prompt', label:'prompt t/s', dir:'up',   unit:'t/s', get:d => +d.prompt_tps || 0 },
+  { key:'eval',   label:'generation t/s', dir:'up', unit:'t/s', get:d => +d.eval_tps || 0 },
+  { key:'prompt', label:'KV fill t/s',    dir:'up', unit:'t/s', get:d => +d.prompt_tps || 0 },
   { key:'ctx',    label:'context',    dir:'up',   unit:'tok', get:d => +d.effective_context_size || +d.ctx_size || +d.requested_context_size || 0 },
   { key:'vram',   label:'VRAM',       dir:'down', unit:'MiB', get:d => benchmarkVramUsedMib(d) },
   { key:'power',  label:'power',      dir:'down', unit:'W',   get:d => +d.gpu_power_peak_w || 0 },
@@ -1087,7 +1095,7 @@ function renderRadar(vanilla, config) {
   svg += '<div class="compare-legend">' +
     '<span class="legend-item"><span class="legend-box" style="background:rgba(183,183,183,.45);border-color:var(--c-muted)"></span>vanilla (reference)</span>' +
     '<span class="legend-item"><span class="legend-box" style="background:rgba(139,92,246,.5);border-color:var(--c-win)"></span>selected config</span>' +
-    '<span class="legend-item">outward = better: eval/prompt/context higher · VRAM/power/temp/RAM lower · hover a point for values</span>' +
+    '<span class="legend-item">outward = better: generation/KV fill/context higher · VRAM/power/temp/RAM lower · hover a point for values</span>' +
     '</div>';
   return svg;
 }
@@ -1096,20 +1104,25 @@ function renderRadar(vanilla, config) {
 // throughput as retention vs its own best (% kept) so the two — which live on
 // very different absolute scales — can be read on one axis as "how fast does
 // it fall off as context fills?". Absolute values stay in the point tooltips.
-function renderLoadCurve(configs) {
+function renderLoadCurve(configs, legacy) {
   const usable = c => c.ok !== false;
-  const prefill = configs.filter(c => c.workload_kind === 'prefill' && usable(c))
-    .map(c => ({ tok: +(c.workload_prompt_tokens ?? c.prefill_target_tokens) || 0, tps: +c.prompt_tps || 0 }))
-    .filter(p => p.tok > 0 && p.tps > 0).sort((a, b) => a.tok - b.tok);
-  const kv = configs.filter(c => c.workload_kind === 'kv-fill' && usable(c))
-    .map(c => ({ tok: +(c.kv_fill_cached_tokens ?? c.kv_fill_target_tokens ?? c.workload_prompt_tokens) || 0, tps: +c.eval_tps || 0 }))
-    .filter(p => p.tok > 0 && p.tps > 0).sort((a, b) => a.tok - b.tok);
-  if (!prefill.length && !kv.length) {
-    return '<div class="compare-empty">Run a <b>load-curve</b> or <b>exhaustive</b> scope to chart prefill / KV-fill as context fills.</div>';
+  const currentRows = configs.filter(c => c.workload_kind === 'kv-cache-fill' && usable(c));
+  const first = legacy
+    ? configs.filter(c => c.workload_kind === 'prefill' && usable(c))
+      .map(c => ({ tok: +(c.workload_prompt_tokens ?? c.prefill_target_tokens) || 0, tps: +c.prompt_tps || 0 }))
+    : currentRows.map(c => ({ tok: +(c.workload_target_tokens ?? c.prompt_n) || 0, tps: +c.prompt_tps || 0 }));
+  const second = legacy
+    ? configs.filter(c => c.workload_kind === 'kv-fill' && usable(c))
+      .map(c => ({ tok: +(c.kv_fill_cached_tokens ?? c.kv_fill_target_tokens ?? c.workload_prompt_tokens) || 0, tps: +c.eval_tps || 0 }))
+    : currentRows.map(c => ({ tok: +(c.workload_target_tokens ?? c.prompt_n) || 0, tps: +c.eval_tps || 0 }));
+  const firstSeries = first.filter(p => p.tok > 0 && p.tps > 0).sort((a, b) => a.tok - b.tok);
+  const secondSeries = second.filter(p => p.tok > 0 && p.tps > 0).sort((a, b) => a.tok - b.tok);
+  if (!firstSeries.length && !secondSeries.length) {
+    return '<div class="compare-empty">No ' + (legacy ? 'legacy workload' : 'KV cache fill') + ' curve is recorded.</div>';
   }
 
-  const ctx = Math.max(0, ...configs.map(c => +c.ctx_size || 0));
-  const maxTok = Math.max(1, ...prefill.map(p => p.tok), ...kv.map(p => p.tok));
+  const ctx = Math.max(0, ...configs.map(c => +c.ctx_size || +c.requested_context_size || 0));
+  const maxTok = Math.max(1, ...firstSeries.map(p => p.tok), ...secondSeries.map(p => p.tok));
   const W = 264, H = 200, L = 30, Rm = 8, T = 10, B = 28;
   const px = tok => (L + (W - L - Rm) * (tok / maxTok)).toFixed(1);
   const py = rel => (T + (H - T - B) * (1 - rel)).toFixed(1);
@@ -1129,7 +1142,10 @@ function renderLoadCurve(configs) {
     return line + dots;
   };
 
-  let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="prefill and KV-fill load curve">';
+  const firstName = legacy ? 'legacy prefill' : 'KV cache fill';
+  const secondName = legacy ? 'legacy KV-fill generation' : 'generation';
+  let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' +
+    escapeHtml(legacy ? 'legacy prefill and KV-fill curve' : 'KV cache fill and generation curve') + '">';
   svg += '<line class="curve-axis" x1="' + L + '" y1="' + T + '" x2="' + L + '" y2="' + (H - B) + '"/>';
   svg += '<line class="curve-axis" x1="' + L + '" y1="' + (H - B) + '" x2="' + (W - Rm) + '" y2="' + (H - B) + '"/>';
   // y gridline at 100% (full retention) and 50%
@@ -1142,16 +1158,16 @@ function renderLoadCurve(configs) {
   svg += '<text class="curve-tick" x="' + (W - Rm) + '" y="' + (H - B + 12) + '" text-anchor="end">' +
     (maxTok >= 1024 ? Math.round(maxTok / 1024) + 'k' : maxTok) + ' tok' +
     (ctx > 0 ? ' (' + Math.round(maxTok / ctx * 100) + '% ctx)' : '') + '</text>';
-  svg += series(prefill, 'curve-prefill', 'curve-dot-prefill', 'prefill');
-  svg += series(kv, 'curve-kvfill', 'curve-dot-kvfill', 'KV-fill');
+  svg += series(firstSeries, 'curve-prefill', 'curve-dot-prefill', firstName);
+  svg += series(secondSeries, 'curve-kvfill', 'curve-dot-kvfill', secondName);
   svg += '</svg>';
 
   const cap = [];
-  if (prefill.length) cap.push('prefill best ' + fmt1(base(prefill)) + ' t/s');
-  if (kv.length) cap.push('KV-fill best ' + fmt1(base(kv)) + ' t/s');
+  if (firstSeries.length) cap.push(firstName + ' best ' + fmt1(base(firstSeries)) + ' t/s');
+  if (secondSeries.length) cap.push(secondName + ' best ' + fmt1(base(secondSeries)) + ' t/s');
   svg += '<div class="compare-legend">' +
-    (prefill.length ? '<span class="legend-item"><span class="legend-line" style="color:#22c55e"></span>prefill (prompt t/s)</span>' : '') +
-    (kv.length ? '<span class="legend-item"><span class="legend-line" style="color:#f59e0b"></span>KV-fill (eval t/s)</span>' : '') +
+    (firstSeries.length ? '<span class="legend-item"><span class="legend-line" style="color:#22c55e"></span>' + firstName + ' (prompt t/s)</span>' : '') +
+    (secondSeries.length ? '<span class="legend-item"><span class="legend-line" style="color:#f59e0b"></span>' + secondName + ' (generation t/s)</span>' : '') +
     '<span class="legend-item">y = throughput retained vs each series’ best</span>' +
     '</div>';
   svg += '<div class="compare-cap">' + cap.join(' · ') + '</div>';
@@ -1185,13 +1201,17 @@ function radarCardInner(vanilla, selected) {
 // comparison baseline to reference.
 function comparisonPanel(model, configs, selected, configsCardHtml) {
   const vanilla = vanillaControlFor(configs, selected);
-  const hasCurve = configs.some(isLoadCurveRow);
+  const hasCurrentCurve = configs.some(c => c.workload_kind === 'kv-cache-fill');
+  const hasLegacyCurve = configs.some(c => c.workload_kind === 'prefill' || c.workload_kind === 'kv-fill');
   const cards = [configsCardHtml];
   if (vanilla && selected) {
     cards.push('<div class="compare-card" id="' + radarCardId(model) + '">' + radarCardInner(vanilla, selected) + '</div>');
   }
-  if (hasCurve) {
-    cards.push('<div class="compare-card"><h4>Load curve <span class="meta">prefill vs KV-fill</span></h4>' + renderLoadCurve(configs) + '</div>');
+  if (hasCurrentCurve) {
+    cards.push('<div class="compare-card"><h4>KV cache fill curve <span class="meta">fill and generation</span></h4>' + renderLoadCurve(configs, false) + '</div>');
+  }
+  if (hasLegacyCurve) {
+    cards.push('<div class="compare-card"><h4>Legacy workload curve <span class="meta">legacy prefill / KV-fill</span></h4>' + renderLoadCurve(configs, true) + '</div>');
   }
   return '<div class="compare-panel cols-' + cards.length + '">' + cards.join('') + '</div>';
 }
@@ -1287,7 +1307,9 @@ function renderModelsList() {
                 (isComparisonBaseline ? ' <span class="meta">used by chart</span>' : ((rowRole(c) === 'raw_control' || c.control_kind === 'vanilla') ? ' <span class="meta">control</span>' : '')) + '</td>' +
               '<td class="num">' + (ctx ? ctx : '–') + '</td>' +
               '<td class="num">' + kvCacheLabel(c) + '</td>' +
+              '<td class="num">' + fmt1(c.prompt_ms) + '</td>' +
               '<td class="num">' + fmt1(c.prompt_tps) + '</td>' +
+              '<td class="num">' + fmt1(c.eval_ms) + '</td>' +
               '<td class="num"><b>' + fmt1(c.eval_tps) + '</b></td>' +
               '<td class="' + fitClass(c) + '">' + fitLabel(c) + '</td>' +
               '<td title="' + escapeHtml(recommendationTitle(c)) + '">' + recommendationLabel(c) + '</td>' +
@@ -1297,7 +1319,8 @@ function renderModelsList() {
       '<div class="compare-card compare-configs"><h4>Configs</h4>' +
         '<table><thead><tr>' +
           '<th>Configuration</th><th class="num">Context size</th><th class="num">Key/Value</th>' +
-          '<th class="num">Prompt t/s</th><th class="num">Eval t/s</th><th>Fit</th><th>Row assessment</th>' +
+          '<th class="num">KV fill ms</th><th class="num">KV fill t/s</th>' +
+          '<th class="num">Generation ms</th><th class="num">Generation t/s</th><th>Fit</th><th>Row assessment</th>' +
         '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 
     // Diagnostics audit table: keeps fair controls, ablations, and workload
@@ -1309,8 +1332,11 @@ function renderModelsList() {
               '<td><code>' + escapeHtml(c.label) + '</code></td>' +
               '<td title="' + escapeHtml(workloadTitle(c)) + '">' + (isVanillaMatched(c) ? 'matched vanilla' : workloadLabel(c)) + '</td>' +
               '<td title="' + escapeHtml(launchProfileTitle(c)) + '">' + launchProfileLabel(c) + '</td>' +
+              '<td class="num">' + fmt1(c.prompt_ms) + '</td>' +
               '<td class="num">' + fmt1(c.prompt_tps) + '</td>' +
+              '<td class="num">' + fmt1(c.eval_ms) + '</td>' +
               '<td class="num">' + fmt1(c.eval_tps) + '</td>' +
+              '<td class="num" title="' + escapeHtml(residentContextTitle(c)) + '">' + residentContextLatencyLabel(c, false) + '</td>' +
               '<td class="num" title="' + vramCellTitle(c) + '">' + benchmarkVramUsedMib(c) + '</td>' +
               '<td class="num">' + wddm + '</td>' +
               '<td class="' + fitClass(c) + '">' + fitLabel(c) + '</td>' +
@@ -1319,7 +1345,8 @@ function renderModelsList() {
     const auditTable = diagConfigs.length
       ? '<table><thead><tr>' +
           '<th>Config</th><th>Workload</th><th>Launch profile</th>' +
-          '<th class="num">Prompt t/s</th><th class="num">Eval t/s</th>' +
+          '<th class="num">KV fill ms</th><th class="num">KV fill t/s</th>' +
+          '<th class="num">Generation ms</th><th class="num">Generation t/s</th><th class="num">Resident response</th>' +
           '<th class="num">VRAM run</th><th class="num">Shared alloc</th><th>Fit</th>' +
         '</tr></thead><tbody>' + diagRows + '</tbody></table>'
       : '';
@@ -1395,8 +1422,9 @@ function metricChip(label, value) {
 }
 
 function throughputNote(d) {
-  return metricChip('eval', fmt1(d.eval_tps) + 't/s') +
-         metricChip('prompt', fmt1(d.prompt_tps) + 't/s');
+  return metricChip('generation', fmt1(d.eval_ms) + ' ms · ' + fmt1(d.eval_tps) + 't/s') +
+         metricChip('KV cache fill', fmt1(d.prompt_ms) + ' ms · ' + fmt1(d.prompt_tps) + 't/s') +
+         (residentContextResponse(d) ? metricChip('resident response', residentContextLatencyLabel(d, true)) : '');
 }
 
 function memoryUsageNote(d) {
@@ -1514,8 +1542,8 @@ function speedGradient(value, mode) {
 // (the old global "Throughput & memory" tabs). `dir:'asc'` sorts smaller-is-
 // better (memory/latency); 'desc' sorts faster-is-better (throughput).
 const BAR_METRICS = [
-  { key:'eval',    label:'Eval tokens/s', unit:'t/s', dir:'desc', fillClass:'',       grad:'eval',   valueOf:d => +d.eval_tps || 0,    annotate:evalRunNote },
-  { key:'prompt',  label:'Prompt tokens/s', unit:'t/s', dir:'desc', fillClass:'',     grad:'prompt', valueOf:d => +d.prompt_tps || 0,  annotate:d => metricChip('eval', fmt1(d.eval_tps) + 't/s') },
+  { key:'eval',    label:'Generation tokens/s', unit:'t/s', dir:'desc', fillClass:'', grad:'eval',   valueOf:d => +d.eval_tps || 0,   annotate:evalRunNote },
+  { key:'prompt',  label:'KV cache fill tokens/s', unit:'t/s', dir:'desc', fillClass:'', grad:'prompt', valueOf:d => +d.prompt_tps || 0, annotate:d => metricChip('generation', fmt1(d.eval_tps) + 't/s') },
   { key:'memory',  label:'VRAM + RAM', unit:'MiB', dir:'asc', fillClass:'memory',     grad:null,     valueOf:totalMemoryUsedMib,        annotate:memoryUsageNote },
   { key:'latency', label:'Latency', unit:'ms', dir:'asc', fillClass:'memory',         grad:null,     valueOf:latencyMs,                 annotate:latencyNote },
   { key:'vram',    label:'VRAM peak', unit:'MiB', dir:'asc', fillClass:'memory',      grad:null,     valueOf:benchmarkVramUsedMib,      annotate:vramUsageNote, capToVram:true },
@@ -1667,7 +1695,7 @@ function renderScatter() {
     const tip = d.label + ' · plotted memory ' + effectiveMemoryUsedMib(d, STATE.adjustScatterBaseline) +
                 ' · run VRAM ' + benchmarkVramUsedMib(d) + ' · system peak ' + systemVramPeakMib(d) +
                 ' · RAM Δ ' + (+d.ram_used_peak_mib || 0) +
-                ' · time ' + pt.x + 's · eval ' + (+d.eval_tps).toFixed(1) + ' t/s';
+                ' · time ' + pt.x + 's · generation ' + (+d.eval_tps).toFixed(1) + ' t/s';
     const isWin = isWinnerId(d.id);
     const winCls = isWin ? ' is-winner' : '';
     const selectedCls = d.id === STATE.timelineConfigId ? ' is-selected' : '';
@@ -1732,6 +1760,13 @@ function renderTimeline() {
     return;
   }
   timelineTitle.textContent = selected.label;
+  const promptPhaseLabel = selected.workload_kind === 'kv-cache-fill'
+    ? 'KV cache fill'
+    : selected.workload_kind === 'prefill'
+      ? 'legacy prefill'
+      : selected.workload_kind === 'kv-fill'
+        ? 'legacy follow-up prompt'
+        : 'prompt processing';
   const runs = telemetryRuns(selected);
   if (runs.length === 0) {
     timelineRun.innerHTML = '<option>No telemetry</option>';
@@ -1815,14 +1850,14 @@ function renderTimeline() {
   ).join(' ');
 
   const out = [];
-  if (hasKvFill) out.push('<rect class="timeline-phase" x="' + M.l + '" y="' + M.t + '" width="' + (innerW * kvEnd) + '" height="' + innerH + '" fill="#0f766e"><title>KV fill</title></rect>');
-  out.push('<rect class="timeline-phase" x="' + xs(kvEnd) + '" y="' + M.t + '" width="' + (innerW * (promptEnd - kvEnd)) + '" height="' + innerH + '" fill="#f59e0b"><title>measured prefill</title></rect>');
+  if (hasKvFill) out.push('<rect class="timeline-phase" x="' + M.l + '" y="' + M.t + '" width="' + (innerW * kvEnd) + '" height="' + innerH + '" fill="#0f766e"><title>legacy KV-fill preparation</title></rect>');
+  out.push('<rect class="timeline-phase" x="' + xs(kvEnd) + '" y="' + M.t + '" width="' + (innerW * (promptEnd - kvEnd)) + '" height="' + innerH + '" fill="#f59e0b"><title>' + escapeHtml(promptPhaseLabel) + '</title></rect>');
   out.push('<rect class="timeline-phase" x="' + xs(promptEnd) + '" y="' + M.t + '" width="' + (innerW * (1 - promptEnd)) + '" height="' + innerH + '" fill="#2563eb"><title>generated output</title></rect>');
   out.push('<line class="scatter-axis" x1="' + M.l + '" y1="' + (M.t + innerH) + '" x2="' + (M.l + innerW) + '" y2="' + (M.t + innerH) + '"/>');
   out.push('<line class="scatter-axis" x1="' + M.l + '" y1="' + M.t + '" x2="' + M.l + '" y2="' + (M.t + innerH) + '"/>');
   out.push('<line class="scatter-axis" x1="' + (M.l + innerW) + '" y1="' + M.t + '" x2="' + (M.l + innerW) + '" y2="' + (M.t + innerH) + '"/>');
-  if (hasKvFill) out.push('<text class="scatter-tick" x="' + xs(kvEnd / 2) + '" y="' + (H - 12) + '" text-anchor="middle">KV fill</text>');
-  out.push('<text class="scatter-tick" x="' + xs(kvEnd + (promptEnd - kvEnd) / 2) + '" y="' + (H - 12) + '" text-anchor="middle">prefill</text>');
+  if (hasKvFill) out.push('<text class="scatter-tick" x="' + xs(kvEnd / 2) + '" y="' + (H - 12) + '" text-anchor="middle">legacy KV-fill</text>');
+  out.push('<text class="scatter-tick" x="' + xs(kvEnd + (promptEnd - kvEnd) / 2) + '" y="' + (H - 12) + '" text-anchor="middle">' + escapeHtml(promptPhaseLabel) + '</text>');
   out.push('<text class="scatter-tick" x="' + xs(promptEnd) + '" y="' + (H - 12) + '" text-anchor="middle">TTFT</text>');
   for (let i = 0; i <= 4; i++) {
     const evalFraction = i / 4;
@@ -1880,7 +1915,7 @@ function renderWddmWatchlist() {
     wddmEl.innerHTML = '<p class="meta">None. No material shared allocation in the visible scope.</p>';
     return;
   }
-  let html = '<table><thead><tr><th>ID</th><th>Label</th><th class="num">VRAM</th><th class="num">Shared</th><th class="num">Sat.</th><th class="num">Eval t/s</th></tr></thead><tbody>';
+  let html = '<table><thead><tr><th>ID</th><th>Label</th><th class="num">VRAM</th><th class="num">Shared</th><th class="num">Sat.</th><th class="num">Generation t/s</th></tr></thead><tbody>';
   flagged.forEach(d => {
     html += '<tr><td><code>' + d.id + '</code></td><td>' + escapeHtml(d.label) + '</td>' +
             '<td class="num">' + benchmarkVramUsedMib(d) + '</td>' +
@@ -2059,10 +2094,11 @@ function workloadLabel(d) {
   if (rowRole(d) === 'raw_control' || d.control_kind === 'vanilla') return 'vanilla control';
   if (isVanillaMatched(d)) return rowRole(d) === 'fair_control' ? 'fair control' : 'matched control diagnostic';
   const kind = d.workload_kind || 'baseline';
-  if (kind === 'prefill') return 'prefill ' + (d.workload_prompt_tokens ?? d.prefill_target_tokens ?? '?') + ' tok';
+  if (kind === 'kv-cache-fill') return 'KV cache fill ' + (d.workload_target_tokens ?? d.prompt_n ?? '?') + ' tok';
+  if (kind === 'prefill') return 'legacy prefill ' + (d.workload_prompt_tokens ?? d.prefill_target_tokens ?? '?') + ' tok';
   if (kind === 'kv-fill') {
     const cached = d.kv_fill_cached_tokens != null ? ' · ' + d.kv_fill_cached_tokens + ' cached' : '';
-    return 'KV-fill ' + (d.workload_prompt_tokens ?? d.kv_fill_target_tokens ?? '?') + ' tok' + cached;
+    return 'legacy KV-fill ' + (d.workload_prompt_tokens ?? d.kv_fill_target_tokens ?? '?') + ' tok' + cached;
   }
   return 'baseline';
 }
@@ -2072,12 +2108,48 @@ function workloadTitle(d) {
   if (isVanillaMatched(d)) return 'Untuned llama.cpp baseline constrained to the calibrated comparison context/profile. It is excluded from winner selection and used as the fair comparison reference when available.';
   const kind = d.workload_kind || 'baseline';
   if (kind === 'baseline') return 'Standard measured request.';
+  if (kind === 'kv-cache-fill') {
+    return 'Main request: KV cache fill ' + (d.prompt_n ?? d.workload_target_tokens ?? '?')
+      + ' tokens in ' + (d.prompt_ms ?? '?') + ' ms at ' + (d.prompt_tps ?? '?')
+      + ' tokens/s; generation ' + (d.eval_n ?? '?') + ' tokens in ' + (d.eval_ms ?? '?')
+      + ' ms at ' + (d.eval_tps ?? '?') + ' tokens/s.';
+  }
   const parts = [
-    'Prepared in ' + (d.workload_prepare_ms ?? '?') + ' ms',
+    'Legacy workload prepared in ' + (d.workload_prepare_ms ?? '?') + ' ms',
     'token target error ' + (d.workload_target_error_tokens ?? '?')
   ];
-  if (kind === 'kv-fill') parts.push('KV fill ' + (d.kv_fill_ms ?? '?') + ' ms');
+  if (kind === 'kv-fill') parts.push('legacy KV-fill ' + (d.kv_fill_ms ?? '?') + ' ms');
   return parts.join(' · ');
+}
+
+function residentContextResponse(d) {
+  const response = d && d.resident_context_response;
+  return response && typeof response === 'object' ? response : null;
+}
+
+function residentContextLatencyLabel(d, includeAdvisory) {
+  const response = residentContextResponse(d);
+  if (!response) return '-';
+  const suffix = includeAdvisory ? ' · advisory, outside ranking' : '';
+  if (response.ok !== true || !Number.isFinite(+response.response_latency_ms)) {
+    return 'unavailable' + suffix;
+  }
+  return fmt1(response.response_latency_ms) + ' ms' + suffix;
+}
+
+function residentContextTitle(d) {
+  const response = residentContextResponse(d);
+  if (!response) return 'Resident-context response probe not recorded.';
+  if (response.ok !== true) {
+    return 'Resident-context response latency unavailable. Advisory outside ranking. ' + (response.error || '');
+  }
+  return 'Resident-context response latency ' + fmt1(response.response_latency_ms)
+    + ' ms · ' + fmt0(response.output_tokens) + '-token probe · reused ' + fmt0(response.reused_tokens)
+    + ' tokens · recomputed prefix ' + fmt0(response.recomputed_prefix_tokens)
+    + ' · suffix ' + fmt0(response.suffix_tokens)
+    + ' · incremental prompt ' + fmt0(response.prompt_tokens) + ' tokens / ' + fmt1(response.prompt_ms)
+    + ' ms / ' + fmt1(response.prompt_tps) + ' tokens/s · total ' + fmt1(response.total_request_ms)
+    + ' ms · advisory, outside ranking.';
 }
 
 function requestedOrDefault(v) {
@@ -2176,8 +2248,10 @@ function renderAllTable() {
         '<td class="num col-extra">' + (d.prompt_ms != null ? (+d.prompt_ms).toFixed(1) : '-') + '</td>' +
         '<td class="num">' + (d.prompt_tps ? (+d.prompt_tps).toFixed(1) : '-') + '</td>' +
         '<td class="num col-extra">' + fmtPct(promptRel) + '</td>' +
+        '<td class="num col-extra">' + (d.eval_ms != null ? (+d.eval_ms).toFixed(1) : '-') + '</td>' +
         '<td class="num"><b>' + (d.eval_tps ? (+d.eval_tps).toFixed(1) : '-') + '</b></td>' +
         '<td class="num col-extra">' + fmtPct(evalRel) + '</td>' +
+        '<td class="num col-extra" title="' + escapeHtml(residentContextTitle(d)) + '">' + residentContextLatencyLabel(d, false) + '</td>' +
         '<td class="num" title="' + vramCellTitle(d) + '">' + benchmarkVramUsedMib(d) + '</td>' +
         '<td class="num col-extra">' + wddm + '</td>' +
         '<td class="num col-extra">' + (d.ram_used_peak_mib != null ? d.ram_used_peak_mib : '-') + '</td>' +

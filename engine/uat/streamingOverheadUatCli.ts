@@ -449,7 +449,7 @@ export async function runStreamingOverheadUat(
     const events: StreamTelemetryEvent[] = [];
     const productionTelemetry: Record<string, unknown>[] = [];
     const productionState: ProductionStreamState = {
-      inferencePhase: "latency_prompt",
+      inferencePhase: "kv_cache_fill",
       previousServerN: null,
       previousServerMs: null,
     };

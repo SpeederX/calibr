@@ -59,11 +59,11 @@ models to consider; sweep chooses how each model is measured.
 ### Benchmark scope
 
 Guided-run depth policy. `baseline` measures the fast baseline path but does not
-auto-promote a recommendation. `load-curves` adds prefill/KV-fill diagnostic
-profiles. `exhaustive` also keeps the full baseline speed curve instead of
+auto-promote a recommendation. `load-curves` adds the diagnostic **KV cache
+fill** ladder. `exhaustive` also keeps the full baseline speed curve instead of
 adaptive early-stop. `optimize-model` resolves one exact model path/variant and
-measures the complete target bundle only for placements promoted after their
-baseline evidence is known. `compare-models`
+measures the canonical target workload only for placements promoted after
+their baseline evidence is known. `compare-models`
 first screens multiple exact model paths with target-aligned baseline rows,
 then deeply validates every model that passes the selected eval floor and
 compares the resulting frontiers inside capability classes. This is separate
@@ -73,7 +73,7 @@ depth.
 ### Target setup
 
 The Guided Run input mode used by `optimize-model` and `compare-models`.
-`Recommended` asks for context capacity, fixes the workload to `kv-fill`,
+`Recommended` asks for context capacity, fixes the workload to `kv-cache-fill`,
 parallelism to `1`, and primary KV to `f16`, then derives:
 
 ```text
@@ -81,25 +81,25 @@ validation depth = min(32000, context capacity - context reserve - generated tok
 ```
 
 The default reserve is 512 tokens and the default generated-token budget is
-128; their active configured values take precedence. Recommended then derives
-the explicit minimum cached evidence as
-`max(1, validation depth - 1024)` tokens. `Custom` keeps context capacity and
-validation depth visible and exposes workload, parallelism, primary KV, and
-minimum observed tokens as independent inputs. When a custom model selection
-contains exactly one context, that value seeds the editable target context.
-Multiple selected contexts produce an explicit conflict until one capacity is
-chosen. Editing the recommended depth records it as an explicit user value. A
-capacity at or below reserve plus generated tokens has no valid Recommended
-validation depth.
+128; their active configured values take precedence. Recommended derives
+minimum observed evidence as `max(1, validation depth - 1024)` tokens. `Custom`
+keeps context capacity and validation depth visible and exposes parallelism,
+primary KV, and minimum observed tokens as independent inputs; it does not
+introduce a second workload kind. When a custom model selection contains
+exactly one context, that value seeds the editable target context. Multiple
+selected contexts produce an explicit conflict until one capacity is chosen.
+Editing the recommended depth records it as an explicit user value. A capacity
+at or below reserve plus generated tokens has no valid Recommended validation
+depth.
 
 ### Validation depth
 
-The requested token depth of the selected target workload. Under the
-`Recommended` target setup it is the `kv-fill` target token count. It is
+The requested token depth of the canonical `kv-cache-fill` workload. It is
 distinct from context capacity: capacity is the complete llama-server context
-window, while validation depth is the prefix calibr attempts to build and reuse.
-The observed cached-token count must still meet the target contract's explicit
-minimum before the workload is confirmed.
+window, while validation depth is the prompt depth calibr asks llama-server to
+process from an empty slot. `workload_prompt_tokens` records the constructed
+chat-templated prompt; server-reported `prompt_n` is the fail-closed observation
+used to confirm the target contract's explicit minimum observed depth.
 
 ### Limited-placement target policy
 
@@ -109,8 +109,8 @@ placement. Its values are `off`, `fastest`,
 `fastest` promotes at most the fastest successful positive-eval limited
 placement, and only when it is strictly faster than the best successful
 positive-eval non-limited anchor. `fastest-with-slower-retry` starts there and
-retries progressively slower limited placements only after a complete
-same-config target bundle fails, stopping at that same speed boundary. When no
+retries progressively slower limited placements only after the same-config
+target workload fails, stopping at that same speed boundary. When no
 successful positive-eval non-limited anchor exists, `fastest` selects the
 fastest limited placement and the retry chain contains all successful
 positive-eval limited placements. `all` promotes every successful
@@ -131,21 +131,21 @@ placement is unsafe, paged, or failed.
 
 The recommendation-complete Guided Run scope for one exact model path/variant
 and one explicit target contract. The contract contains context, parallelism,
-prefill or KV-fill kind, target tokens, minimum observed tokens, primary KV
-profile, recommendation category, eval floor, and provenance. Every run config
+KV cache fill target tokens, minimum observed tokens, primary KV profile,
+recommendation category, eval floor, and provenance. Every run config
 first receives baseline measurement. The complete planned GPU/CPU allocation
 curve remains baseline-complete; the target phase then promotes every successful
 positive-eval non-limited placement, plus any limited placements selected by
 the limited-placement target policy. Each promoted placement retains its
-already-measured baseline/context and receives both prefill and KV-fill at
-identical context, placement, and runtime settings. The user-selected target
-kind remains the ranking workload, but both workloads are required evidence.
-Execution is fresh and uses full telemetry; there is deliberately no fixed
-`2R` or `3R` row-count promise.
-An observed baseline whose target bundle is deliberately not promoted remains
-in the full-curve inventory, while its target rows are `not-applicable` and the
-baseline-only group is omitted from winner reconstruction. Missing work inside
-a promoted bundle is still incomplete coverage.
+already-measured baseline/context and receives one cold `kv-cache-fill` target
+row at identical context, placement, and runtime settings. The nested
+resident-context probe is advisory and is not a second required workload.
+Execution is fresh and uses full telemetry; there is deliberately no fixed row
+count promise. An observed baseline whose target workload is deliberately not
+promoted remains in the full-curve inventory, while its target row is
+`not-applicable` and the baseline-only group is omitted from winner
+reconstruction. Missing work for a promoted target is still incomplete
+coverage.
 
 ### Compare models
 
@@ -171,8 +171,10 @@ campaign before it publishes Layer 2 input or a partial class decision.
 
 ### Run
 
-One measured execution of one run config. Current measured runs use one
-full-length streaming request after optional warm-up and KV reset.
+One measured repetition of one run config under one llama-server load. For a
+KV cache fill curve, calibr optionally warms the server once, erases the slot,
+then executes every planned level in order. It erases the same slot between
+levels instead of reloading the model.
 
 ### Runtime failure
 
@@ -186,18 +188,34 @@ evidence.
 
 ### Workload profile
 
-The input load applied to a run config: `baseline`, `prefill`, or `kv-fill`.
-Prefill and KV-fill profiles carry explicit token targets. The profile and its
-targets are part of config identity so cache/resume never mixes different
-loads. A workload row is not itself a launch payload. In `optimize-model`, both
-target rows are required eligibility evidence for a promoted baseline; the
-target kind selected in setup is the ranking workload. Other load-curve
-profiles remain diagnostic.
+The input load applied to a run config: `baseline` or `kv-cache-fill`. A KV
+cache fill row carries an explicit token target in `workload_target_tokens`.
+The profile and target are part of config identity so cache/resume never mixes
+different loads. A workload row is evidence for a baseline launch payload, not
+an independent launcher.
 
-Diagnostic load curves are adaptive to the anchor context: one small micro
-prefill target establishes the short-prompt baseline, then prefill and KV-fill
-use context ratios such as 25/50/75/90%. Tiny fixed targets must not be
-presented as evidence for high-context behavior.
+The diagnostic ladder combines the configured 2,048-token micro level with
+25/50/75/90% of the selected context. Token targets are bounded by the usable
+budget, rounded, and deduplicated. Each level starts with an empty slot, so its `prompt_ms` and
+`prompt_tps` describe cold construction of the KV cache at that depth. The
+following normal-length generation supplies `eval_ms` and `eval_tps`.
+
+`prefill` and `kv-fill` are legacy workload kinds. They remain readable as
+historical evidence but are not converted into `kv-cache-fill`, do not satisfy
+its required coverage, and must not be ranked or compared as though the
+workloads were equivalent.
+
+### Resident-context response latency
+
+An advisory measurement nested inside a successful KV cache fill level. After
+the cold request leaves its context resident in the slot, calibr appends a short
+question and generates 8 tokens. `response_latency_ms` is the client-clock time
+from submitting that follow-up to the first visible output SSE delta.
+
+This answers how long a new interaction takes to begin when the measured
+context is already resident. It is not sustained generation speed. The probe's
+cache-reuse counts and incremental prompt timing explain the latency, but its
+8-token eval rate is intentionally not used for ranking or performance claims.
 
 ### Row role
 
@@ -206,8 +224,9 @@ recommendations and launcher winners. `raw_control` is the untouched llama.cpp
 default control. `fair_control` is a declared comparison baseline for a specific
 claim/profile. A `fair_control` must declare `fair_control_target_id` and the
 matched comparison dimensions; matched rows without that target are diagnostics.
-`diagnostic` rows are probes, ablations, prefill/KV-fill stress rows, or legacy
-adjacent controls. Controls and diagnostics explain claims but are not
+`diagnostic` rows are probes, ablations, cold KV cache fill stress rows, or
+legacy workload/control rows. Legacy prefill/KV-fill rows retain their
+historical names. Controls and diagnostics explain claims but are not
 winner-eligible.
 
 ### Launch profile
@@ -253,11 +272,11 @@ A candidate bundle is joined only through explicit identifiers:
 
 - `run_config_id` identifies the baseline run config;
 - `workload_id` identifies a comparable target measurement as
-  `baseline`, `prefill:<target_tokens>`, or
-  `kv-fill:<target_tokens>`.
+  `baseline` or `kv-cache-fill:<target_tokens>`.
 
-Filename, label, or positional inference is forbidden. Legacy rows without this
-linkage remain visible but are not winner-eligible.
+Filename, label, or positional inference is forbidden. Legacy `prefill` and
+`kv-fill` rows remain visible as historical evidence but cannot satisfy the new
+workload contract.
 
 Winner eligibility requires successful baseline and required target workload
 measurements, the selected absolute eval floor, exact context and parallelism,
@@ -265,11 +284,12 @@ and complete measurement coverage across every structurally eligible run
 config. Missing, failed, invalid, or below-floor target evidence propagates
 to the candidate. If any eligible run config lacks its required workload,
 selection returns `no-winner / incomplete_candidate_coverage`.
-A required workload carries an explicit absolute `minimumObservedTokens`
-constraint with provenance. Prefill compares it with
-`workload_prompt_tokens`; KV-fill compares it with the measured
-`kv_fill_cached_tokens` from `cache_n`. A nominal target or merely positive
-cache count is insufficient.
+A required workload carries an absolute `workload_target_tokens` value with
+provenance plus an explicit `minimumObservedTokens` constraint.
+`workload_prompt_tokens` records what calibr constructed, while server-reported
+`prompt_n` confirms the measured cold prompt depth. Missing evidence or a
+`prompt_n` below that minimum fails closed; calibr does not infer coverage from
+the planned prompt alone.
 V1 winner constraints are absolute and reject percentage, ratio, fraction, and
 saturation fields or units.
 
@@ -648,7 +668,7 @@ Whether the measured decode speed is practical for the intended use. Top-level
 
 `response_usability` bands are:
 
-- `instant`: first-response / prefill proxy <= 1 s
+- `instant`: first-response latency <= 1 s
 - `responsive`: <= 3 s
 - `waiting`: <= 10 s
 - `background`: <= 30 s
@@ -704,12 +724,13 @@ decision; confidence does not silently replace those inputs.
 
 ### Server clock
 
-llama-server timing fields. Used for prefill, decode throughput, TPOT, ITL, and
-server TTFT.
+llama-server timing fields. Used for cold prompt processing, decode throughput,
+TPOT, ITL, and server TTFT.
 
 ### Client clock
 
 calibr timestamps around HTTP and SSE delivery. Used for headers, stream open,
-first delivered reasoning/content, delivery gaps, and end-to-end latency.
+first delivered reasoning/content, resident-context response latency, delivery
+gaps, and end-to-end latency.
 
 Never present a client delivery interval as model generation throughput.

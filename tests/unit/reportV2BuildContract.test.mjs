@@ -92,6 +92,7 @@ test('Report V2 leaderboard positions are scoped to recorded workload slices', (
   for (const field of [
     'workload_kind',
     'workload_id',
+    'workload_target_tokens',
     'kv_fill_target_tokens',
     'prefill_target_tokens',
     'requested_context_size',
@@ -104,4 +105,30 @@ test('Report V2 leaderboard positions are scoped to recorded workload slices', (
   assert.match(app, /class="leaderboard-slice"/);
   assert.match(app, /one matching workload, target depth, context, parallelism, and KV profile/);
   assert.match(shell, /comparable workload slices/);
+});
+
+test('Report V2 exposes canonical fill and generation metrics while keeping resident response advisory', () => {
+  for (const field of [
+    'prompt_ms',
+    'prompt_tps',
+    'eval_ms',
+    'eval_tps',
+    'resident_context_response',
+    'response_latency_ms',
+  ]) {
+    assert.ok(app.includes(field), field);
+  }
+  assert.match(app, /KV cache fill \(ms\)/);
+  assert.match(app, /KV cache fill \(tokens\/s\)/);
+  assert.match(app, /Generation \(ms\)/);
+  assert.match(app, /Generation \(tokens\/s\)/);
+  assert.match(app, /Resident-context response latency/);
+  assert.match(app, /advisory; outside ranking/);
+  assert.match(app, /Legacy prefill/);
+  assert.match(app, /Legacy KV-fill/);
+  const leaderboardBlock = app.slice(
+    app.indexOf('const LEADERBOARD_COLUMNS'),
+    app.indexOf('const MEASURED_COLUMNS'),
+  );
+  assert.doesNotMatch(leaderboardBlock, /resident_context_response|response_latency_ms/);
 });

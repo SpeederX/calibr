@@ -78,7 +78,7 @@ const optimizeTarget = {
   contextProvenance: "guided-run-explicit",
   parallelism: 1,
   parallelismProvenance: "guided-run-explicit",
-  workloadKind: "kv-fill",
+  workloadKind: "kv-cache-fill",
   targetTokens: 60000,
   targetTokensProvenance: "guided-run-explicit",
   minimumObservedTokens: 59000,
@@ -331,34 +331,31 @@ test("plan item identity includes non-baseline workload targets", () => {
     gguf_active_parameter_count_source: null,
   };
   const baseline = newPlanItem(meta, "context", "middle", "--ctx-size 65536", "ctx=65536_kv=q8_0");
-  const prefill = newPlanItem(meta, "context", "middle", "--ctx-size 65536", "ctx=65536_kv=q8_0", {
-    kind: "prefill",
-    prefillTokens: 32768,
-  });
-  const kvFill = newPlanItem(meta, "context", "middle", "--ctx-size 65536", "ctx=65536_kv=q8_0", {
-    kind: "kv-fill",
-    kvFillTokens: 49152,
+  const kvCacheFill = newPlanItem(meta, "context", "middle", "--ctx-size 65536", "ctx=65536_kv=q8_0", {
+    kind: "kv-cache-fill",
+    targetTokens: 49152,
   });
 
   assert.equal(baseline.workload_kind, "baseline");
   assert.equal(baseline.workload_id, "baseline");
-  assert.equal(prefill.workload_id, "prefill:32768");
-  assert.equal(kvFill.workload_id, "kv-fill:49152");
-  assert.equal(prefill.run_config_id, baseline.run_config_id);
-  assert.equal(kvFill.run_config_id, baseline.run_config_id);
+  assert.equal(kvCacheFill.workload_kind, "kv-cache-fill");
+  assert.equal(kvCacheFill.workload_id, "kv-cache-fill:49152");
+  assert.equal(kvCacheFill.workload_target_tokens, 49152);
+  assert.equal("prefill_target_tokens" in kvCacheFill, false);
+  assert.equal("kv_fill_target_tokens" in kvCacheFill, false);
+  assert.equal(kvCacheFill.run_config_id, baseline.run_config_id);
   assert.equal(baseline.model_size_bytes, 3100000000);
   assert.equal(baseline.gguf_total_parameter_count, 4120000000);
   assert.equal(baseline.gguf_total_parameter_count_source, "gguf-tensor-shapes");
   assert.equal(baseline.id.includes("workload"), false);
-  assert.notEqual(prefill.id, kvFill.id);
-  assert.match(prefill.id, /prefill_32768/);
-  assert.match(kvFill.id, /kvfill_49152/);
+  assert.notEqual(baseline.id, kvCacheFill.id);
+  assert.match(kvCacheFill.id, /kvcachefill_49152/);
 });
 
 test("workload ids are target-only and common across candidates", () => {
   assert.equal(planWorkloadId(), "baseline");
-  assert.equal(planWorkloadId({ kind: "prefill", prefillTokens: 8192 }), "prefill:8192");
-  assert.equal(planWorkloadId({ kind: "kv-fill", kvFillTokens: 65536 }), "kv-fill:65536");
+  assert.equal(planWorkloadId({ kind: "kv-cache-fill", targetTokens: 8192 }), "kv-cache-fill:8192");
+  assert.equal(planWorkloadId({ kind: "kv-cache-fill", targetTokens: 65536 }), "kv-cache-fill:65536");
 });
 
 test("workload profiles respect context reserve and expand only the largest context anchor", () => {
@@ -368,31 +365,49 @@ test("workload profiles respect context reserve and expand only the largest cont
     planning: {
       ...cfg.planning,
       workload_sweeps: {
-        prefill_micro_tokens: [512],
-        prefill_ratios: [0.25, 0.9, 0.99],
-        kv_fill_ratios: [0.25, 0.9, 0.99],
+        kv_cache_fill_micro_tokens: [512, 4096],
+        kv_cache_fill_ratios: [0.25, 0.9, 0.99],
         context_reserve_tokens: 512,
       },
     },
   };
-  const profiles = workloadProfilesForContext(16384, workloadCfg, "all");
+  const profiles = workloadProfilesForContext(16384, workloadCfg, "kv-cache-fill");
   assert.deepEqual(profiles, [
-    { kind: "prefill", prefillTokens: 512 },
-    { kind: "prefill", prefillTokens: 4096 },
-    { kind: "prefill", prefillTokens: 14745 },
-    { kind: "kv-fill", kvFillTokens: 4096 },
-    { kind: "kv-fill", kvFillTokens: 14745 },
+    { kind: "kv-cache-fill", targetTokens: 512 },
+    { kind: "kv-cache-fill", targetTokens: 4096 },
+    { kind: "kv-cache-fill", targetTokens: 14745 },
   ]);
 
   const plan = invokePlan(catalog.slice(0, 1), workloadCfg, modelsCatalog, presets, {
     presetMaxCtx: 32768,
-    workloadSweep: "all",
+    workloadSweep: "kv-cache-fill",
   });
   const diagnostics = plan.filter((item) => item.workload_kind !== "baseline");
   assert.ok(diagnostics.length > 0);
   assert.ok(diagnostics.every((item) => item.extra_args.includes("--ctx-size 131072")));
   assert.ok(plan.filter((item) => item.workload_kind === "baseline").some((item) =>
     item.extra_args.includes("--ctx-size 16384")));
+});
+
+test("canonical KV cache fill profiles are target-ascending at a small context", () => {
+  const workloadCfg = {
+    ...cfg,
+    bench: { n_predict: 128 },
+    planning: {
+      ...cfg.planning,
+      workload_sweeps: {
+        kv_cache_fill_micro_tokens: [2048],
+        kv_cache_fill_ratios: [0.25, 0.5, 0.75],
+        context_reserve_tokens: 512,
+      },
+    },
+  };
+
+  assert.deepEqual(workloadProfilesForContext(4096, workloadCfg, "kv-cache-fill"), [
+    { kind: "kv-cache-fill", targetTokens: 1024 },
+    { kind: "kv-cache-fill", targetTokens: 2048 },
+    { kind: "kv-cache-fill", targetTokens: 3072 },
+  ]);
 });
 
 test("MoE planning honors explicit context overrides", () => {
@@ -489,7 +504,7 @@ test("exact path options retain PowerShell scope and mutual-exclusion guards", (
   }), /only for compare-models/);
 });
 
-test("optimize-model plans a same-placement baseline, prefill, and KV-fill bundle plus conditional q4 rescue", () => {
+test("optimize-model plans a same-placement baseline and KV cache fill target plus conditional q4 rescue", () => {
   const plan = invokePlan(catalog, {
     ...cfg,
     wddm_detection: { shared_delta_confirm_mib: 640 },
@@ -500,11 +515,11 @@ test("optimize-model plans a same-placement baseline, prefill, and KV-fill bundl
     optimizeTarget,
     limitedPlacementTargetPolicy: "fastest-with-slower-retry",
   });
-  assert.equal(plan.length, 12);
+  assert.equal(plan.length, 8);
   assert.deepEqual([...new Set(plan.map((item) => item.run_config_id))].length, 4);
   for (const groupId of new Set(plan.map((item) => item.run_config_id))) {
     const rows = plan.filter((item) => item.run_config_id === groupId);
-    assert.deepEqual(rows.map((item) => item.workload_id).sort(), ["baseline", "kv-fill:60000", "prefill:60000"]);
+    assert.deepEqual(rows.map((item) => item.workload_id).sort(), ["baseline", "kv-cache-fill:60000"]);
     assert.ok(rows.every((item) => item.benchmark_scope === "optimize-model"));
     assert.ok(rows.every((item) => item.extra_args.includes("--ctx-size 65536 --parallel 1")));
     assert.ok(rows.every((item) => item.limited_placement_target_policy === "fastest-with-slower-retry"));
@@ -512,7 +527,7 @@ test("optimize-model plans a same-placement baseline, prefill, and KV-fill bundl
     assert.equal(new Set(rows.map((item) => item.extra_args)).size, 1);
   }
   const rescues = plan.filter((item) => item.placement_kv_profile === "q4_0");
-  assert.equal(rescues.length, 6);
+  assert.equal(rescues.length, 4);
   assert.ok(rescues.every((item) => item.conditional_kind === "kv_rescue"));
   assert.ok(rescues.every((item) => item.conditional_source_id));
 });

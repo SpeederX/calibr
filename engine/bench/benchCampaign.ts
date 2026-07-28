@@ -14,7 +14,7 @@ import {
   type CampaignOutcome,
 } from "./campaignCore.js";
 import { CampaignResultStore, preflightModelFiles, type StoredBenchResult } from "./campaignStore.js";
-import { runBenchCoordinator, type BenchCoordinatorOutput, type BenchCoordinatorPayload } from "./benchCoordinator.js";
+import { llamaServerLaunchSignature, runBenchCoordinator, runBenchCoordinatorBatch, type BenchCoordinatorBatchOutput, type BenchCoordinatorOutput, type BenchCoordinatorPayload } from "./benchCoordinator.js";
 import type { BenchConfig, BenchItem, ResultCoreSession } from "../results/resultCore.js";
 
 export interface BenchCampaignPayload {
@@ -41,6 +41,7 @@ export interface BenchCampaignPayload {
 }
 export interface CampaignRunnerDeps {
   coordinator?: (payload: BenchCoordinatorPayload) => Promise<BenchCoordinatorOutput>;
+  coordinatorBatch?: (payloads: readonly BenchCoordinatorPayload[]) => Promise<BenchCoordinatorBatchOutput>;
   store?: CampaignResultStore;
   fileExists?: (path: string) => boolean;
   appendEvent?: (path: string, line: string) => Promise<void>;
@@ -124,6 +125,11 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
       coordinatorPayload,
       { abortSignal: deps.abortSignal },
     ));
+  const coordinatorBatch = deps.coordinatorBatch
+    ?? ((batchPayloads: readonly BenchCoordinatorPayload[]) => runBenchCoordinatorBatch(
+      batchPayloads,
+      { abortSignal: deps.abortSignal },
+    ));
   const speed = payload.cfg.planning?.speed_sweep;
   const fullSpeedCurve = payload.fullSpeedCurve === true
     || speed?.full_curve === true
@@ -170,6 +176,41 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
     };
     reportProgress();
     return output;
+  };
+  const completeItem = async (
+    item: CampaignItem,
+    result: StoredBenchResult,
+    status: BenchCampaignOutcome["status"],
+  ): Promise<BenchCampaignOutput | null> => {
+    const coreOutcome = toCoreOutcome(result);
+    const events = recordCampaignOutcome(state, coreOutcome, {
+      declineTolerancePct: speed?.decline_tolerance_pct,
+      descendingPointsToStop: speed?.descending_points_to_stop,
+      fullSpeedCurve,
+      supportsQ40Kv: payload.supportsQ40Kv,
+      exactRerun: payload.exactRerun,
+    });
+    if (item.benchmark_scope === "optimize-model" && payload.targetFingerprint) result.target_fingerprint = payload.targetFingerprint;
+    if (!payload.exactRerun) applySpeed(result, state, item);
+    if (status !== "missing") await store.write(item.id, result);
+    outcomes.push({ item, status, result });
+    await append(payload.eventFile, `${coreOutcome.ok ? "[OK]" : "[FAIL]"} ${item.label}`);
+    if (!coreOutcome.ok) {
+      const failure = coreOutcome.failure;
+      failures.push({ id: item.id, cause: failure?.cause ?? "unknown", action: failure?.action ?? "unknown", evidence: failure?.evidence ?? String(result.error ?? "benchmark failed") });
+      if (failure?.action === "abort_benchmark") {
+        const error = `Benchmark cannot continue: ${failure.cause}: ${failure.evidence}`;
+        await append(payload.eventFile, `[ABORT] ${error}`);
+        reportProgress();
+        return { ok: false, outcomes, finalItems: [...state.queue], counts: { ...state.counts, total: state.queue.length }, failures, aborted: true, error };
+      }
+    }
+    for (const event of events) if (event.kind === "enqueue-q4-rescue") for (const context of event.contexts) {
+      const rescue = createDynamicQ4RescueItem(event.template, context);
+      if (enqueueCampaignItem(state, rescue)) await append(payload.eventFile, `[RESCUE] added ${rescue.label}`);
+    }
+    reportProgress();
+    return null;
   };
 
   for (;;) {
@@ -219,6 +260,61 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
         status = "cached";
         await append(payload.eventFile, `[CACHE] ${item.label}`);
       } else {
+        const isCanonicalDiagnostic = (candidate: CampaignItem) =>
+          candidate.workload_kind === "kv-cache-fill"
+          && candidate.row_role === "diagnostic"
+          && !candidate.conditional_kind
+          && !candidate.mmproj_path
+          && candidate.run_config_id === item.run_config_id;
+        if (isCanonicalDiagnostic(item)) {
+          const firstPayload: BenchCoordinatorPayload = {
+            item: item as unknown as BenchItem, cfg: payload.cfg, runs: requestedRuns,
+            minimalPolling: payload.minimalPolling, eventFile: payload.eventFile,
+            appendEvents: true, logFile: join(payload.logsDir, `${item.id}.log`), session: payload.session,
+          };
+          const signature = llamaServerLaunchSignature(firstPayload);
+          const batchItems = [item];
+          // Only consecutive, already-unconditional queue rows are eligible.
+          // Do not consume a conditional/unready row merely because its launch
+          // happens to match; campaignCore must decide that when it reaches it.
+          for (let offset = state.cursor; offset < state.queue.length; offset++) {
+            const candidate = state.queue[offset];
+            if (!isCanonicalDiagnostic(candidate)) break;
+            const candidatePayload: BenchCoordinatorPayload = {
+              ...firstPayload, item: candidate as unknown as BenchItem,
+              logFile: join(payload.logsDir, `${candidate.id}.log`),
+            };
+            if (llamaServerLaunchSignature(candidatePayload) !== signature) break;
+            const candidatePreflight = preflightModelFiles(candidate, deps.fileExists);
+            if (!candidatePreflight.ok) break;
+            const candidateCached = await store.reusable({ id: candidate.id, requestedRuns, force: payload.force, benchmarkScope: candidate.benchmark_scope, session: payload.session ?? {}, item: candidate as unknown as BenchItem });
+            if (candidateCached) break;
+            batchItems.push(candidate);
+          }
+          if (batchItems.length > 1) {
+            let batch: BenchCoordinatorBatchOutput;
+            try {
+              batch = await coordinatorBatch(batchItems.map((candidate) => ({
+                ...firstPayload, item: candidate as unknown as BenchItem,
+                logFile: join(payload.logsDir, `${candidate.id}.log`),
+              })));
+            } catch (error: unknown) {
+              if (deps.abortSignal?.aborted) return abortedOutput();
+              throw error;
+            }
+            for (let index = 0; index < batchItems.length; index++) {
+              const batchItem = index === 0 ? item : (() => {
+                const next = nextCampaignCommand(state);
+                if (next.kind !== "run" || next.item.id !== batchItems[index].id) throw new Error("canonical diagnostic batch diverged from campaign eligibility");
+                return next.item;
+              })();
+              const completed = await completeItem(batchItem, batch.outputs[index].result as StoredBenchResult, "run");
+              if (completed) return completed;
+              if (!batch.outputs[index].ok) break;
+            }
+            continue;
+          }
+        }
         let coordinated: BenchCoordinatorOutput;
         try {
           coordinated = await coordinator({
@@ -241,48 +337,7 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
       }
     }
     if (deps.abortSignal?.aborted) return abortedOutput();
-    const coreOutcome = toCoreOutcome(result);
-    const events = recordCampaignOutcome(state, coreOutcome, {
-      declineTolerancePct: speed?.decline_tolerance_pct,
-      descendingPointsToStop: speed?.descending_points_to_stop,
-      fullSpeedCurve,
-      supportsQ40Kv: payload.supportsQ40Kv,
-      exactRerun: payload.exactRerun,
-    });
-    if (item.benchmark_scope === "optimize-model" && payload.targetFingerprint) {
-      result.target_fingerprint = payload.targetFingerprint;
-    }
-    if (!payload.exactRerun) applySpeed(result, state, item);
-    if (status !== "missing") await store.write(item.id, result);
-    outcomes.push({ item, status, result });
-    await append(
-      payload.eventFile,
-      `${coreOutcome.ok ? "[OK]" : "[FAIL]"} ${item.label}`,
-    );
-    if (!coreOutcome.ok) {
-      const failure = coreOutcome.failure;
-      failures.push({ id: item.id, cause: failure?.cause ?? "unknown", action: failure?.action ?? "unknown", evidence: failure?.evidence ?? String(result.error ?? "benchmark failed") });
-      if (failure?.action === "abort_benchmark") {
-        const error = `Benchmark cannot continue: ${failure.cause}: ${failure.evidence}`;
-        await append(payload.eventFile, `[ABORT] ${error}`);
-        reportProgress();
-        return {
-          ok: false,
-          outcomes,
-          finalItems: [...state.queue],
-          counts: { ...state.counts, total: state.queue.length },
-          failures,
-          aborted: true,
-          error,
-        };
-      }
-    }
-    for (const event of events) if (event.kind === "enqueue-q4-rescue") {
-      for (const context of event.contexts) {
-        const rescue = createDynamicQ4RescueItem(event.template, context);
-        if (enqueueCampaignItem(state, rescue)) await append(payload.eventFile, `[RESCUE] added ${rescue.label}`);
-      }
-    }
-    reportProgress();
+    const completed = await completeItem(item, result, status);
+    if (completed) return completed;
   }
 }

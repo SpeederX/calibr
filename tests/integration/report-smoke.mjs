@@ -113,7 +113,7 @@ const CFG = {
   wddm_detection:{ shared_delta_confirm_mib:500 },
 };
 const balancedAxes = (overrides = {}) => ({
-  targetEvalTps:50, targetPreparationMs:310, targetPreparationSource:"server_prefill_ms",
+  targetEvalTps:50, targetPreparationMs:310, targetPreparationSource:"prompt_ms",
   attributableVramMib:2000, attributableVramSource:"vram_total_peak_mib_minus_baseline",
   ramUsedPeakMib:1024, sharedPeakMib:108, sharedClass:"below-material-shared",
   ...overrides,
@@ -124,8 +124,8 @@ const POLICY = {
   constraints:{
     evalFloorTps:15, evalFloorProfile:"fast-chat", evalFloorProvenance:"test",
     contextTokens:65536, contextProvenance:"test", parallelism:1, parallelismProvenance:"test",
-    requiredWorkloads:[{ id:"kv-fill:65536", kind:"kv-fill", targetTokens:65536, provenance:"test" }],
-    rankingWorkloadId:"kv-fill:65536",
+    requiredWorkloads:[{ id:"kv-cache-fill:65536", kind:"kv-cache-fill", targetTokens:65536, provenance:"test" }],
+    rankingWorkloadId:"kv-cache-fill:65536",
   },
   constraintErrors:[],
   winner:null,
@@ -273,7 +273,7 @@ if (sandbox.globalThis.__balancedAlternatives.length !== 2) {
 }
 const balancedHtml = rendered["balanced-alternatives-rows"] || "";
 if (!balancedHtml.includes("<code>a</code>") || !balancedHtml.includes("<code>a2</code>")
-    || !balancedHtml.includes("50.00 tokens/s") || !balancedHtml.includes("better: eval, preparation")) {
+    || !balancedHtml.includes("50.00 tokens/s") || !balancedHtml.includes("better: generation, KV cache fill")) {
   console.error("FAIL: balanced alternatives omitted absolute axes or pairwise tradeoffs");
   console.error(balancedHtml);
   process.exit(1);

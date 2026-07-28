@@ -328,6 +328,7 @@ function measuredContextGrowth(
     if ((row.workload_kind ?? "baseline") !== "baseline") continue;
     if (row.sweep !== "context") continue;
     if (
+      (numberValue(row.workload_target_tokens) ?? 0) > 0 ||
       (numberValue(row.prefill_target_tokens) ?? 0) > 0 ||
       (numberValue(row.kv_fill_target_tokens) ?? 0) > 0
     ) {
@@ -513,6 +514,10 @@ function estimateCliffTokens(
 }
 
 function fillPoints(group: Array<Record<string, unknown>>): FillPoint[] {
+  // This is the historical kv-fill/eval degradation diagnostic. Canonical
+  // v15 kv-cache-fill rows deliberately do not enter it: reinterpreting
+  // prompt_ms under cliff_degradation_pct requires a separately validated
+  // metric and schema.
   return group
     .filter((row) => row.ok === true && row.workload_kind === "kv-fill")
     .map((row) => ({

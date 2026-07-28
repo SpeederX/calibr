@@ -7,6 +7,8 @@ export type FailurePhase =
   | "readiness"
   | "warmup"
   | "workload_prepare"
+  | "kv_cache_fill"
+  /** Legacy cached-prefix preparation phase. */
   | "kv_fill"
   | "completion"
   | "persistence"
@@ -61,6 +63,8 @@ export interface FailureClassificationInput {
   fitStatus?: string | null;
   unsupportedArchitecture?: string | null;
   workloadKind?: string | null;
+  /** True only for a canonical, unconditional, non-multimodal diagnostic ladder row. */
+  canonicalDiagnostic?: boolean;
   attempt?: number;
   maxAttempts?: number;
 }
@@ -103,9 +107,18 @@ function failureEvidence(
   return source.replace(ANSI_ESCAPE_PATTERN, "").slice(0, 500);
 }
 
-function actionFor(cause: FailureCause, workloadKind: string): FailurePolicy {
+function contextTargetPhase(workloadKind: string): FailurePhase {
+  if (workloadKind === "kv-cache-fill") return "kv_cache_fill";
+  if (workloadKind === "kv-fill") return "kv_fill";
+  return "completion";
+}
+
+function actionFor(
+  cause: FailureCause,
+  canonicalDiagnostic: boolean,
+): FailurePolicy {
   const skipTarget: FailureAction =
-    workloadKind === "prefill" || workloadKind === "kv-fill"
+    canonicalDiagnostic
       ? "skip_larger_targets"
       : "skip_config_continue";
 
@@ -137,6 +150,7 @@ function actionFor(cause: FailureCause, workloadKind: string): FailurePolicy {
         retryable: false,
       };
     case "request_timeout":
+    case "transport_error":
       return {
         action: "retry_same_config",
         exhaustedAction: skipTarget,
@@ -159,7 +173,6 @@ function actionFor(cause: FailureCause, workloadKind: string): FailurePolicy {
       };
     case "load_process_exit":
     case "readiness_timeout":
-    case "transport_error":
     case "invalid_completion":
     case "unknown":
       return {
@@ -280,7 +293,7 @@ function classifyFailure(
   ) {
     return {
       cause: "request_timeout",
-      phase: workloadKind === "kv-fill" ? "kv_fill" : "completion",
+      phase: contextTargetPhase(workloadKind),
     };
   }
 
@@ -291,7 +304,7 @@ function classifyFailure(
   ) {
     return {
       cause: "transport_error",
-      phase: workloadKind === "kv-fill" ? "kv_fill" : "completion",
+      phase: contextTargetPhase(workloadKind),
     };
   }
 
@@ -322,7 +335,7 @@ export function classifyRuntimeFailure(
   const maxAttempts = Math.max(1, Math.trunc(input.maxAttempts ?? 3));
   const workloadKind = String(input.workloadKind ?? "baseline");
   const match = classifyFailure(input, combined, workloadKind);
-  const policy = actionFor(match.cause, workloadKind);
+  const policy = actionFor(match.cause, input.canonicalDiagnostic === true);
   const retryExhausted = policy.retryable && attempt >= maxAttempts;
 
   return {

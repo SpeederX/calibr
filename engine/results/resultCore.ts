@@ -20,12 +20,14 @@ export interface BenchItem {
   series?: string;
   level?: string;
   sweep?: string;
-  workload_kind?: "baseline" | "prefill" | "kv-fill";
+  workload_kind?: "baseline" | "kv-cache-fill" | "prefill" | "kv-fill";
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
   row_role?: RowRole | string | null;
   fair_control_target_id?: string | null;
   fair_control_matched_dims?: string[] | null;
   fair_control_reason?: string | null;
+  workload_target_tokens?: number;
+  /** Legacy target fields retained for historical result reads/reruns. */
   prefill_target_tokens?: number;
   kv_fill_target_tokens?: number;
   conditional_kind?: "kv_rescue" | null;
@@ -58,7 +60,7 @@ export interface BenchItem {
   target_context_provenance?: string | null;
   target_parallelism?: number | null;
   target_parallelism_provenance?: string | null;
-  target_workload_kind?: "prefill" | "kv-fill" | string | null;
+  target_workload_kind?: "kv-cache-fill" | "prefill" | "kv-fill" | string | null;
   target_tokens?: number | null;
   target_tokens_provenance?: string | null;
   target_minimum_observed_tokens?: number | null;
@@ -213,6 +215,7 @@ export interface BenchRun {
   prompt_n?: number | null;
   prompt_tps?: number | null;
   eval_n?: number | null;
+  eval_ms?: number | null;
   eval_tps?: number | null;
   cpu_model_mib?: number | null;
   cuda_model_mib?: number | null;
@@ -251,6 +254,7 @@ export interface BenchRun {
   workload_target_error_tokens?: number | null;
   kv_fill_ms?: number | null;
   kv_fill_cached_tokens?: number | null;
+  resident_context_response?: ResidentContextResponse | null;
   total_request_ms?: number | null;
   latency_total_request_ms?: number | null;
   latency_error?: string | null;
@@ -286,9 +290,37 @@ export interface BenchRun {
   failure?: import("../bench/failurePolicy.js").RuntimeFailure | null;
 }
 
+export interface ResidentContextResponse {
+  ok: boolean;
+  output_tokens: number;
+  reused_tokens: number | null;
+  recomputed_prefix_tokens: number | null;
+  suffix_tokens: number | null;
+  prompt_tokens: number | null;
+  prompt_ms: number | null;
+  prompt_tps: number | null;
+  response_latency_ms: number | null;
+  total_request_ms: number | null;
+  error: string | null;
+}
+
 export interface BenchTelemetryPoint {
   elapsed_ms: number;
-  phase: "warmup" | "kv_fill" | "throughput" | "latency_prompt" | "latency_eval" | "latency_reasoning" | "latency_answer";
+  phase:
+    | "warmup"
+    | "cache_reset"
+    | "kv_cache_fill"
+    | "generation"
+    | "generation_reasoning"
+    | "generation_answer"
+    | "resident_context_response"
+    // Legacy phase values retained for historical telemetry reads.
+    | "kv_fill"
+    | "throughput"
+    | "latency_prompt"
+    | "latency_eval"
+    | "latency_reasoning"
+    | "latency_answer";
   token_index?: number | null;
   rolling_tps?: number | null;
   event_index?: number | null;
@@ -327,7 +359,7 @@ export interface ResultCoreSession {
   llama_server_version?: string;
 }
 
-export const METRIC_SCHEMA_VERSION = 14;
+export const METRIC_SCHEMA_VERSION = 15;
 
 export type ModelStorage = "not-measured" | "memory-model" | "file-backed-model";
 export type PagingState = "not-measured" | "not-observed" | "load-read" | "runtime-read";
@@ -343,13 +375,14 @@ export type FitObservationDelta =
 
 export const METRIC_GLOSSARY = {
   load_ms: "Process start to /v1/models readiness; model load plus backend initialization.",
-  prompt_ms: "llama.cpp prompt-processing (prefill) duration for the measured request.",
+  prompt_ms: "llama.cpp prompt-processing duration for the measured request.",
   prompt_tps: "Prompt-processing throughput reported by llama.cpp.",
+  eval_ms: "llama.cpp decode duration for the measured generated tokens.",
   ttfh_ms: "Client time from request start until HTTP response headers are available.",
   stream_open_ms: "Client time from request start until the first SSE frame; legacy alias: ttfr_ms.",
   client_ttft_ms: "Client time from request start until the first non-empty reasoning or answer delta.",
-  server_prefill_ms: "Prompt-processing duration from llama-server's internal clock.",
-  server_ttft_ms: "Server prefill plus first-token decode time when per-token timings are available.",
+  server_prefill_ms: "Historical prompt-processing duration from llama-server's internal clock.",
+  server_ttft_ms: "Server prompt processing plus first-token decode time when per-token timings are available.",
   tpot_ms: "Average steady-state time per generated token after the first token.",
   itl_p95_ms: "95th-percentile server-side inter-token latency.",
   e2e_first_reasoning_ms: "Client time until the first non-empty reasoning delta.",
@@ -390,8 +423,10 @@ export const METRIC_GLOSSARY = {
   cpu_util_avg_pct: "Average total CPU utilization across collected samples.",
   gpu_energy_wh: "Estimated GPU-board energy used during the measured run, integrated from sampled power over elapsed time.",
   run_duration_ms: "Wall-clock duration from the beginning to the end of the measured llama-server run.",
-  telemetry: "Time-series samples for prefill/reasoning/answer, server generation rate, delivery gaps, memory pressure, and utilization.",
+  telemetry: "Time-series samples for prompt processing, reasoning, answer, server generation rate, delivery gaps, memory pressure, and utilization.",
   workload_prompt_tokens: "Actual chat-templated prompt tokens prepared for the diagnostic workload.",
+  workload_target_tokens: "Requested cold KV cache fill depth for the canonical diagnostic workload.",
+  resident_context_response: "Advisory 8-token follow-up latency measured while the cold-filled context remains resident; never ranking evidence.",
   kv_fill_cached_tokens: "Prompt tokens reused from the prepared KV prefix by the measured request.",
   fit_status: "llama.cpp fit-params projection: success, not_fit, or unknown; never an observed run failure.",
   fit_observation_delta: "Comparison between the llama.cpp fit projection and the observed run outcome.",
@@ -441,6 +476,47 @@ function max(values: Array<number | null | undefined>): number {
 
 function roundOrNull(value: number | null, digits: number): number | null {
   return value === null ? null : round(value, digits);
+}
+
+function aggregateResidentContextResponse(
+  runs: BenchRun[],
+  required: boolean,
+): ResidentContextResponse | null {
+  if (!required) return null;
+  const samples = runs
+    .map((run) => run.resident_context_response)
+    .filter((value): value is ResidentContextResponse =>
+      Boolean(value && typeof value === "object"));
+  const successes = samples.filter((sample) => sample.ok === true);
+
+  const metric = (field: keyof ResidentContextResponse): number | null =>
+    median(successes.map((sample) => num(sample[field])));
+  const firstError = samples
+    .filter((sample) => sample.ok !== true)
+    .map((sample) => typeof sample.error === "string" && sample.error.trim()
+      ? sample.error.trim()
+      : null)
+    .find((value): value is string => value !== null) ?? null;
+  const failedCount = runs.length - successes.length;
+  const ok = failedCount === 0;
+  const firstCause = firstError
+    ?? (samples.length < runs.length ? "missing probe result" : "unknown error");
+
+  return {
+    ok,
+    output_tokens: 8,
+    reused_tokens: roundOrNull(metric("reused_tokens"), 0),
+    recomputed_prefix_tokens: roundOrNull(metric("recomputed_prefix_tokens"), 0),
+    suffix_tokens: roundOrNull(metric("suffix_tokens"), 0),
+    prompt_tokens: roundOrNull(metric("prompt_tokens"), 0),
+    prompt_ms: roundOrNull(metric("prompt_ms"), 2),
+    prompt_tps: roundOrNull(metric("prompt_tps"), 2),
+    response_latency_ms: roundOrNull(metric("response_latency_ms"), 2),
+    total_request_ms: roundOrNull(metric("total_request_ms"), 2),
+    error: ok
+      ? null
+      : `${failedCount}/${runs.length} resident-context probes failed: ${firstCause}`,
+  };
 }
 
 function parameterCountBillions(
@@ -613,7 +689,10 @@ function telemetryPointsForStorage(result: Record<string, unknown>): BenchTeleme
 }
 
 function requestDiskReadEvidence(result: Record<string, unknown>): { observed: boolean; peakMbS: number | null; deltaBytes: number | null } {
-  const requestPhases = new Set(["throughput", "latency_prompt", "latency_eval", "latency_reasoning", "latency_answer"]);
+  const requestPhases = new Set([
+    "kv_cache_fill", "generation", "generation_reasoning", "generation_answer",
+    "throughput", "latency_prompt", "latency_eval", "latency_reasoning", "latency_answer",
+  ]);
   const points = telemetryPointsForStorage(result).filter((point) => requestPhases.has(String(point.phase)));
   if (points.length === 0) return { observed: false, peakMbS: null, deltaBytes: null };
   const processPeakMbS = max(points.map((point) => num(point.process_disk_read_mb_s)));
@@ -639,7 +718,10 @@ function requestPageReadEvidence(result: Record<string, unknown>): {
   pageReadsPeakPerSec: number | null;
   pagesInputPeakPerSec: number | null;
 } {
-  const requestPhases = new Set(["throughput", "latency_prompt", "latency_eval", "latency_reasoning", "latency_answer"]);
+  const requestPhases = new Set([
+    "kv_cache_fill", "generation", "generation_reasoning", "generation_answer",
+    "throughput", "latency_prompt", "latency_eval", "latency_reasoning", "latency_answer",
+  ]);
   const points = telemetryPointsForStorage(result).filter((point) => requestPhases.has(String(point.phase)));
   if (points.length === 0) return { observed: false, pageReadsPeakPerSec: null, pagesInputPeakPerSec: null };
   const pageReadsPeak = max(points.map((point) => num(point.system_page_reads_per_sec)));
@@ -956,7 +1038,9 @@ export function buildReportRows(
       failure_reason: result.failure_reason ?? null,
       unsupported_architecture: result.unsupported_architecture ?? null,
       ready: result.ready ?? null,
+      prompt_n: num(result.prompt_n),
       prompt_ms: num(result.prompt_ms),
+      eval_ms: num(result.eval_ms),
       ttfr_ms: num(result.ttfr_ms),
       e2e_ttft_ms: num(result.e2e_ttft_ms),
       ttfh_ms: num(result.ttfh_ms),
@@ -966,7 +1050,6 @@ export function buildReportRows(
       e2e_first_content_ms: num(result.e2e_first_content_ms),
       reasoning_delay_ms: num(result.reasoning_delay_ms),
       e2e_latency_ms: num(result.e2e_latency_ms) ?? num(result.latency_total_request_ms),
-      server_prefill_ms: num(result.server_prefill_ms) ?? num(result.prompt_ms),
       server_ttft_ms: num(result.server_ttft_ms),
       tpot_ms: num(result.tpot_ms),
       itl_p95_ms: num(result.itl_p95_ms),
@@ -976,8 +1059,6 @@ export function buildReportRows(
       workload_prepare_ms: num(result.workload_prepare_ms),
       workload_prompt_tokens: num(result.workload_prompt_tokens),
       workload_target_error_tokens: num(result.workload_target_error_tokens),
-      kv_fill_ms: num(result.kv_fill_ms),
-      kv_fill_cached_tokens: num(result.kv_fill_cached_tokens),
       total_request_ms: num(result.total_request_ms),
       latency_total_request_ms: num(result.latency_total_request_ms),
       latency_error: result.latency_error ?? null,
@@ -1019,6 +1100,8 @@ const LAYER2_POLICY_ROW_FIELDS = [
   "control_kind",
   "conditional_kind",
   "conditional_source_id",
+  "prompt_n",
+  "prompt_ms",
   "eval_tps",
   "server_prefill_ms",
   "kv_fill_ms",
@@ -1037,6 +1120,7 @@ const LAYER2_POLICY_ROW_FIELDS = [
   "requested_cache_type_k",
   "requested_cache_type_v",
   "extra_args",
+  "workload_target_tokens",
   "prefill_target_tokens",
   "kv_fill_target_tokens",
   "workload_prompt_tokens",
@@ -1350,6 +1434,10 @@ export function aggregateBenchResult(payload: {
   const totalReqMs = median(runs.map((r) => num(r.total_request_ms)));
   const latReqMs = median(runs.map((r) => num(r.latency_total_request_ms)));
   const metricMedian = (field: keyof BenchRun) => median(runs.map((run) => num(run[field])));
+  const residentContextResponse = aggregateResidentContextResponse(
+    runs,
+    item.workload_kind === "kv-cache-fill",
+  );
   const runStartedAt = runs.map((run) => String(run.run_started_at ?? "")).filter(Boolean).sort()[0] ?? null;
   const runEndedAt = runs.map((run) => String(run.run_ended_at ?? "")).filter(Boolean).sort().at(-1) ?? null;
   const runDurationTotalMs = runs.reduce((sum, run) => sum + (num(run.run_duration_ms) ?? 0), 0);
@@ -1375,8 +1463,13 @@ export function aggregateBenchResult(payload: {
     fair_control_target_id: item.fair_control_target_id ?? null,
     fair_control_matched_dims: item.fair_control_matched_dims ?? null,
     fair_control_reason: item.fair_control_reason ?? null,
-    prefill_target_tokens: int(item.prefill_target_tokens),
-    kv_fill_target_tokens: int(item.kv_fill_target_tokens),
+    workload_target_tokens: int(item.workload_target_tokens),
+    ...((item.workload_kind === "prefill" || item.workload_kind === "kv-fill")
+      ? {
+          prefill_target_tokens: int(item.prefill_target_tokens),
+          kv_fill_target_tokens: int(item.kv_fill_target_tokens),
+        }
+      : {}),
     conditional_kind: item.conditional_kind ?? null,
     conditional_source_id: item.conditional_source_id ?? null,
     reasoning_mode: item.reasoning_mode,
@@ -1462,6 +1555,7 @@ export function aggregateBenchResult(payload: {
     shared_peak_mib: sharedPeakMed === null ? null : Math.trunc(sharedPeakMed),
     prompt_tps: promptTpsMed,
     eval_tps: evalTpsMed,
+    eval_ms: roundOrNull(metricMedian("eval_ms"), 2),
     ...evalStats,
     ttft_sec: round(median(runs.map((r) => num(r.ttft_sec))) ?? 0, 3),
     prompt_ms: roundOrNull(promptMs, 2),
@@ -1474,7 +1568,14 @@ export function aggregateBenchResult(payload: {
     e2e_first_content_ms: roundOrNull(metricMedian("e2e_first_content_ms"), 2),
     reasoning_delay_ms: roundOrNull(metricMedian("reasoning_delay_ms"), 2),
     e2e_latency_ms: roundOrNull(metricMedian("e2e_latency_ms") ?? latReqMs, 2),
-    server_prefill_ms: roundOrNull(metricMedian("server_prefill_ms") ?? promptMs, 2),
+    ...((item.workload_kind === "prefill" || item.workload_kind === "kv-fill")
+      ? {
+          server_prefill_ms: roundOrNull(
+            metricMedian("server_prefill_ms") ?? promptMs,
+            2,
+          ),
+        }
+      : {}),
     server_ttft_ms: roundOrNull(metricMedian("server_ttft_ms"), 2),
     tpot_ms: roundOrNull(metricMedian("tpot_ms"), 3),
     itl_p95_ms: roundOrNull(metricMedian("itl_p95_ms"), 3),
@@ -1484,8 +1585,16 @@ export function aggregateBenchResult(payload: {
     workload_prepare_ms: roundOrNull(metricMedian("workload_prepare_ms"), 2),
     workload_prompt_tokens: roundOrNull(metricMedian("workload_prompt_tokens"), 0),
     workload_target_error_tokens: roundOrNull(metricMedian("workload_target_error_tokens"), 0),
-    kv_fill_ms: roundOrNull(metricMedian("kv_fill_ms"), 2),
-    kv_fill_cached_tokens: roundOrNull(metricMedian("kv_fill_cached_tokens"), 0),
+    ...(item.workload_kind === "kv-fill"
+      ? {
+          kv_fill_ms: roundOrNull(metricMedian("kv_fill_ms"), 2),
+          kv_fill_cached_tokens: roundOrNull(
+            metricMedian("kv_fill_cached_tokens"),
+            0,
+          ),
+        }
+      : {}),
+    resident_context_response: residentContextResponse,
     total_request_ms: roundOrNull(totalReqMs, 2),
     latency_total_request_ms: roundOrNull(latReqMs, 2),
     gpu_util_avg_pct: int(median(runs.map((r) => num(r.gpu_util_avg_pct)))),
