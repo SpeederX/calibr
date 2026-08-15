@@ -54,47 +54,51 @@ test('Report V2 source and package scripts keep generation reviewable', () => {
   assert.match(packageJson.scripts.prepack, /check:report-v2/);
 });
 
-test('Report V2 leaderboard stays observational and capability-scoped', () => {
-  assert.match(shell, /id="leaderboard"/);
-  assert.match(shell, /href="#leaderboard" data-report-nav/);
-  for (const filter of ['capability', 'model', 'workload', 'status']) {
+test('Report V2 scoreboard stays observational and adapts controls to recorded dimensions', () => {
+  assert.match(shell, /id="scoreboard"/);
+  assert.match(shell, /href="#scoreboard" data-report-nav>Scoreboard/);
+  for (const filter of ['capability', 'model', 'workload']) {
     assert.ok(app.includes(`"leaderboard-${filter}"`), filter);
   }
   assert.match(app, /No score is calculated/);
-  assert.match(app, /within each comparable workload slice/);
+  assert.match(app, /within each exact model and comparable workload slice/);
   assert.match(app, /filters and sorting do not recalculate eligibility, dominance, or the recommendation/);
   assert.doesNotMatch(app, /leaderboardScore|compositeScore/);
-  assert.ok(app.includes('"leaderboard-grouping"'), 'grouping select present');
-  assert.ok(app.includes('"overall"'), 'grouping option overall');
-  assert.ok(app.includes('"by-capability"'), 'grouping option by-capability');
-  assert.ok(app.includes('"by-hardware-fit"'), 'grouping option by-hardware-fit');
+  assert.match(app, /function leaderboardAvailableGroupings/);
+  assert.match(app, /if \(available\.length < 2\) return ""/);
+  assert.match(app, /capabilityOptions\.length > 1/);
+  assert.match(app, /modelOptions\.length > 1/);
+  assert.match(app, /workloadOptions\.length > 1/);
+  assert.doesNotMatch(app, /leaderboard-status/);
   assert.ok(app.includes('function leaderboardHardwareFit'), 'leaderboardHardwareFit function present');
-  assert.ok(app.includes('grouping:"by-capability"'), 'by-capability is the default leaderboard grouping');
+  assert.match(app, /data-scoreboard-section="candidates"/);
+  assert.match(app, /data-scoreboard-section="control"/);
+  assert.match(app, /data-scoreboard-section="failed"/);
 });
 
-test('Report V2 leaderboard disclaimer is mode-aware: only claims the capability-class guarantee when the active grouping actually holds it', () => {
+test('Report V2 scoreboard separates candidates, controls, and failed or incomplete attempts', () => {
   assert.match(app, /function leaderboardDisclaimerText/);
-  // The capability-scoped claim (true only for by-capability) and the
-  // mixed-capability warning (true for overall / by-hardware-fit) must both
-  // exist as distinct branches, not just one fixed string.
-  assert.match(app, /Position reflects the current table order inside one capability class and one matching workload/);
-  assert.match(app, /rows from different capability classes can share one table in this grouping/);
-  assert.match(app, /not a cross-class ranking/);
-  // shell.html's lede must state the same guarantee/opt-in structure that
-  // 78282b5 removed and made stale by changing the default without updating
-  // this sentence.
-  assert.match(shell, /never ranked across one another/);
-  assert.match(shell, /opt-in groupings that can mix capability classes/);
+  assert.match(app, /Every candidate table contains one exact model and one matching workload/);
+  assert.match(app, /Reference controls and failed or incomplete attempts stay outside candidate ordering/);
+  assert.match(app, /function leaderboardRowCategory/);
+  assert.match(app, /row_role \|\| ""\)\.trim\(\)\.toLowerCase\(\) === "diagnostic"/);
+  assert.match(app, /diagnostic:\[\]/);
+  assert.match(app, /\[classified\.diagnostic\.length, "diagnostic measurement"\]/);
+  assert.match(app, /Successful diagnostic measurements remain in Context curves and All measurements/);
+  assert.match(app, /function leaderboardReferenceControlsHtml/);
+  assert.match(app, /function leaderboardFailedHtml/);
+  assert.match(app, /data-scoreboard-section="failed"><summary><h3>/);
+  assert.match(app, /data-scoreboard-section="incomplete"><summary><h3>/);
+  assert.doesNotMatch(app, /leaderboard-position|>\s*Order\s*</);
+  assert.match(shell, /Absolute measurements remain separated by workload depth, context, parallelism, and KV profile/);
 });
 
-test('Report V2 leaderboard positions are scoped to recorded workload slices', () => {
+test('Report V2 scoreboard tables are scoped to recorded workload slices', () => {
   assert.match(app, /function leaderboardWorkloadSlice/);
   for (const field of [
     'workload_kind',
     'workload_id',
     'workload_target_tokens',
-    'kv_fill_target_tokens',
-    'prefill_target_tokens',
     'requested_context_size',
     'requested_parallel',
     'requested_cache_type_k',
@@ -103,11 +107,11 @@ test('Report V2 leaderboard positions are scoped to recorded workload slices', (
     assert.ok(app.includes(field), field);
   }
   assert.match(app, /class="leaderboard-slice"/);
-  assert.match(app, /one matching workload, target depth, context, parallelism, and KV profile/);
-  assert.match(shell, /comparable workload slices/);
+  assert.match(app, /one exact model and one matching workload, target depth, context, parallelism, and KV profile/);
+  assert.match(shell, /Absolute measurements remain separated by workload depth, context, parallelism, and KV profile/);
 });
 
-test('Report V2 exposes canonical fill and generation metrics while keeping resident response advisory', () => {
+test('Report V2 exposes canonical kv-cache-fill metrics and keeps resident response advisory', () => {
   for (const field of [
     'prompt_ms',
     'prompt_tps',
@@ -118,17 +122,118 @@ test('Report V2 exposes canonical fill and generation metrics while keeping resi
   ]) {
     assert.ok(app.includes(field), field);
   }
-  assert.match(app, /KV cache fill \(ms\)/);
-  assert.match(app, /KV cache fill \(tokens\/s\)/);
-  assert.match(app, /Generation \(ms\)/);
-  assert.match(app, /Generation \(tokens\/s\)/);
+  assert.match(app, /if \(workloadKind === "kv-cache-fill"\)/);
+  assert.match(app, /row\?\.workload_target_tokens\) \?\? positiveRecordedNumber\(row\?\.target_tokens\)/);
+  assert.doesNotMatch(app, /kv_fill_target_tokens|prefill_target_tokens/);
+  assert.match(app, /function leaderboardPairedMetricCell/);
+  assert.match(app, /fmtTps\(throughput\)/);
+  assert.match(app, /fmtMs\(elapsed\)/);
+  assert.match(app, /"KV cache fill" : "Prompt read"/);
+  assert.match(app, /label:"Generation speed"/);
   assert.match(app, /Resident-context response latency/);
   assert.match(app, /advisory; outside ranking/);
-  assert.match(app, /Legacy prefill/);
-  assert.match(app, /Legacy KV-fill/);
+  assert.match(app, /row\?\.workload_kind === "kv-cache-fill"/);
+  assert.match(app, /kind !== "prefill" && kind !== "kv-fill"/);
+  assert.doesNotMatch(app, /Legacy prefill|Legacy KV-fill/);
   const leaderboardBlock = app.slice(
     app.indexOf('const LEADERBOARD_COLUMNS'),
     app.indexOf('const MEASURED_COLUMNS'),
   );
   assert.doesNotMatch(leaderboardBlock, /resident_context_response|response_latency_ms/);
+});
+
+test('Report V2 separates schema-v16 capacity cost, resident context, and earlier KV rows', () => {
+  assert.match(app, /function capacitySeries\(\)/);
+  assert.match(app, /function residentContextSeries\(\)/);
+  assert.match(app, /row\?\.workload_mode !== "capacity-control"/);
+  assert.match(app, /row\?\.ok !== true \|\| row\?\.workload_mode !== "resident-context"/);
+  assert.match(app, /const residentDepth = positiveRecordedNumber\(row\?\.workload_target_tokens\)/);
+  assert.doesNotMatch(app, /const observed = positiveRecordedNumber\(row\?\.workload_observed_tokens\)/);
+  assert.match(app, /row\?\.workload_observed_tokens/);
+  assert.match(app, /row\?\.workload_cumulative_prompt_ms/);
+  assert.match(app, /row\?\.cuda_buffer_headroom_mib/);
+  assert.match(app, /data-capacity-relation=/);
+  assert.match(app, /data-capacity-selection-kind=/);
+  assert.match(app, /0 MiB budget boundary/);
+  assert.match(app, /const zeroLine = options\.includeZero\s*\?/);
+  assert.doesNotMatch(app, /options\.includeZero && minY < 0 && maxY > 0/);
+  assert.match(app, /data-x-scale=/);
+  assert.match(app, /xScale:"log2"/);
+  assert.match(app, /Control prompt throughput/);
+  assert.match(app, /Control generation throughput/);
+  assert.doesNotMatch(app, /const speedSeries/);
+  assert.match(app, /\$\{entry\.label\} \| \$\{String\(point\.title\)\}/);
+  assert.match(app, /No successful resident-context checkpoints are available/);
+  assert.match(app, /failed resident-context checkpoint/);
+  assert.match(styles, /\.chart-frame \{ min-width:0; overflow:hidden; \}/);
+  assert.match(styles, /\.chart-frame svg \{ display:block; width:100%; max-width:100%; min-width:0; height:auto; \}/);
+  assert.doesNotMatch(styles, /\.chart-frame svg[^}]*min-width:420px/);
+  assert.match(app, /Earlier unclassified KV cache rows/);
+  assert.match(app, /never mixed/);
+  const residentCurveBlock = app.slice(
+    app.indexOf('function residentSectionHtml'),
+    app.indexOf('function historicalKvRowsHtml'),
+  );
+  assert.doesNotMatch(residentCurveBlock, /resident_context_response|residentContextResponseOf|8-token/);
+  assert.match(app, /points:group\.points\.sort\(\(left, right\) => left\.x - right\.x\)/);
+  assert.match(app, /left\.label\.localeCompare\(right\.label/);
+  assert.match(app, /label:"Prompt read speed"/);
+  assert.match(app, /return 0\.1 \+ 0\.8 \* bounded/);
+  assert.match(app, /const rings = \[0\.2, 0\.4, 0\.6, 0\.8, 1\]/);
+  assert.match(app, /visible range 0\.1 to 0\.9/);
+  assert.match(app, /Pairwise ratios are mapped into 0\.1 to 0\.9/);
+  assert.match(app, /not a score and is never used by the winner policy/);
+  assert.match(app, /data-radar-value/);
+  assert.match(app, /frontierDataTableHtml/);
+});
+
+test('Report V2 shell follows the current report reading order', () => {
+  const expected = [
+    'href="#verdict" data-report-nav>Verdict',
+    'href="#scoreboard" data-report-nav>Scoreboard',
+    'href="#models" data-report-nav>Models',
+    'href="#kv-curve" data-report-nav>Context curves',
+    'href="#comparison" data-report-nav>Compare',
+    'href="#frontier" data-report-nav>Frontier',
+    'href="#failures" data-report-nav>Failures',
+    'href="#details" data-report-nav>Run details',
+  ];
+  let previous = -1;
+  for (const text of expected) {
+    const index = shell.indexOf(text);
+    assert.ok(index > previous, text);
+    previous = index;
+  }
+  assert.match(shell, /<h2>Context capacity diagnostics<\/h2>/);
+  assert.match(shell, /<h2>Compare two configurations<\/h2>/);
+  assert.match(shell, /Use the absolute values for decisions; the radar only shows their relative shape/);
+  assert.match(shell, /<h2>All measurements<\/h2>/);
+});
+
+test('Report V2 separates process resident RAM from whole-system RAM pressure', () => {
+  assert.match(app, /Process resident RAM peak/);
+  assert.match(app, /System RAM pressure Δ/);
+  assert.match(
+    app,
+    /Median of the per-run peak physical working set observed for the llama-server process/,
+  );
+  assert.match(app, /residentRam:finite\(targetRow\?\.process_working_set_peak_mib\)/);
+  assert.doesNotMatch(app, /residentRam:finite\([^)]*ram_used_peak_mib/);
+  assert.doesNotMatch(app, /label:"RAM peak"/);
+  assert.doesNotMatch(app, /Absolute peak host RAM|Peak host RAM observed/);
+  assert.doesNotMatch(app, /ram:finite\(axes\?\.ramUsedPeakMib/);
+
+  const leaderboardBlock = app.slice(
+    app.indexOf('const LEADERBOARD_COLUMNS'),
+    app.indexOf('const MEASURED_COLUMNS'),
+  );
+  const measuredBlock = app.slice(app.indexOf('const MEASURED_COLUMNS'));
+  assert.match(leaderboardBlock, /key:"residentRam", label:"Resident RAM"/);
+  assert.match(leaderboardBlock, /key:"systemRamPressure", label:"System RAM Δ"/);
+  assert.match(measuredBlock, /key:"residentRam", label:"Process resident RAM peak"/);
+  assert.match(measuredBlock, /key:"systemRamPressure", label:"System RAM pressure Δ"/);
+  for (const block of [leaderboardBlock, measuredBlock]) {
+    assert.match(block, /process_working_set_peak_mib/);
+    assert.match(block, /ram_used_peak_mib/);
+  }
 });

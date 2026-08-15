@@ -42,23 +42,27 @@ for a GitHub issue.
 - Evidence about whether the configuration loaded, served the requested
   workload, stayed inside the usable memory budget, or crossed a spill or
   pressure boundary.
-- A cold KV cache fill curve at 2,048 tokens and 25/50/75/90% of selected
-  context, bounded by the usable token budget, with prompt-processing and
-  generation timings at every level. Each
-  level also reports advisory resident-context response latency: how long a new
-  question takes to begin when that context is already resident.
+- An experimental configured capacity-cost sweep for dense context campaigns.
+  Each configured context that can contain the request receives the same exact
+  2,048-token raw prompt and 128-token decode control. This default pass reports
+  initial speed at each configured capacity without silently starting a long
+  fill. After the report is published, the CLI can explicitly extend that same
+  report with one progressive resident-context curve at the highest valid
+  context whose declared CUDA buffers remain within the observed device
+  budget.
 - Diagnostic scopes that publish measurements without pretending a
   recommendation was attempted (`not-evaluated / recommendation_not_requested`).
 - In targeted scopes, one recommendation category evaluated against explicit
   constraints, with a visible `no-winner` when required target evidence is
   missing.
-- A decision-first Report V2 dashboard at `results/current/report-v2.html`, opened by
+- A decision-first dashboard at `results/current/report-v2.html`, opened by
   default from the CLI, with report navigation, recorded hardware at a glance,
-  target coverage, plain-language alternatives, selectable two-option
-  comparison, absolute summary values, a display-only radar view, inline help,
-  and sortable/filterable technical details. Its standalone HTML embeds only
-  the result snapshot linked to the current decision. The established
-  full-history diagnostics report remains available at `results/current/report.html`.
+  target coverage, the measured KV cache fill curve, configuration and resource
+  frontiers, failed rows, plain-language alternatives, selectable two-option
+  comparison, absolute summary values, a display-only 0.1-0.9 radar with point
+  values on hover or focus, inline help, and sortable/filterable technical
+  details. Its standalone HTML embeds only the result snapshot linked to the
+  current decision.
 - A canonical `results/current/launchers/recommended.bat` launcher on Windows,
   or `recommended.sh` on Linux, when one unique winner exists. A
   `no-winner` decision, including a multi-option Best-balanced frontier,
@@ -84,24 +88,34 @@ exhaustively searched.
    and then benchmark beyond the load-fit anchor because expert activation can
    change runtime behavior.
 3. **Measure.** Viable candidates run through `llama-server` with token-exact
-   prompts and matching request policies. At each KV cache fill level it starts
-   from an empty slot, measures cold prompt processing and normal-length
-   generation, then sends an 8-token follow-up against the still-resident
-   context. The follow-up measures response latency and cache reuse but remains
-   outside ranking. `calibr` records those timings together with RAM, process
-   memory, VRAM/shared memory, power, temperature, utilization, disk reads, load
-   behavior, and a streaming run timeline when the platform exposes those
-   signals.
+   prompts and matching request policies. Non-multimodal dense `load-curves`
+   and `exhaustive` context sweeps first measure the fixed capacity control at
+   each configured context. The highest valid control with non-negative declared CUDA-buffer
+   headroom becomes the selected edge; calibr retains the first valid control
+   beyond that budget. If the user explicitly chooses long-context depth
+   validation after the shallow report, calibr extends one resident prefix
+   through the configured checkpoints at the selected edge and republishes the
+   same report. A complete stored curve is reused as one
+   lane; a partial cache match reruns the complete lane so checkpoints never
+   mix server lifecycles. `calibr` records segment and cumulative
+   prompt timing, cache reuse, and decode timing together with whole-system
+   RAM pressure, `llama-server` resident/private process memory, VRAM/shared
+   memory, power, temperature, utilization, disk reads, load behavior, and a
+   streaming run timeline when the platform exposes those signals. Reports
+   keep system RAM pressure separate from the process-resident RAM used to
+   compare configurations.
 4. **Recommend.** Failed or ineligible configurations remain visible.
    Configuration policies emit at most one global recommendation and launcher
    when every required target is measured. Best-balanced can instead expose
    multiple non-dominated alternatives. Multi-model campaigns emit one
    independent model decision per capability class and no global launcher.
 
-Primary context candidates use `q8_0` for both K and V cache. A symmetric
-`q4_0` candidate is a conditional capacity rescue at the same context, not the
-default response to a larger context. It runs only when the matching primary
-baseline or target workload fails with direct load/KV-allocation OOM evidence.
+Primary context candidates use `f16` for both K and V cache. `q8_0/q8_0` is a
+conditional same-context capacity fallback and never replaces that F16 control;
+`exhaustive` additionally measures q8_0 alongside F16. A symmetric `q4_0`
+candidate remains a later conditional capacity rescue, not the default response
+to a larger context. Capacity fallbacks require direct load/KV-allocation OOM
+evidence from their linked source.
 `calibr` inspects the active
 `llama-server --help` before running so unsupported required arguments fail
 early and optional cache requests can fall back explicitly.
@@ -245,7 +259,7 @@ its custom scope is an exact GGUF multi-selection: reopening the picker keeps
 the applied choices, and the selected file paths are passed to the engine
 without collapsing them to model names.
 
-Guided `compare-models` V1 publishes its final comparison only after every
+Guided `compare-models` publishes its final comparison only after every
 shortlisted model has a captured full validation. Missing exact
 capability/identity evidence or any validation failure stops the campaign
 without publishing partial class
@@ -278,11 +292,16 @@ and interpretation limits.
   catalog models participate. A local-folder run uses the GGUF files found in
   the selected directory instead.
 - **Benchmark scope:** `baseline` runs the fast measurement path but does not
-  auto-promote a recommendation. `baseline + load curves` adds the cold KV
-  cache fill ladder: a 2,048-token micro level plus 25/50/75/90% of selected
-  context, bounded by the usable token budget, with an advisory resident-context
-  response-latency probe at each level. Target recommendation coverage still
-  has to be complete across every structurally eligible run config.
+  auto-promote a recommendation. `baseline + load curves` adds the experimental
+  dense-context protocol: one exact 2,048-prompt-token and 128-decode-token
+  capacity control per configured context. The post-run screen explains that
+  this is a shallow control and offers an explicit long-context depth
+  validation, which adds one progressive resident-context curve to the same
+  report. The edge
+  is the highest valid control with `cuda_buffer_headroom_mib >= 0`; the first
+  valid control beyond the observed budget remains visible and larger controls
+  in that lane are skipped. Target recommendation coverage still has to be
+  complete across every structurally eligible run config.
   `exhaustive` also disables the adaptive
   early stop for the baseline GPU/CPU allocation curve. It preserves that
   complete baseline curve but does not apply a target workload to every run
@@ -317,7 +336,7 @@ and interpretation limits.
   `optimize-model` sessions preselect `best-balanced-config`. Because that scope
   accepts one exact model, its `right-sized` option resolves run-config ties
   within that model; Guided cross-model right-sized selection is not exposed in
-  V1.
+  the current product.
 - **Eval floor:** one explicit usability lower boundary: `crawl` (>0 eval
   tokens/s), `slow` (>=3), `chat` (>=7), `fast-chat` (>=15),
   `coding-agent` (>=40), or `ultra-fast` (>=100). New targeted sessions
@@ -335,13 +354,16 @@ configured build. Auto-fetch can follow the latest release or a pinned
 `b<number>` build tag and never selects Vulkan or CPU.
 
 The `results` menu separates the model/config leaderboard from retained run
-logs. The Report V2 leaderboard supports three display-only grouping modes:
-by capability class (the default -- classes, target depths, contexts,
-parallelism, and KV profiles are never ranked across one another), overall,
-and by hardware fit. The latter two are explicit opt-ins that can place
-different capability classes in one table; position there is a display
-order, not a cross-class ranking. It can reopen the HTML report, inspect
-per-config details, preview logs, and show the effective launch profile.
+logs. The report scoreboard groups successful measured candidates first by
+exact model and then by matching workload, target depth, context, parallelism,
+and KV profile. Capability-class and hardware-fit controls appear only when
+those recorded dimensions actually divide the candidate set. Raw or matched
+controls, incomplete measurements, and failed attempts remain visible in
+separate sections outside candidate ordering. Sorting and filtering are
+display-only. The menu can apply the current report layout to the
+already-published result and policy snapshot without rerunning a benchmark or
+recalculating its decision, reopen it, inspect per-config details, preview logs,
+and show the effective launch profile.
 
 ## Platform support
 
@@ -439,6 +461,11 @@ source of truth because the catalog changes faster than this README.
 - **Backend compatibility still matters.** Older llama.cpp builds may not
   recognize newer architectures. `calibr` identifies that load failure and
   skips the remaining configs for the affected model.
+- **The capacity-edge protocol is experimental.** Its first implementation
+  applies only to non-multimodal dense/context `load-curves` and `exhaustive`
+  sweeps. Models paired with an `mmproj` are excluded. Linux CUDA user
+  acceptance testing is pending; other sweep types retain their existing
+  workload policy.
 
 ## Documentation
 

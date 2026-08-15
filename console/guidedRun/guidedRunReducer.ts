@@ -535,8 +535,12 @@ export interface AllArgsOpts {
 export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } {
   const args: string[] = ["all"];
   const parts: string[] = [];
-  const optimizeModel = o.benchmarkScope === "optimize-model";
-  const compareModels = o.benchmarkScope === "compare-models";
+  const effectiveBenchmarkScope = o.benchmarkScope
+    ?? (o.workloadSweep === "kv-cache-fill"
+      ? (o.fullSpeedCurve ? "exhaustive" : "load-curves")
+      : "baseline");
+  const optimizeModel = effectiveBenchmarkScope === "optimize-model";
+  const compareModels = effectiveBenchmarkScope === "compare-models";
   const targetedScope = optimizeModel || compareModels;
   if (targetedScope && o.minimalPolling) {
     throw new Error("targeted campaigns require full telemetry for balanced resource evidence");
@@ -596,13 +600,17 @@ export function buildAllArgs(o: AllArgsOpts): { args: string[]; label: string } 
     parts.push(`-WorkloadSweep ${o.workloadSweep}`);
   }
   if (o.fullSpeedCurve) { args.push("-FullSpeedCurve"); parts.push("-FullSpeedCurve"); }
+  if (!targetedScope && effectiveBenchmarkScope !== "baseline") {
+    args.push("-BenchmarkScope", effectiveBenchmarkScope);
+    parts.push(`-BenchmarkScope ${effectiveBenchmarkScope}`);
+  }
   if (o.limitedPlacementTargetPolicy) {
     args.push("-LimitedPlacementTargets", o.limitedPlacementTargetPolicy);
     parts.push(`-LimitedPlacementTargets ${o.limitedPlacementTargetPolicy}`);
   }
   if (targetedScope) {
     const target = o.optimizeTarget;
-    if (!target) throw new Error(`${o.benchmarkScope} requires an explicit target`);
+    if (!target) throw new Error(`${effectiveBenchmarkScope} requires an explicit target`);
     args.push("-BenchmarkScope", optimizeModel ? "optimize-model" : "compare-models");
     parts.push(`-BenchmarkScope ${optimizeModel ? "optimize-model" : "compare-models"}`);
     args.push("-TargetContextTokens", String(target.contextTokens));

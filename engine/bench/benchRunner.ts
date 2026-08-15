@@ -11,12 +11,20 @@ import {
   type LlamaTimings,
   type RunNonStreamingChatCompletionOptions,
   type RunStreamingChatCompletionOptions,
+  type StreamLatencyMetrics,
 } from "../bench/benchClient.js";
 import {
   prepareWorkloadPrompt,
   type WorkloadFetch,
   type WorkloadKind,
 } from "../bench/workloadPrompt.js";
+import {
+  ensureRawTokenMaster,
+  rawTokenPrefix,
+  runStreamingRawCompletion,
+  type RawTokenFetch,
+  type RawTokenMasterRef,
+} from "./rawTokenProtocol.js";
 
 export interface BenchRunnerPayload {
   baseUrl: string;
@@ -29,7 +37,10 @@ export interface BenchRunnerPayload {
   reasoningOff?: boolean;
   timeoutMs?: number;
   workloadKind?: WorkloadKind;
+  workloadMode?: "capacity-control" | "resident-context" | null;
   workloadTargetTokens?: number;
+  rawTokenMasterTarget?: number;
+  rawTokenMasterRef?: RawTokenMasterRef;
   residentContextResponse?: boolean;
   residentContextOutputTokens?: number;
   eraseBeforeMeasured?: boolean;
@@ -85,6 +96,7 @@ export interface BenchRunnerDeps {
   eraseSlot?: (baseUrl: string, slotId: number) => Promise<string | null>;
   nowMs?: () => number;
   workloadFetchImpl?: WorkloadFetch;
+  rawTokenFetchImpl?: RawTokenFetch;
   onPhase?: (
     phase:
       | "warmup"
@@ -131,15 +143,56 @@ export async function runFromPayload(
   const slotId = Math.max(0, Math.trunc(payload.slotId ?? 0));
   const prepareStarted = nowMs();
 
-  let prepared;
+  let prepared: {
+    kind: WorkloadKind;
+    measuredPrompt: string;
+    residentContextPrompt: string | null;
+    targetTokens: number;
+    actualTokens: number;
+    targetErrorTokens: number;
+    rawTokens: number[] | null;
+  };
   try {
-    prepared = await prepareWorkloadPrompt({
-      baseUrl: payload.baseUrl,
-      basePrompt: payload.prompt,
-      kind: payload.workloadKind,
-      workloadTargetTokens: payload.workloadTargetTokens,
-      fetchImpl: deps.workloadFetchImpl,
-    });
+    if (
+      payload.workloadMode === "capacity-control"
+      || payload.workloadMode === "resident-context"
+    ) {
+      const target = Math.max(
+        1,
+        Math.trunc(payload.workloadTargetTokens ?? 0),
+      );
+      const masterTarget = Math.max(
+        target,
+        Math.trunc(payload.rawTokenMasterTarget ?? target),
+      );
+      const master = await ensureRawTokenMaster({
+        baseUrl: payload.baseUrl,
+        minimumTokens: masterTarget,
+        cacheRef: payload.rawTokenMasterRef,
+        fetchImpl: deps.rawTokenFetchImpl,
+        timeoutMs: payload.timeoutMs,
+      });
+      prepared = {
+        kind: "kv-cache-fill",
+        measuredPrompt: "",
+        residentContextPrompt: null,
+        targetTokens: target,
+        actualTokens: target,
+        targetErrorTokens: 0,
+        rawTokens: rawTokenPrefix(master, target),
+      };
+    } else {
+      prepared = {
+        ...(await prepareWorkloadPrompt({
+          baseUrl: payload.baseUrl,
+          basePrompt: payload.prompt,
+          kind: payload.workloadKind,
+          workloadTargetTokens: payload.workloadTargetTokens,
+          fetchImpl: deps.workloadFetchImpl,
+        })),
+        rawTokens: null,
+      };
+    }
   } catch (error) {
     return failure(errorMessage(error));
   }
@@ -190,26 +243,70 @@ export async function runFromPayload(
   deps.onPhase?.(
     prepared.kind === "kv-cache-fill" ? "kv_cache_fill" : "generation",
   );
-  const measured = await runStreamingChatCompletion({
-    baseUrl: payload.baseUrl,
-    request: requestFor(
-      payload,
-      slotId,
-      prepared.measuredPrompt,
-      payload.maxTokens,
-      true,
-      prepared.kind === "kv-cache-fill",
-    ),
-    fetchImpl: deps.streamFetchImpl,
-    nowMs: deps.nowMs,
-    timeoutMs: payload.timeoutMs,
-    onStreamEvent: deps.onStreamEvent,
-  });
+  let measuredResult: {
+    ok: boolean;
+    status: number;
+    total_request_ms: number;
+    error?: string;
+  };
+  let measuredTimings: LlamaTimings | null;
+  let measuredLatency: StreamLatencyMetrics;
+  if (prepared.rawTokens) {
+    const rawResult = await runStreamingRawCompletion({
+        baseUrl: payload.baseUrl,
+        tokens: prepared.rawTokens,
+        maxTokens: payload.maxTokens,
+        slotId,
+        seed: payload.seed ?? 42,
+        fetchImpl: deps.rawTokenFetchImpl,
+        nowMs: deps.nowMs,
+        timeoutMs: payload.timeoutMs,
+        onStreamEvent: (event) => {
+          deps.onStreamEvent?.({
+            at_ms: event.at_ms,
+            index: event.index,
+            kind:
+              event.kind === "content"
+                ? "answer"
+                : event.kind,
+            text: event.content,
+            timings: event.timings,
+            prompt_progress: event.prompt_progress,
+          });
+        },
+      });
+    measuredResult = rawResult;
+    measuredTimings = rawResult.timings;
+    measuredLatency = {
+      ...rawResult.latency,
+      timings: rawResult.timings,
+    };
+  } else {
+    const chatResult = await runStreamingChatCompletion({
+        baseUrl: payload.baseUrl,
+        request: requestFor(
+          payload,
+          slotId,
+          prepared.measuredPrompt,
+          payload.maxTokens,
+          true,
+          prepared.kind === "kv-cache-fill",
+        ),
+        fetchImpl: deps.streamFetchImpl,
+        nowMs: deps.nowMs,
+        timeoutMs: payload.timeoutMs,
+        onStreamEvent: deps.onStreamEvent,
+      });
+    measuredResult = chatResult;
+    measuredTimings = chatResult.latency.timings;
+    measuredLatency = chatResult.latency;
+  }
 
   let residentContextResponse: ResidentContextResponseMetrics | null = null;
   if (
-    measured.ok
+    measuredResult.ok
     && prepared.kind === "kv-cache-fill"
+    && !payload.workloadMode
     && prepared.residentContextPrompt
     && payload.residentContextResponse !== false
   ) {
@@ -242,9 +339,9 @@ export async function runFromPayload(
         ? timings.prompt_n
         : null;
     const coldObservedPrefix =
-      typeof measured.latency.timings?.prompt_n === "number"
-      && Number.isFinite(measured.latency.timings.prompt_n)
-        ? measured.latency.timings.prompt_n
+      typeof measuredTimings?.prompt_n === "number"
+      && Number.isFinite(measuredTimings.prompt_n)
+        ? measuredTimings.prompt_n
         : null;
     const reconstructedPromptTokens =
       reusedTokens !== null && promptTokens !== null
@@ -289,11 +386,11 @@ export async function runFromPayload(
     };
   }
 
-  const latency = measured.ok ? measured.latency : null;
+  const latency = measuredResult.ok ? measuredLatency : null;
   return {
-    ok: measured.ok,
-    status: measured.status,
-    total_request_ms: measured.total_request_ms,
+    ok: measuredResult.ok,
+    status: measuredResult.status,
+    total_request_ms: measuredResult.total_request_ms,
     timings: latency?.timings ?? null,
     ttfr_ms: latency?.ttfr_ms ?? null,
     e2e_ttft_ms: latency?.e2e_ttft_ms ?? null,
@@ -319,10 +416,10 @@ export async function runFromPayload(
     resident_context_response: residentContextResponse,
     // Legacy alias retained while existing result/report readers still carry
     // the old two-request field name. It now equals total_request_ms.
-    latency_total_request_ms: measured.total_request_ms,
+    latency_total_request_ms: measuredResult.total_request_ms,
     ...(warmupError ? { warmup_error: warmupError } : {}),
-    ...(!measured.ok
-      ? { error: measured.error ?? `HTTP ${measured.status}` }
+    ...(!measuredResult.ok
+      ? { error: measuredResult.error ?? `HTTP ${measuredResult.status}` }
       : {}),
   };
 }

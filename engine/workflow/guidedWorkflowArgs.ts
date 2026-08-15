@@ -46,6 +46,7 @@ export interface GuidedWorkflowTarget {
 
 export interface GuidedWorkflowOptions {
   command: GuidedWorkflowCommand;
+  refreshCurrentReport: boolean;
   rerunId: string | null;
   configPath: string | null;
   nonInteractive: boolean;
@@ -75,6 +76,13 @@ export interface GuidedWorkflowOptions {
   guidedLayer2PolicyInputPath: string | null;
   guidedDecisionOutputPath: string | null;
   fullSpeedCurve: boolean;
+  /**
+   * Explicit second pass that fills the selected configured-capacity edge.
+   * The default capacity sweep intentionally stops after the fixed shallow
+   * control so long resident-context runs never happen implicitly.
+   */
+  deepContextValidation: boolean;
+  continueSessionId: string | null;
   limitedPlacementTargets: LimitedPlacementTargetPolicy;
   vramUsageWarningPct: number;
   runs: number;
@@ -116,6 +124,7 @@ const limitedPlacementTargetPolicies = new Set<LimitedPlacementTargetPolicy>([
 function defaultOptions(command: GuidedWorkflowCommand): GuidedWorkflowOptions {
   return {
     command,
+    refreshCurrentReport: false,
     rerunId: null,
     configPath: null,
     nonInteractive: false,
@@ -157,6 +166,8 @@ function defaultOptions(command: GuidedWorkflowCommand): GuidedWorkflowOptions {
     guidedLayer2PolicyInputPath: null,
     guidedDecisionOutputPath: null,
     fullSpeedCurve: false,
+    deepContextValidation: false,
+    continueSessionId: null,
     limitedPlacementTargets: "off",
     vramUsageWarningPct: -1,
     runs: 0,
@@ -223,6 +234,7 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
   }
   const out = defaultOptions(command);
   let limitedPlacementTargetsExplicit = false;
+  let benchmarkScopeExplicit = false;
 
   for (let i = 1; i < argv.length; i++) {
     const flag = argv[i];
@@ -234,6 +246,8 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
       case "-FetchCatalog": out.fetchCatalog = true; break;
       case "-MinimalPolling": out.minimalPolling = true; break;
       case "-FullSpeedCurve": out.fullSpeedCurve = true; break;
+      case "-DeepContextValidation": out.deepContextValidation = true; break;
+      case "-RefreshCurrent": out.refreshCurrentReport = true; break;
       case "-KeepDownloads": out.downloadRetention = "keep-all"; break;
 
       case "-Config": out.configPath = requiredValue(argv, i, flag); i++; break;
@@ -245,7 +259,11 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
       case "-ExcludePattern": out.excludePatterns.push(requiredValue(argv, i, flag)); i++; break;
       case "-ContextSizes": out.contextSizes = csvPositiveIntegers(requiredValue(argv, i, flag), flag); i++; break;
       case "-WorkloadSweep": out.workloadSweep = oneOf(requiredValue(argv, i, flag), workloadSweeps, flag); i++; break;
-      case "-BenchmarkScope": out.benchmarkScope = oneOf(requiredValue(argv, i, flag), benchmarkScopes, flag); i++; break;
+      case "-BenchmarkScope":
+        out.benchmarkScope = oneOf(requiredValue(argv, i, flag), benchmarkScopes, flag);
+        benchmarkScopeExplicit = true;
+        i++;
+        break;
       case "-LimitedPlacementTargets":
         out.limitedPlacementTargets = oneOf(requiredValue(argv, i, flag), limitedPlacementTargetPolicies, flag);
         limitedPlacementTargetsExplicit = true;
@@ -275,6 +293,7 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
       case "-ContextFloorTokens": out.contextFloorTokens = integer(requiredValue(argv, i, flag), flag, 1); i++; break;
       case "-GuidedLayer2PolicyInputPath": out.guidedLayer2PolicyInputPath = requiredValue(argv, i, flag); i++; break;
       case "-GuidedDecisionOutputPath": out.guidedDecisionOutputPath = requiredValue(argv, i, flag); i++; break;
+      case "-ContinueSession": out.continueSessionId = requiredValue(argv, i, flag); i++; break;
       case "-VramUsageWarningPct": out.vramUsageWarningPct = integer(requiredValue(argv, i, flag), flag, -1); i++; break;
       case "-Runs": out.runs = integer(requiredValue(argv, i, flag), flag); i++; break;
       case "-DownloadRetention":
@@ -287,6 +306,9 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
   if (out.contextFloor && out.contextFloorTokens > 0) {
     throw new Error("-ContextFloor and -ContextFloorTokens are mutually exclusive");
   }
+  if (!benchmarkScopeExplicit && out.workloadSweep === "kv-cache-fill") {
+    out.benchmarkScope = out.fullSpeedCurve ? "exhaustive" : "load-curves";
+  }
   if (!limitedPlacementTargetsExplicit) {
     out.limitedPlacementTargets = out.benchmarkScope === "optimize-model"
       ? "fastest-with-slower-retry"
@@ -295,11 +317,27 @@ export function parseGuidedWorkflowArgs(argv: readonly string[]): GuidedWorkflow
   if (out.command === "rerun" && !out.rerunId) {
     throw new Error("rerun requires -Id");
   }
+  if (out.refreshCurrentReport && out.command !== "report") {
+    throw new Error("-RefreshCurrent is supported only by the Node report command");
+  }
   if (out.command !== "rerun" && out.rerunId) {
     throw new Error("-Id is supported only by the Node rerun command");
   }
   if (out.guidedDecisionOutputPath && out.benchmarkScope !== "optimize-model") {
     throw new Error("-GuidedDecisionOutputPath requires -BenchmarkScope optimize-model");
+  }
+  if (out.deepContextValidation && (
+    out.command !== "all"
+    || out.workloadSweep !== "kv-cache-fill"
+    || (out.benchmarkScope !== "load-curves" && out.benchmarkScope !== "exhaustive")
+  )) {
+    throw new Error("-DeepContextValidation requires an all run with a load-curves or exhaustive KV cache fill scope");
+  }
+  if (out.continueSessionId && !out.deepContextValidation) {
+    throw new Error("-ContinueSession requires -DeepContextValidation");
+  }
+  if (out.deepContextValidation && !out.continueSessionId) {
+    throw new Error("-DeepContextValidation requires -ContinueSession so the added rows remain in the original report session");
   }
   if (out.benchmarkScope === "optimize-model" || out.benchmarkScope === "compare-models") {
     if (!out.recommendationCategory || !out.evalFloorProfile) {

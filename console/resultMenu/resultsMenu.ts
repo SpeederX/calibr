@@ -16,6 +16,10 @@ export const RESULTS_MENU_ITEMS: ResultsMenuItem[] = [
     label: "benchmark run logs",
     description: "commands and llama-server output for previous runs",
   },
+  {
+    label: "regenerate report",
+    description: "apply the current layout to the published result snapshot",
+  },
 ];
 
 // Minimal view of an Ink key event: only the fields this menu reacts to.
@@ -30,7 +34,7 @@ export interface ResultsMenuKey {
 
 export type ResultsMenuAction =
   | { type: "move"; cursor: number }
-  | { type: "select"; target: "results" | "logs" }
+  | { type: "select"; target: "results" | "logs" | "report" }
   | { type: "exit" }
   | { type: "none" };
 
@@ -48,7 +52,8 @@ export function reduceResultsMenu(
     return { type: "move", cursor: Math.min(itemCount - 1, cursor + 1) };
   }
   if (key.return || key.input === " ") {
-    return { type: "select", target: cursor === 0 ? "results" : "logs" };
+    const target = cursor === 0 ? "results" : cursor === 1 ? "logs" : "report";
+    return { type: "select", target };
   }
   if (key.escape || key.input === "q" || key.leftArrow || key.input === "h") {
     return { type: "exit" };

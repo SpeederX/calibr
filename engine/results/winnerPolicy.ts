@@ -2186,7 +2186,7 @@ export const CATEGORY_DEFINITIONS: Readonly<Record<DescribableWinnerCategory, Ca
       + "traces back to one exact model; otherwise ambiguous_model_tradeoff keeps the measured "
       + "alternatives visible with no class launcher.",
     known_tradeoffs: "Deliberately spans multiple deep benchmark sessions and emits no global winner "
-      + "or launcher across capability classes in V1; an optional class filter narrows which groups "
+      + "or launcher across capability classes; an optional class filter narrows which groups "
       + "are shown but never changes the grouping itself.",
   },
 };

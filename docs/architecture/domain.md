@@ -10,7 +10,7 @@ Authoritative vocabulary for code, documentation, and UI.
 | **Series** | One generation within a lineage | Qwen3.5, Gemma-4 |
 | **Model** | One size/shape within a series | Qwen3.5-9B |
 | **Variant** | Quantization or precision of a model | Q4_K_M, BF16 |
-| **Run config** | Runtime flags measured for a variant | ctx=65536, KV=q8_0 |
+| **Run config** | Runtime flags measured for a variant | ctx=65536, KV=f16 |
 
 Use `model`, `series`, and `variant` in data. `family` and `quant` are legacy
 aliases only.
@@ -59,11 +59,18 @@ models to consider; sweep chooses how each model is measured.
 ### Benchmark scope
 
 Guided-run depth policy. `baseline` measures the fast baseline path but does not
-auto-promote a recommendation. `load-curves` adds the diagnostic **KV cache
-fill** ladder. `exhaustive` also keeps the full baseline speed curve instead of
-adaptive early-stop. `optimize-model` resolves one exact model path/variant and
-measures the canonical target workload only for placements promoted after
-their baseline evidence is known. `compare-models`
+auto-promote a recommendation. For dense/context sweeps, `load-curves` adds the
+experimental configured capacity-cost controls. A progressive resident-context
+curve at the selected edge of each evaluated lane is an explicit post-run depth
+validation; it is not part of the default shallow pass.
+`exhaustive` also keeps the full
+baseline speed curve instead of adaptive early-stop. This experimental
+capacity protocol does not yet apply to MoE, dense-offload, `optimize-model`,
+`compare-models`, or models paired with an `mmproj`; Linux CUDA user acceptance
+testing is pending.
+`optimize-model` resolves one exact model path/variant and measures the
+canonical target workload only for placements promoted after their baseline
+evidence is known. `compare-models`
 first screens multiple exact model paths with target-aligned baseline rows,
 then deeply validates every model that passes the selected eval floor and
 compares the resulting frontiers inside capability classes. This is separate
@@ -164,17 +171,20 @@ grouping rule.
 
 Once supplied with complete policy input, the Layer 2 policy evaluates each
 capability class independently: incomplete evidence in one group does not
-invalidate decisions in another group. Guided `compare-models` V1 has a stricter
+invalidate decisions in another group. Guided `compare-models` has a stricter
 campaign publication boundary. Incomplete shallow capability or exact-model
 identity evidence, or any failed or uncapturable deep curve, stops the whole
 campaign before it publishes Layer 2 input or a partial class decision.
 
 ### Run
 
-One measured repetition of one run config under one llama-server load. For a
-KV cache fill curve, calibr optionally warms the server once, erases the slot,
-then executes every planned level in order. It erases the same slot between
-levels instead of reloading the model.
+One measured repetition of one run config under one llama-server load. A
+configured capacity-cost control owns an independent load and starts from an
+empty slot. A progressive resident-context repetition loads the selected edge
+once, erases the slot before its first checkpoint, then retains that slot and
+prefix cache through the remaining checkpoints. Cache reuse is lane-atomic: a
+complete stored curve may be reused, but any missing checkpoint reruns the
+complete curve in one new lifecycle.
 
 ### Runtime failure
 
@@ -188,22 +198,70 @@ evidence.
 
 ### Workload profile
 
-The input load applied to a run config: `baseline` or `kv-cache-fill`. A KV
+The input load applied to a run config: `baseline` or `kv-cache-fill`.
+`workload_mode` separates the experimental diagnostic roles
+`capacity-control` and `resident-context` from an ordinary target row. A KV
 cache fill row carries an explicit token target in `workload_target_tokens`.
-The profile and target are part of config identity so cache/resume never mixes
-different loads. A workload row is evidence for a baseline launch payload, not
-an independent launcher.
+The profile, mode, and target are part of config identity so cache/resume never
+mixes different loads. A workload row is evidence for a baseline launch
+payload, not an independent launcher.
 
-The diagnostic ladder combines the configured 2,048-token micro level with
-25/50/75/90% of the selected context. Token targets are bounded by the usable
-budget, rounded, and deduplicated. Each level starts with an empty slot, so its `prompt_ms` and
-`prompt_tps` describe cold construction of the KV cache at that depth. The
-following normal-length generation supplies `eval_ms` and `eval_tps`.
+For non-multimodal dense/context `load-curves` and `exhaustive`, the capacity
+control uses an exact raw 2,048-token prompt and exactly 128 decode tokens at
+every configured context whose usable budget can contain both. Models paired
+with an `mmproj` are outside this initial protocol. The control starts from an
+empty slot and must report zero reused prompt tokens, `prompt_n = 2048`,
+`eval_n = 128`, and finite declared CUDA-buffer headroom to become a valid edge
+control.
+
+The progressive curve uses configured absolute checkpoints, bounded and
+deduplicated against the selected edge's usable token budget. Its first
+checkpoint starts from an empty slot. Later checkpoints extend the same raw
+token prefix in the same resident slot. Each checkpoint records the starting
+depth, observed cache reuse, newly processed prompt tokens, segment
+`prompt_ms`, cumulative prompt time, and decode metrics.
+`workload_eval_target_tokens` records the checkpoint's requested decode
+budget, which is fixed at exactly 128 for this experimental protocol.
 
 `prefill` and `kv-fill` are legacy workload kinds. They remain readable as
 historical evidence but are not converted into `kv-cache-fill`, do not satisfy
 its required coverage, and must not be ranked or compared as though the
 workloads were equivalent.
+
+### Configured capacity-cost
+
+The measured prompt and decode cost of the same fixed control under different
+configured context capacities. The control changes only the server's
+configured capacity while keeping the exact 2,048-token raw prompt and
+128-token decode envelope fixed.
+
+Controls are grouped by `capacity_sweep_id`. The selected edge is the highest
+valid control with signed `cuda_buffer_headroom_mib >= 0`. calibr also keeps
+the first valid control with negative headroom as observed beyond-budget
+evidence and skips larger controls in the same lane. The selection uses no
+shared-memory field, percentage threshold, interpolation, or
+`measurement_confidence` label. It is a diagnostic choice, not winner
+eligibility or a launcher recommendation.
+
+`capacity_relation` records `within-observed-budget`,
+`beyond-observed-budget`, `unknown`, or `failed`.
+`capacity_selection_kind` records `lower-control`, `selected-edge`,
+`first-beyond-budget`, or `not-selected`. Resident checkpoints inherit
+`within-observed-budget` from their selected edge.
+
+### Resident-context curve
+
+One progressive KV-cache construction curve measured at the selected
+configured-capacity edge. `capacity_selected_source_id` links every checkpoint
+to that control. `workload_start_tokens` records the prior requested
+checkpoint, `workload_reused_tokens` records server cache reuse, and
+`workload_observed_tokens` records prompt tokens processed for the current
+segment. `workload_cumulative_prompt_ms` sums the observed segment
+`prompt_ms` values from the first checkpoint through the current row.
+
+This curve answers how prompt and decode behavior changes while one prefix
+becomes resident. It does not estimate a cold request at each depth and does
+not interpolate an unmeasured cliff.
 
 ### Resident-context response latency
 
@@ -225,7 +283,7 @@ default control. `fair_control` is a declared comparison baseline for a specific
 claim/profile. A `fair_control` must declare `fair_control_target_id` and the
 matched comparison dimensions; matched rows without that target are diagnostics.
 `diagnostic` rows are probes, ablations, cold KV cache fill stress rows, or
-legacy workload/control rows. Legacy prefill/KV-fill rows retain their
+historical workload/control rows. Historical `prefill`/`kv-fill` rows retain their
 historical names. Controls and diagnostics explain claims but are not
 winner-eligible.
 
@@ -265,7 +323,7 @@ The selected outcome for an explicit recommendation category and constraint
 set. Configuration categories can select at most one global run config and
 launcher. `best-balanced-model` instead emits one independent decision per
 capability class: a class can name one winning model or retain multiple measured
-model alternatives. V1 does not collapse class decisions into a global model or
+model alternatives. The current contract does not collapse class decisions into a global model or
 launcher.
 
 A candidate bundle is joined only through explicit identifiers:
@@ -274,9 +332,9 @@ A candidate bundle is joined only through explicit identifiers:
 - `workload_id` identifies a comparable target measurement as
   `baseline` or `kv-cache-fill:<target_tokens>`.
 
-Filename, label, or positional inference is forbidden. Legacy `prefill` and
-`kv-fill` rows remain visible as historical evidence but cannot satisfy the new
-workload contract.
+Filename, label, or positional inference is forbidden. Historical `prefill` and
+`kv-fill` rows remain readable at the raw storage boundary, but current Ink and
+report surfaces exclude them and they cannot satisfy the new workload contract.
 
 Winner eligibility requires successful baseline and required target workload
 measurements, the selected absolute eval floor, exact context and parallelism,
@@ -290,7 +348,7 @@ provenance plus an explicit `minimumObservedTokens` constraint.
 `prompt_n` confirms the measured cold prompt depth. Missing evidence or a
 `prompt_n` below that minimum fails closed; calibr does not infer coverage from
 the planned prompt alone.
-V1 winner constraints are absolute and reject percentage, ratio, fraction, and
+Winner constraints are absolute and reject percentage, ratio, fraction, and
 saturation fields or units.
 
 Recommendation categories are:
@@ -333,7 +391,7 @@ For `right-sized`, KV profile and target eval resolve run-config ties only
 inside the same model. Different models with equal exact total parameters are
 `ambiguous_top_candidates`, so no cross-model quality proxy is invented.
 Because Guided `optimize-model` accepts one exact model, its `right-sized`
-choice reaches only those within-model tie-breaks. Guided V1 does not expose a
+choice reaches only those within-model tie-breaks. Guided Run does not expose a
 cross-model `right-sized` comparison mode.
 
 Capability classes use the exact GGUF tensor-shape total, including all MoE
@@ -391,7 +449,7 @@ class. No weighted score, exact-parameter tie-break, or global class priority is
 applied.
 
 This group isolation is a policy property, not partial-campaign recovery. The
-Guided V1 orchestrator invokes the policy only after every shortlisted exact
+Guided orchestration invokes the policy only after every shortlisted exact
 model has a captured deep session.
 
 ### Target fingerprint
@@ -449,6 +507,19 @@ Schema v13 keeps this absolute MiB value and its budget provenance. It does not
 derive a universal low-headroom flag or resource-fit band from it. Headroom is
 evidence and never an autonomous failure, safety, or winner veto; a target may
 apply it only through an explicit absolute resource constraint.
+
+Schema v16 also records declared CUDA-buffer demand and headroom from
+llama-server logs. For every CUDA device with declared buffers, demand is the
+sum of model, KV, compute, and optional recurrent-state buffers. A device is
+complete only when its pre-load free value and model, KV, and compute buffers
+are present. `cuda_buffer_demand_mib` sums demand across complete devices;
+`cuda_buffer_headroom_mib` is the minimum signed per-device free-minus-demand
+value. Both are `null` when any participating device is incomplete.
+
+The experimental configured capacity-cost policy uses this declared signed
+headroom to select its diagnostic edge. This narrow use does not change
+winner eligibility, resource-fit classification, or the interpretation of
+observed WDDM/shared memory.
 
 ### VRAM budget
 

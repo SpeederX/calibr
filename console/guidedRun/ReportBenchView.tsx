@@ -31,6 +31,7 @@ interface Props {
   label: string;
   trace?: TraceContext;
   onExit: () => void;
+  onDeepValidation?: (args: string[], label: string) => void;
 }
 
 const MAX_LINES = 500;
@@ -89,11 +90,13 @@ const FAIL_RE = /^\s*\[FAIL\]/;
 // the color rule. Colored based on whether M (fail count) is non-zero.
 const SUMMARY_RE = /^\s*(\d+)\s+ok\s+\.\s+(\d+)\s+fail\s+\.\s+\d+\s+skipped\s+\(out of \d+.*\)\s*$/;
 const SUMMARY_CONFIGS_RE = /^\s*configs:\s+(\d+)\s+ok\s+\(\d+%\)\s+-\s+(\d+)\s+fail\s+-\s+\d+\s+skipped\s+\/\s+\d+.*$/;
-// "Report: C:\...\report.html" emitted by Node report publication.
+const SESSION_RE = /^\s*\[session\]\s+id=([A-Za-z0-9_-]+)\s+continued=[01]\s*$/;
+const DEEP_VALIDATION_RE = /^\s*\[deep-validation\]\s+available=(\d+)\s*$/;
+// "Report: C:\...\report-v2.html" emitted by Node report publication.
 // Presence of this line is a guarantee that a FRESH report was just
 // written by this run (not a stale leftover); the CLI uses it to gate
 // the "open report?" prompt so the user isn't offered an old report
-// after a bench-only run that didn't touch report.html.
+// after a bench-only run that didn't touch report-v2.html.
 const REPORT_RE = /^Report:\s+(.+\.html)\s*$/;
 
 interface Progress {
@@ -250,7 +253,30 @@ function fmtElapsed(ms: number): string {
   return `${pad2(minutes)}:${pad2(seconds)}.${pad3(milli)}`;
 }
 
-export function ReportBenchView({ args, label, trace, onExit }: Props) {
+function flagValue(args: readonly string[], flag: string): string | null {
+  const index = args.indexOf(flag);
+  return index >= 0 && index + 1 < args.length ? args[index + 1] : null;
+}
+
+export function canOfferDeepContextValidation(args: readonly string[]): boolean {
+  if (args[0] !== "all" || args.includes("-DeepContextValidation")) return false;
+  if (flagValue(args, "-WorkloadSweep") !== "kv-cache-fill") return false;
+  const scope = flagValue(args, "-BenchmarkScope");
+  return scope === null || scope === "load-curves" || scope === "exhaustive";
+}
+
+export function deepContextValidationArgs(args: readonly string[], sessionId: string): string[] {
+  const next = args.filter((arg, index) => (
+    arg !== "-Force"
+    && arg !== "-DeepContextValidation"
+    && arg !== "-ContinueSession"
+    && args[index - 1] !== "-ContinueSession"
+  ));
+  next.push("-DeepContextValidation", "-ContinueSession", sessionId);
+  return next;
+}
+
+export function ReportBenchView({ args, label, trace, onExit, onDeepValidation }: Props) {
   const { stdout } = useStdout();
   const [lines, setLines] = useState<string[]>([]);
   const [progress, setProgress] = useState<Progress | null>(null);
@@ -263,10 +289,12 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
   const [download, setDownload] = useState<DownloadState | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [runCount, setRunCount] = useState<RunCount | null>(null);
-  // Path to the report.html the workflow just wrote (matched against
+  // Path to the report-v2.html the workflow just wrote (matched against
   // REPORT_RE). Null until report publication; presence
   // gates the "open report? [y/n]" prompt shown after a successful run.
   const [reportPath, setReportPath] = useState<string | null>(null);
+  const [benchSessionId, setBenchSessionId] = useState<string | null>(null);
+  const [availableDepthLanes, setAvailableDepthLanes] = useState(0);
   // Per-config completion times in ms. Pushed on each PROGRESS_RE transition
   // (config N → N+1). Running mean drives the bench-side of the ETA. Kept
   // bounded to avoid drift from a degenerate first config.
@@ -295,6 +323,13 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
   // and its suffix leak into the visible log as garbage / blank lines.
   const partialRef = useRef<string>("");
   const isBench = useMemo(() => args[0] === "rerun" || args[0] === "all", [args]);
+  const offerDeepValidation = useMemo(
+    () => Boolean(onDeepValidation)
+      && Boolean(benchSessionId)
+      && availableDepthLanes > 0
+      && canOfferDeepContextValidation(args),
+    [args, availableDepthLanes, benchSessionId, onDeepValidation],
+  );
   const terminalRows = stdout?.rows ?? 40;
   const logViewport = Math.max(6, Math.min(VIEWPORT, terminalRows - 18));
   const compact = terminalRows < 28;
@@ -317,7 +352,8 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
       // facing log content; we parse them below to drive the live widgets.
       const complete = allLines;
       const visible = complete.filter(l =>
-        !POLL_RE.test(l) && !BASELINE_RE.test(l) && !DLPROG_RE.test(l) && !DLDONE_RE.test(l) && !PHASE_RE.test(l)
+        !POLL_RE.test(l) && !BASELINE_RE.test(l) && !DLPROG_RE.test(l) && !DLDONE_RE.test(l)
+        && !PHASE_RE.test(l) && !SESSION_RE.test(l) && !DEEP_VALIDATION_RE.test(l)
       );
       if (visible.length > 0) {
         setLines((prev) => {
@@ -394,6 +430,10 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
         const phm = PHASE_RE.exec(line);   if (phm) { lastPhase = phm[1] as Phase; continue; }
         const rm = RUN_RE.exec(line);      if (rm) { lastRun = { current: Number(rm[1]), total: Number(rm[2]) }; continue; }
         const rpm = REPORT_RE.exec(line);  if (rpm) { lastReport = rpm[1]; continue; }
+        const sessionMatch = SESSION_RE.exec(line);
+        if (sessionMatch) { setBenchSessionId(sessionMatch[1]); continue; }
+        const deepMatch = DEEP_VALIDATION_RE.exec(line);
+        if (deepMatch) { setAvailableDepthLanes(Number(deepMatch[1])); continue; }
         const sdm = SAMPLE_DONE_RE.exec(line);
         if (sdm) {
           parsedSampleDone = {
@@ -516,6 +556,13 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
     // skips. Holding to 'y/enter = open, n/esc = skip' so the keys
     // mirror the natural reading order of the prompt label.
     if (exitCode === 0 && reportPath) {
+      if ((input === "d" || input === "D") && offerDeepValidation) {
+        onDeepValidation?.(
+          deepContextValidationArgs(args, benchSessionId!),
+          `${label} · validate long-context depth`,
+        );
+        return;
+      }
       if (input === "y" || input === "Y" || input === "o" || input === "O" || key.return) {
         openReport();
         onExit();
@@ -712,8 +759,26 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
       </Box>
       {exitCode === 0 && reportPath && (
         <Box marginTop={1} flexDirection="column">
+          {offerDeepValidation && (
+            <>
+              <Text color="yellow" bold>Long-context depth has not been validated yet.</Text>
+              <Text>
+                This run used a fixed 2,048-token prompt and 128-token response
+                to measure initial prompt and generation speed at each configured capacity.
+              </Text>
+              <Text dimColor>
+                Validate depth when long documents, codebases, or conversations may approach
+                the selected context edge. The additional run extends this same report with
+                a progressive resident-context curve and can take substantially longer.
+              </Text>
+            </>
+          )}
           <Text color="cyan" bold>
-            open report in browser? <Text color="green">[y / enter]</Text> yes <Text dimColor>·</Text> <Text>[n / esc]</Text> back to menu
+            <Text color="green">[enter / o]</Text> open report
+            {offerDeepValidation ? (
+              <Text> <Text dimColor>·</Text> <Text color="yellow">[d]</Text> validate long-context depth</Text>
+            ) : null}
+            <Text> <Text dimColor>·</Text> [q / esc] finish</Text>
           </Text>
           <Text dimColor>{reportPath}</Text>
         </Box>
@@ -728,7 +793,9 @@ export function ReportBenchView({ args, label, trace, onExit }: Props) {
           ↑/↓ scroll · PgUp/PgDn page · g top · h bottom · {
             exitCode === null
               ? "q/esc cancel run"
-              : (exitCode === 0 && reportPath ? "y/enter open report · n/esc back" : "enter/q/esc back")
+              : (exitCode === 0 && reportPath
+                  ? `enter/o open report${offerDeepValidation ? " · d validate depth" : ""} · q/esc finish`
+                  : "enter/q/esc back")
           }
         </Text>
       </Box>

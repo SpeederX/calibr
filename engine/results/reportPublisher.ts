@@ -28,12 +28,17 @@ export interface ReportPublisherOptions {
 }
 
 export interface ReportPublication {
-  reportPath: string | null;
   reportV2Path: string | null;
   recommendationPath: string | null;
   guidedDecisionPath?: string | null;
   archivePath?: string | null;
   launcherPublication: "not-published" | "published";
+}
+
+export interface RefreshPublishedReportV2Options {
+  /** Results root containing current/report-v2.html. */
+  resultsDir: string;
+  now?: Date;
 }
 
 export class ReportPublisherError extends Error {
@@ -76,6 +81,115 @@ function replaceExactlyOnce(template: string, marker: string, value: string): st
 function formatNow(now: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+function jsonLiteralEnd(source: string, start: number, declaration: string): number {
+  const first = source[start];
+  if (first !== "{" && first !== "[" && first !== "\"") {
+    throw new ReportPublisherError(`Published Report V2 ${declaration} payload is not a JSON object, array, or string`);
+  }
+  let inString = false;
+  let escaped = false;
+  const stack: string[] = [];
+  for (let index = start; index < source.length; index++) {
+    const character = source[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === "\"") {
+        inString = false;
+        if (first === "\"" && stack.length === 0) return index + 1;
+      }
+      continue;
+    }
+    if (character === "\"") {
+      inString = true;
+      continue;
+    }
+    if (character === "{" || character === "[") {
+      stack.push(character === "{" ? "}" : "]");
+      continue;
+    }
+    if (character === "}" || character === "]") {
+      if (stack.pop() !== character) {
+        throw new ReportPublisherError(`Published Report V2 ${declaration} payload has unbalanced JSON`);
+      }
+      if (stack.length === 0) return index + 1;
+    }
+  }
+  throw new ReportPublisherError(`Published Report V2 ${declaration} payload is incomplete`);
+}
+
+function extractInlinePayload(source: string, declaration: string): unknown {
+  const matches = [...source.matchAll(new RegExp(`^const ${declaration}\\s*=`, "gm"))];
+  if (matches.length !== 1) {
+    throw new ReportPublisherError(`Published Report V2 must contain exactly one ${declaration} declaration`);
+  }
+  const match = matches[0]!;
+  let start = match.index! + match[0].length;
+  while (/\s/.test(source[start] ?? "")) start++;
+  const end = jsonLiteralEnd(source, start, declaration);
+  let terminator = end;
+  while (/\s/.test(source[terminator] ?? "")) terminator++;
+  if (source[terminator] !== ";") {
+    throw new ReportPublisherError(`Published Report V2 ${declaration} declaration must end with a semicolon`);
+  }
+  try {
+    return JSON.parse(source.slice(start, end));
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new ReportPublisherError(`Published Report V2 ${declaration} payload is malformed JSON: ${detail}`);
+  }
+}
+
+function validatePublishedReportV2Payloads(source: string): {
+  data: unknown[];
+  winners: unknown[];
+  cfg: JsonRecord;
+  policy: JsonRecord;
+  generatedAt: string;
+} {
+  const data = extractInlinePayload(source, "DATA");
+  const winners = extractInlinePayload(source, "WINNERS");
+  const cfg = extractInlinePayload(source, "CFG");
+  const policy = extractInlinePayload(source, "POLICY_DECISION");
+  const generatedAt = extractInlinePayload(source, "GENERATED_AT");
+  if (!Array.isArray(data)) throw new ReportPublisherError("Published Report V2 DATA payload must be a JSON array");
+  if (data.some((row) => record(row) === null)) {
+    throw new ReportPublisherError("Published Report V2 DATA payload must contain only JSON objects");
+  }
+  if (!Array.isArray(winners)) throw new ReportPublisherError("Published Report V2 WINNERS payload must be a JSON array");
+  if (winners.some((winner) => record(winner) === null)) {
+    throw new ReportPublisherError("Published Report V2 WINNERS payload must contain only JSON objects");
+  }
+  const cfgRecord = record(cfg);
+  if (!cfgRecord) throw new ReportPublisherError("Published Report V2 CFG payload must be a JSON object");
+  const policyRecord = record(policy);
+  if (!policyRecord) throw new ReportPublisherError("Published Report V2 POLICY_DECISION payload must be a JSON object");
+  if (typeof generatedAt !== "string" || !generatedAt.trim()) {
+    throw new ReportPublisherError("Published Report V2 GENERATED_AT payload must be a non-empty JSON string");
+  }
+  return { data, winners, cfg: cfgRecord, policy: policyRecord, generatedAt };
+}
+
+async function renderReportV2(
+  data: unknown,
+  winners: unknown,
+  cfg: unknown,
+  policy: unknown,
+  generatedAt: string,
+): Promise<string> {
+  const templatePath = packagePaths.reportV2Template;
+  if (!existsSync(templatePath)) throw new ReportPublisherError(`Missing Report V2 template at ${templatePath}`);
+  let html = await readFile(templatePath, "utf8");
+  for (const [marker, value] of Object.entries({
+    "%%NOW%%": generatedAt,
+    "%%DATA%%": inlineJson(data),
+    "%%WINNERS%%": inlineJson(winners),
+    "%%CFG%%": inlineJson(cfg),
+    "%%POLICY%%": inlineJson(policy),
+  })) html = replaceExactlyOnce(html, marker, value);
+  return html;
 }
 
 function dedupeKey(row: JsonRecord): string {
@@ -262,11 +376,58 @@ async function atomicWrite(path: string, text: ArtifactContents, encoding: Buffe
   }
 }
 
+/**
+ * Re-render the already-published snapshot with the packaged Report V2
+ * template. This intentionally preserves the five embedded payloads and
+ * changes only GENERATED_AT; it does not read raw runs or rebuild policy.
+ */
+export async function refreshPublishedReportV2(
+  options: RefreshPublishedReportV2Options,
+): Promise<ReportPublication> {
+  const reportV2Path = join(options.resultsDir, "current", "report-v2.html");
+  const lockPath = join(options.resultsDir, "current", ".report-publication.lock");
+  await mkdir(dirname(lockPath), { recursive: true });
+  let lock;
+  try {
+    lock = await open(lockPath, "wx");
+  } catch {
+    throw new ReportPublisherError(`Another report publication is already in progress: ${lockPath}`);
+  }
+  try {
+    let current: string;
+    try {
+      current = await readFile(reportV2Path, "utf8");
+    } catch (error: unknown) {
+      if (isNodeError(error, "ENOENT")) {
+        throw new ReportPublisherError(`No published Report V2 exists at ${reportV2Path}`);
+      }
+      throw error;
+    }
+    const payloads = validatePublishedReportV2Payloads(current);
+    const refreshed = await renderReportV2(
+      payloads.data,
+      payloads.winners,
+      payloads.cfg,
+      payloads.policy,
+      formatNow(options.now ?? new Date()),
+    );
+    await atomicWrite(reportV2Path, refreshed);
+    return {
+      reportV2Path,
+      recommendationPath: null,
+      launcherPublication: "not-published",
+    };
+  } finally {
+    await lock?.close();
+    await rm(lockPath, { force: true }).catch(() => undefined);
+  }
+}
+
 interface LauncherArtifact { name: string; text: string; encoding: BufferEncoding; }
 const GENERATED_LAUNCHER_NAMES = ["recommended.bat", "recommended.sh"] as const;
 
 /**
- * Clear these three canonical report artifacts when Layer 2 input is malformed
+ * Clear canonical report artifacts when Layer 2 input is malformed
  * or its policy cannot be built, so the workflow cannot expose stale output.
  */
 export async function clearCanonicalLayer2ReportArtifacts(resultsDir: string): Promise<{
@@ -307,6 +468,7 @@ async function publishCanonical(
   resultsRoot: string,
   files: ReadonlyArray<{ path: string; text: ArtifactContents; encoding?: BufferEncoding }>,
   launcher: LauncherArtifact | null,
+  removedPaths: ReadonlyArray<string> = [],
 ): Promise<{ archivePath: string | null }> {
   const lockPath = join(dirname(files[0]!.path), ".report-publication.lock");
   await mkdir(dirname(lockPath), { recursive: true });
@@ -320,7 +482,7 @@ async function publishCanonical(
   const batsDir = join(resultsRoot, "current", "launchers");
   const launcherPaths = GENERATED_LAUNCHER_NAMES.map((name) => join(batsDir, name));
   try {
-    for (const file of [...files, ...launcherPaths.map((path) => ({ path, text: "" }))]) {
+    for (const file of [...files, ...removedPaths.map((path) => ({ path, text: "" })), ...launcherPaths.map((path) => ({ path, text: "" }))]) {
       try { backups.set(file.path, await readFile(file.path)); }
       catch (error: unknown) {
         if (isNodeError(error, "ENOENT")) backups.set(file.path, null);
@@ -328,6 +490,7 @@ async function publishCanonical(
       }
     }
     for (const file of files) await atomicWrite(file.path, file.text, file.encoding);
+    for (const path of removedPaths) await rm(path, { force: true });
     for (const launcherPath of launcherPaths) await rm(launcherPath, { force: true });
     if (launcher) {
       const launcherPath = join(batsDir, launcher.name);
@@ -335,7 +498,7 @@ async function publishCanonical(
       if (launcher.name.endsWith(".sh")) await chmod(launcherPath, 0o755).catch(() => undefined);
     }
   } catch (error) {
-    for (const file of files) {
+    for (const file of [...files, ...removedPaths.map((path) => ({ path }))]) {
       const previous = backups.get(file.path);
       try {
         if (previous === null) await rm(file.path, { force: true });
@@ -462,10 +625,6 @@ export async function publishReport(options: ReportPublisherOptions): Promise<Re
   const rawRows = await readResultRows(runsDir);
   if (rawRows.length === 0) throw new ReportPublisherError("No results. Run a benchmark first.");
   const reportRows = compactRunsForReport(rawRows, options.session);
-  // V1 remains a deduplicated historical report. Policy and V2 must instead
-  // deduplicate within the explicitly requested session, so a newer result in
-  // another session cannot erase the requested historical measurement.
-  const rows = dedupeResultRows(reportRows);
   // Layer 2 inventories own their exact multi-session provenance. Do not
   // reduce them to the latest session merely because `report` was launched
   // after the final deep stage.
@@ -483,7 +642,6 @@ export async function publishReport(options: ReportPublisherOptions): Promise<Re
   }
 
   const hardware = record(options.cfg.hardware) ?? {};
-  let historyPayload;
   let sessionPayload;
   try {
     const payloadOptions = {
@@ -500,27 +658,23 @@ export async function publishReport(options: ReportPublisherOptions): Promise<Re
         ? { bench_session_id: "", bench_session_started_at: "", selection_mode: "guided-inventory" }
         : options.session,
     } as const;
-    historyPayload = handleResultCorePayload({ ...payloadOptions, results: rows });
     sessionPayload = handleResultCorePayload({
       ...payloadOptions,
       results: policyRows,
       guidedWinnerPolicyInput: options.guidedWinnerPolicyInput ?? null,
       guidedLayer2PolicyInput,
     });
-    if (historyPayload.ok !== true || !record(historyPayload.result)
-      || sessionPayload.ok !== true || !record(sessionPayload.result)) {
-      const failedPayload = historyPayload.ok !== true ? historyPayload : sessionPayload;
-      throw new ReportPublisherError(typeof failedPayload.error === "string" ? failedPayload.error : "Could not build report payload");
+    if (sessionPayload.ok !== true || !record(sessionPayload.result)) {
+      throw new ReportPublisherError(typeof sessionPayload.error === "string" ? sessionPayload.error : "Could not build report payload");
     }
   } catch (error) {
     if (guidedLayer2PolicyInput !== null) await clearCanonicalLayer2ReportArtifacts(options.resultsDir);
     throw error;
   }
-  const historyReport = historyPayload.result as JsonRecord;
   const sessionReport = sessionPayload.result as JsonRecord;
   const policy = record(sessionReport.policyDecision) ?? {};
   if (options.guidedDecisionOutputPath) {
-    const canonical = new Set([join(options.resultsDir, "current", "recommendation.json"), join(options.resultsDir, "current", "report.html"), join(options.resultsDir, "current", "report-v2.html")].map((path) => resolve(path).toLowerCase()));
+    const canonical = new Set([join(options.resultsDir, "current", "recommendation.json"), join(options.resultsDir, "current", "report-v2.html")].map((path) => resolve(path).toLowerCase()));
     const destination = resolve(options.guidedDecisionOutputPath);
     const batsRoot = resolve(options.resultsDir, "current", "launchers");
     const insideBats = relative(batsRoot, destination) !== "" && !relative(batsRoot, destination).startsWith(`..${sep}`) && relative(batsRoot, destination) !== "..";
@@ -528,52 +682,28 @@ export async function publishReport(options: ReportPublisherOptions): Promise<Re
       throw new ReportPublisherError("guidedDecisionOutputPath cannot replace a canonical report artifact or write inside the launcher directory.");
     }
     await atomicWrite(destination, JSON.stringify(policy));
-    return { reportPath: null, reportV2Path: null, recommendationPath: null, guidedDecisionPath: destination, launcherPublication: "not-published" };
+    return { reportV2Path: null, recommendationPath: null, guidedDecisionPath: destination, launcherPublication: "not-published" };
   }
   const reportV2Rows = Array.isArray(sessionReport.reportV2Rows) ? sessionReport.reportV2Rows : sessionReport.rows;
   const reportV2Policy = record(sessionReport.reportV2PolicyDecision) ?? policy;
   const now = formatNow(options.now ?? new Date());
   const launcher = launcherForPolicy(policy, options.cfg, now, options.recommendationCategory, options.evalFloorProfile);
   const winners = launcher ? [{ model: launcher.model, winner_id: launcher.winnerId, bat: launcher.name }] : [];
-  const substitutions = {
-    "%%NOW%%": now,
-    "%%DATA%%": inlineJson(historyReport.rows),
-    "%%WINNERS%%": inlineJson(winners),
-    "%%CFG%%": inlineJson(historyReport.cfg),
-    "%%POLICY%%": inlineJson(policy),
-  } as const;
-  const render = async (templateKind: "v1" | "v2", data: unknown, policyValue: unknown): Promise<string> => {
-    const templatePath = templateKind === "v1"
-      ? packagePaths.reportTemplate
-      : packagePaths.reportV2Template;
-    if (!existsSync(templatePath)) throw new ReportPublisherError(`Missing Report ${templateKind.toUpperCase()} template at ${templatePath}`);
-    let html = await readFile(templatePath, "utf8");
-    for (const [marker, value] of Object.entries({
-      ...substitutions,
-      "%%DATA%%": inlineJson(data),
-      "%%POLICY%%": inlineJson(policyValue),
-    })) html = replaceExactlyOnce(html, marker, value);
-    return html;
-  };
-  const [legacyHtml, reportV2Html] = await Promise.all([
-    render("v1", historyReport.rows, policy),
-    render("v2", reportV2Rows, reportV2Policy),
-  ]);
-  const reportPath = join(options.resultsDir, "current", "report.html");
+  const reportV2Html = await renderReportV2(reportV2Rows, winners, sessionReport.cfg, reportV2Policy, now);
+  const staleReportV1Path = join(options.resultsDir, "current", "report.html");
   const reportV2Path = join(options.resultsDir, "current", "report-v2.html");
   const recommendationPath = join(options.resultsDir, "current", "recommendation.json");
   const publication = await publishCanonical(options.resultsDir, [
-    { path: reportPath, text: legacyHtml },
     { path: reportV2Path, text: reportV2Html },
     { path: recommendationPath, text: JSON.stringify(policy) },
-  ], launcher ? { name: launcher.name, text: launcher.text, encoding: launcher.encoding } : null);
+  ], launcher ? { name: launcher.name, text: launcher.text, encoding: launcher.encoding } : null, [staleReportV1Path]);
   let archivePath = publication.archivePath;
   const archiveDir = resolveArchiveDir(options.archiveDir ? { archive_dir: options.archiveDir } : options.cfg);
   if (archiveDir) {
     try { archivePath = await publishV2EvidenceBundle(archiveDir, options.session, reportV2Path, recommendationPath, runsDir, policyRows); }
     catch (error: unknown) { console.warn(`Warning: V2 evidence archive was not published: ${error instanceof Error ? error.message : String(error)}`); }
   }
-  return { reportPath, reportV2Path, recommendationPath, archivePath, launcherPublication: launcher ? "published" : "not-published" };
+  return { reportV2Path, recommendationPath, archivePath, launcherPublication: launcher ? "published" : "not-published" };
 }
 
 function launcherForPolicy(policy: JsonRecord, cfg: JsonRecord, now: string, requestedCategory?: string | null, requestedFloor?: string | null): { name: string; text: string; model: string; winnerId: unknown; encoding: BufferEncoding } | null {

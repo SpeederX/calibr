@@ -186,7 +186,7 @@ test("remembered custom context sizes do not leak into normal guided runs", () =
 
 test("KV cache fill workload sweep passes through explicitly", () => {
   assert.deepEqual(buildAllArgs({ ...base, workloadSweep: "kv-cache-fill" }).args,
-    ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "kv-cache-fill"]);
+    ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "kv-cache-fill", "-BenchmarkScope", "load-curves"]);
 });
 
 test("benchmark scope maps to workload and speed-curve policy", () => {
@@ -196,7 +196,7 @@ test("benchmark scope maps to workload and speed-curve policy", () => {
   assert.deepEqual(policyForBenchmarkScope("optimize-model"), { workloadSweep: "baseline", fullSpeedCurve: true, optimizeModel: true, compareModels: false });
   assert.deepEqual(policyForBenchmarkScope("compare-models"), { workloadSweep: "baseline", fullSpeedCurve: false, optimizeModel: false, compareModels: true });
   assert.deepEqual(buildAllArgs({ ...base, workloadSweep: "kv-cache-fill", fullSpeedCurve: true }).args,
-    ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "kv-cache-fill", "-FullSpeedCurve"]);
+    ["all", "-FetchCatalog", "-Preset", "low", "-WorkloadSweep", "kv-cache-fill", "-FullSpeedCurve", "-BenchmarkScope", "exhaustive"]);
 });
 
 test("local diagnostic scopes preserve the selected exact model file", () => {

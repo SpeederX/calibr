@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CALIBR_LOGS_DIR, CALIBR_REPORT, CALIBR_REPORT_V2 } from "../../engine/bootstrap/paths.js";
+import { CALIBR_LOGS_DIR, CALIBR_REPORT_V2 } from "../../engine/bootstrap/paths.js";
 import { traceAction } from "../../engine/logging/trace.js";
 import { hasCommand } from "../../engine/diagnostics/doctor.js";
 
@@ -153,7 +153,7 @@ export function openReport(): boolean {
       action: "open report",
       status: "failed",
       message: "results > open report failed: no generated report is available",
-      details: { preferred: CALIBR_REPORT_V2, fallback: CALIBR_REPORT },
+      details: { preferred: CALIBR_REPORT_V2 },
     });
     return false;
   }
@@ -171,6 +171,5 @@ export function openReport(): boolean {
 
 export function preferredReportPath(): string | null {
   if (existsSync(CALIBR_REPORT_V2)) return CALIBR_REPORT_V2;
-  if (existsSync(CALIBR_REPORT)) return CALIBR_REPORT;
   return null;
 }

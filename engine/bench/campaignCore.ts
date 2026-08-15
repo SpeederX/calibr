@@ -15,6 +15,10 @@ export interface CampaignFailure { cause?: string | null; action?: string | null
 export interface CampaignOutcome {
   ok: boolean;
   eval_tps?: number | null;
+  prompt_n?: number | null;
+  eval_n?: number | null;
+  workload_reused_tokens?: number | null;
+  cuda_buffer_headroom_mib?: number | null;
   failure?: CampaignFailure | null;
   gguf_context_length?: number | null;
   effective_context_size?: number | null;
@@ -57,6 +61,8 @@ export interface CampaignState {
 }
 
 const workload = (item: CampaignItem) => item.workload_kind || "baseline";
+export const isConfigurationControl = (item: CampaignItem): boolean =>
+  workload(item) === "baseline" || item.workload_mode === "capacity-control";
 const contextOf = (item: CampaignItem): number => {
   const match = /--ctx-size\s+(\d+)/.exec(item.extra_args || "");
   return match ? Number(match[1]) : Number(item.requested_context_size || 0);
@@ -68,6 +74,19 @@ const kvOf = (item: CampaignItem): string => {
 };
 const capacityFailure = (outcome: CampaignOutcome) => !outcome.ok
   && (outcome.failure?.cause === "load_oom" || outcome.failure?.cause === "cuda_kv_cache_oom");
+const validCapacityControlOutcome = (
+  item: CampaignItem,
+  outcome: CampaignOutcome,
+): boolean =>
+  item.workload_mode === "capacity-control"
+  && item.workload_target_tokens === 2_048
+  && item.workload_eval_target_tokens === 128
+  && outcome.ok === true
+  && outcome.workload_reused_tokens === 0
+  && outcome.prompt_n === 2_048
+  && outcome.eval_n === 128
+  && typeof outcome.cuda_buffer_headroom_mib === "number"
+  && Number.isFinite(outcome.cuda_buffer_headroom_mib);
 const abandonmentKeys = (item: CampaignItem) => {
   const base = item.model_path;
   const sweep = item.sweep === "context" ? `${base}|context|${kvOf(item)}` : `${base}|${item.sweep}`;
@@ -85,7 +104,15 @@ export function selectCampaignPlan(items: CampaignItem[], options: Pick<Campaign
 export function createCampaignState(plan: CampaignItem[], options: CampaignOptions = {}): CampaignState {
   const queue = selectCampaignPlan(plan, options);
   const primarySource = new Map(Object.entries(options.initialPrimarySourceByRunConfig ?? {}));
-  for (const item of queue) if (item.benchmark_scope === "optimize-model" && !item.conditional_kind && workload(item) === "baseline") primarySource.set(item.run_config_id, item.id);
+  for (const item of queue) {
+    if (
+      item.benchmark_scope === "optimize-model"
+      && !item.conditional_kind
+      && isConfigurationControl(item)
+    ) {
+      primarySource.set(item.run_config_id, item.id);
+    }
+  }
   return {
     queue,
     cursor: 0,
@@ -109,7 +136,7 @@ export function nextCampaignCommand(state: CampaignState): CampaignCommand {
     if (!state.exactRerun && item.conditional_kind === "kv_rescue" && !state.conditional.get(item.conditional_source_id || "")) {
       state.counts.skip++; return { kind: "skip", item, reason: "same-context KV rescue not needed" };
     }
-    if (!state.exactRerun && item.benchmark_scope === "optimize-model" && workload(item) !== "baseline" && !state.baselineReady.get(item.run_config_id)) {
+    if (!state.exactRerun && item.benchmark_scope === "optimize-model" && !isConfigurationControl(item) && !state.baselineReady.get(item.run_config_id)) {
       state.counts.skip++; return { kind: "skip", item, reason: "paired baseline was not observed successfully" };
     }
     const dynamic = state.dynamicSkips.get(item.id);
@@ -140,10 +167,43 @@ function markLowerContexts(state: CampaignState, item: CampaignItem, outcome: Ca
     if (
       candidate.benchmark_scope !== "compare-models"
       && candidate.sweep === "context"
+      && candidate.workload_mode !== "capacity-control"
       && contextOf(candidate) > 0
       && contextOf(candidate) < max
     ) {
       state.dynamicSkips.set(candidate.id, `vanilla already loaded model max context (${max}); lower context anchor skipped in baseline`);
+    }
+  }
+}
+
+function stopBeyondObservedCapacity(
+  state: CampaignState,
+  item: CampaignItem,
+  outcome: CampaignOutcome,
+): void {
+  const headroomMib = outcome.cuda_buffer_headroom_mib;
+  if (
+    !validCapacityControlOutcome(item, outcome)
+    || !item.capacity_sweep_id
+    || headroomMib == null
+    || headroomMib >= 0
+  ) {
+    return;
+  }
+  const boundary = Number(item.configured_context_tokens ?? 0);
+  if (!(boundary > 0)) return;
+  for (const candidate of state.queue) {
+    if (
+      candidate.workload_mode === "capacity-control"
+      && candidate.capacity_sweep_id === item.capacity_sweep_id
+      && Number(candidate.configured_context_tokens ?? 0) > boundary
+    ) {
+      state.dynamicSkips.set(
+        candidate.id,
+        `capacity control at ${boundary} tokens observed `
+          + `${Math.abs(headroomMib).toFixed(2)} MiB `
+          + "declared CUDA-buffer deficit; larger controls in this lane are unnecessary",
+      );
     }
   }
 }
@@ -154,7 +214,7 @@ function updateSpeed(
   outcome: CampaignOutcome,
   options: CampaignOptions,
 ): CampaignSpeedObservation | null {
-  if (outcome.eval_tps == null || workload(item) !== "baseline" || item.control_kind || (item.sweep !== "offload" && item.sweep !== "moe-cpu")) return null;
+  if (outcome.eval_tps == null || !isConfigurationControl(item) || item.control_kind || (item.sweep !== "offload" && item.sweep !== "moe-cpu")) return null;
   const key = `${item.model_path}|speed|${item.sweep}`;
   const prior = state.speed.get(key) || { best: null, bestId: null, below: 0 };
   const tolerance = Math.max(0, Math.min(.5, options.declineTolerancePct ?? .02));
@@ -203,14 +263,30 @@ export function recordCampaignOutcome(state: CampaignState, outcome: CampaignOut
   const item = state.pending;
   if (!item) throw new Error("no pending campaign item");
   state.pending = null;
-  if (item.benchmark_scope === "optimize-model" && workload(item) === "baseline") state.baselineReady.set(item.run_config_id, outcome.ok);
-  if (!item.conditional_kind) {
-    const source = workload(item) === "baseline" ? item.id : state.primarySource.get(item.run_config_id);
-    if (source) state.conditional.set(source, Boolean(state.conditional.get(source) || capacityFailure(outcome)));
+  if (item.benchmark_scope === "optimize-model" && isConfigurationControl(item)) state.baselineReady.set(item.run_config_id, outcome.ok);
+  // A capacity fallback can itself be the source for a lower-precision
+  // fallback (F16 -> q8_0 -> q4_0), so conditional rows must publish their
+  // own capacity outcome as well.
+  const source = isConfigurationControl(item)
+    ? item.id
+    : state.primarySource.get(item.run_config_id);
+  const beyondObservedBudget =
+    validCapacityControlOutcome(item, outcome)
+    && outcome.cuda_buffer_headroom_mib! < 0;
+  if (source) {
+    state.conditional.set(
+      source,
+      Boolean(
+        state.conditional.get(source)
+        || capacityFailure(outcome)
+        || beyondObservedBudget
+      ),
+    );
   }
   if (outcome.ok) {
     state.counts.ok++;
     if (options.exactRerun) return [];
+    stopBeyondObservedCapacity(state, item, outcome);
     markLowerContexts(state, item, outcome);
     updateSpeed(state, item, outcome, options);
     return [];
@@ -229,7 +305,8 @@ export function recordCampaignOutcome(state: CampaignState, outcome: CampaignOut
     const max = outcome.gguf_context_length || item.gguf_context_length || 0;
     const template = state.queue
       .filter((candidate) => candidate.model_path === item.model_path && !candidate.control_kind
-        && candidate.sweep === "context" && kvOf(candidate) === "q8_0|q8_0")
+        && candidate.sweep === "context" && !candidate.workload_mode
+        && kvOf(candidate) === "q8_0|q8_0")
       .sort((left, right) => Math.abs(contextOf(left) - max) - Math.abs(contextOf(right) - max))[0];
     if (max > 0 && template) return [{ kind: "enqueue-q4-rescue", source: item, contexts: [...new Set([max, Math.max(1024, Math.floor(max / 2))])].sort((a, b) => b - a), template }];
   }
@@ -282,6 +359,15 @@ export function createDynamicQ4RescueItem(
     conditional_kind: null,
     conditional_source_id: null,
     workload_kind: "baseline",
+    workload_mode: null,
+    workload_target_tokens: 0,
+    workload_eval_target_tokens: null,
+    workload_start_tokens: null,
+    configured_context_tokens: null,
+    capacity_sweep_id: null,
+    capacity_selected_source_id: null,
+    capacity_relation: null,
+    capacity_selection_kind: null,
     row_role: "candidate",
     prefill_target_tokens: 0,
     kv_fill_target_tokens: 0,

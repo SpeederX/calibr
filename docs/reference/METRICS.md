@@ -14,10 +14,17 @@ treated as historical evidence and re-run before they are used for current
 recommendations or report claims.
 
 Increment it when a result field is added/removed or when the meaning of a
-derived metric changes. Schema v15 replaces the former prefill/KV-fill workload
-pair with one cold `kv-cache-fill` contract and adds the nested
-`resident_context_response` advisory measurement. New rows are not comparable
-with those legacy workload rows and are never reconstructed from them.
+derived metric changes. Schema v16 adds the experimental configured
+capacity-cost and progressive resident-context modes, their explicit linkage
+and segment fields, and declared CUDA-buffer demand/headroom. The initial
+protocol applies only to non-multimodal dense/context `load-curves` and
+`exhaustive` sweeps. Models paired with an `mmproj` are excluded; Linux CUDA
+user acceptance testing is pending.
+
+Schema v15 replaced the former prefill/KV-fill workload pair with one cold
+`kv-cache-fill` contract and added the nested
+`resident_context_response` advisory measurement. New schema-v15 and v16 rows
+are not reconstructed from legacy workload rows.
 
 ## Capability and recommendation provenance
 
@@ -86,8 +93,7 @@ crawl         eval_tps > 0 tokens/s
 `unusable` is not an eligible floor profile. Guided Run preselects `chat`
 for a new targeted session, but still records the selected profile and absolute
 value explicitly in the policy input. Relative fields and units such as
-percentages, ratios, fractions, or saturation are invalid winner constraints in
-V1.
+percentages, ratios, fractions, or saturation are invalid winner constraints.
 Each required workload declares an absolute `workload_target_tokens` value and
 its provenance, plus `minimumObservedTokens` and its provenance.
 `workload_prompt_tokens` is the client-constructed, chat-templated prompt size.
@@ -210,7 +216,7 @@ labels.
 
 With complete input, the policy evaluates capability groups independently, so
 one group's `no-winner` does not invalidate another group's result. Guided
-`compare-models` V1 does not use this as partial-campaign recovery: incomplete
+`compare-models` does not use this as partial-campaign recovery: incomplete
 shallow capability or exact-identity evidence, or any failed or uncapturable
 deep stage, prevents final Layer 2 input and decision publication.
 
@@ -226,7 +232,7 @@ model. Equal exact totals across different models return
 Guided `optimize-model` preselects `best-balanced-config` and may be changed to
 `right-sized`, but it accepts one exact model, so only the within-model
 tie-breaks are reachable there. Guided `compare-models` uses
-`best-balanced-model`; it does not expose cross-model `right-sized` in V1.
+`best-balanced-model`; it does not expose cross-model `right-sized`.
 
 `best-balanced-config` is experimental and conservative. After target
 eligibility and absolute constraints are applied, it compares exact observed
@@ -298,7 +304,7 @@ inventory/result IDs, `run_config_id`, `workload_id`, model, variant, model
 path, session, target fingerprint, and build linkage; stale or mixed rows are
 not silently admitted. Each `result_path` is relative to the results root and
 uses `runs/<id>.json`. Earlier inventory schemas remain compatibility input
-only; they do not authorize legacy prefill/KV-fill rows as current target
+only; they do not authorize historical `prefill`/`kv-fill` rows as current target
 evidence. A target row for a placement that was not promoted, or for a slower
 retry that was no longer needed, is `not-applicable`; its observed baseline
 remains in the full-curve inventory but the baseline-only group is not a winner
@@ -377,36 +383,89 @@ from a missing or zero baseline.
 
 ## Request sequence
 
-Each run-config repetition loads llama-server once. A cold KV cache fill curve
-then runs:
+Schema v16 uses a two-phase diagnostic sequence for non-multimodal
+dense/context `load-curves` and `exhaustive` sweeps. A model paired with an
+`mmproj` is outside this initial protocol.
 
-1. one optional non-streaming warm-up;
-2. a KV-slot erase;
-3. one cold streaming request at the planned token level, with the configured
-   normal output length, `timings_per_token`, and `return_progress`;
-4. one nested streaming resident-context request with 8 output tokens;
-5. a KV-slot erase before the next planned level.
+The configured capacity-cost phase gives each eligible configured context an
+independent llama-server lifecycle and empty slot. It sends an exact raw
+2,048-token prompt through the completion endpoint, without chat-template
+construction, then requests exactly 128 decode tokens. A valid control must
+satisfy every condition:
 
-The cold streaming request is the source for official `prompt_n`, `prompt_ms`,
-`prompt_tps`, `eval_n`, `eval_ms`, `eval_tps`, TTFT, ITL, delivery, and
-timeline metrics. Final throughput comes from llama-server's internal
-`timings`, not client timestamps. The request uses `ignore_eos`, a fixed seed,
-and the configured `n_predict` (128 by default), so every cold level does the
-same amount of decode work.
+```text
+ok = true
+workload_mode = capacity-control
+workload_target_tokens = 2048
+workload_reused_tokens = 0
+prompt_n = 2048
+eval_n = 128
+configured_context_tokens is finite and positive
+cuda_buffer_headroom_mib is finite
+```
 
-The resident-context request is deliberately short. Only its first-visible
-output latency, total request time, cache reuse/recomputation, suffix size, and
-incremental prompt timings are published. Its 8-token eval throughput is not a
-ranking metric or a sustained-generation claim.
+Controls run in ascending configured-context order. calibr selects the highest
+valid control with `cuda_buffer_headroom_mib >= 0` and retains the first valid
+control with negative headroom. It skips larger configured contexts in that
+`capacity_sweep_id` lane after the beyond-budget observation. Shared memory,
+`measurement_confidence`, relative performance, percentage thresholds, and
+interpolation do not participate in edge selection.
 
-If the installed llama-server cannot erase the slot where the protocol requires
-a cold start, calibr rejects the affected measurement. It never treats a
-resident next level as a cold KV cache fill.
+The resident-context phase is explicit. The default configured-capacity pass
+stops after classifying the shallow 2,048-prompt-token and 128-decode-token
+controls. If the user requests long-context depth validation, calibr loads the
+selected edge of each evaluated lane once and republishes the same report with
+the new rows. It builds one
+deterministic raw-token master prefix, erases the slot before the first
+checkpoint, and sends ascending literal prefixes through the same slot. Later
+checkpoints do not erase the slot, so llama-server can reuse the resident
+prefix. Every checkpoint requests exactly 128 decode tokens, recorded as
+`workload_eval_target_tokens`, and records segment prompt
+timing plus cumulative prompt time. A failed checkpoint stops higher
+checkpoints; calibr does not reload midway and mix lifecycle provenance.
 
-Streaming production drains and parses SSE while the request is active so the
-normal coordinator can emit timeline events. Server-reported timings remain the
-official throughput source; client callback time is not substituted for model
-time.
+A raw request is successful only when an explicit llama.cpp completion marker
+is observed and final non-progress timings prove both:
+
+```text
+cache_n + prompt_n = submitted raw prompt tokens
+predicted_n = workload_eval_target_tokens = 128
+```
+
+A clean partial EOF is a failed request. The erased first checkpoint may retry.
+A later checkpoint does not retry on the retained slot because the failed
+request may already have committed prompt work; retrying would understate the
+segment and cumulative prompt cost.
+A stored resident curve is reusable only as a complete lane. If any checkpoint
+is missing from cache, calibr reruns every checkpoint in that lane through one
+new lifecycle instead of combining stored and fresh segments.
+
+```text
+selected capacity control
+  -> server ready
+  -> optional warm-up
+  -> KV erase
+  -> first raw-prefix checkpoint + recorded decode budget
+  -> extend the same resident prefix + recorded decode budget
+  -> repeat through the bounded checkpoint list
+```
+
+Configured checkpoints are absolute token counts. calibr keeps the values that
+fit the selected context's usable budget, deduplicates them, and appends the
+largest valid target when it is not already present.
+
+Targeted `optimize-model` and `compare-models` validation retains the schema-v15
+cold `kv-cache-fill` contract. That request starts from an erased slot, uses the
+explicit target and normal configured output length, and can run the nested
+8-token `resident_context_response` probe. The nested probe remains advisory;
+its eval throughput is not a ranking metric or a sustained-generation claim.
+
+Every streaming request uses `timings_per_token`, `return_progress`,
+deterministic sampling, and continuous server-sent event (SSE) draining.
+Server-reported timings remain the official throughput source; client callback
+time is not substituted for model time. If llama-server cannot erase a slot
+where the active protocol requires a cold start, calibr rejects the affected
+measurement.
 
 ## Model metrics
 
@@ -414,9 +473,14 @@ These values use llama-server's internal clock.
 
 ### `prompt_n`
 
-Prompt tokens llama-server reports processing in the cold measured request.
-For `kv-cache-fill`, this is the observed KV cache fill depth and the
-fail-closed coverage signal:
+Prompt tokens llama-server reports processing in the measured request. For a
+schema-v16 capacity control, it must equal the exact 2,048-token raw prompt.
+For a resident-context checkpoint, it describes prompt tokens processed for
+that segment rather than the full resident depth; the same value is stored in
+`workload_observed_tokens`.
+
+For a cold target `kv-cache-fill`, `prompt_n` remains the observed KV cache
+fill depth and the fail-closed coverage signal:
 
 ```text
 observed depth is sufficient when prompt_n >= minimumObservedTokens
@@ -428,27 +492,31 @@ missing server `prompt_n`.
 
 ### `prompt_ms`
 
-Cold prompt-processing duration reported by llama-server:
+Prompt-processing duration reported by llama-server:
 
 ```text
 prompt_ms = timings.prompt_ms
 ```
 
-This is model work, not HTTP overhead. It measures how long it took to establish
-the requested context in the KV cache from an empty slot. Larger prompts and KV
-pressure can make it grow substantially. `server_prefill_ms` remains readable
-for historical rows, but the schema-v15 workload and Best-balanced preparation
-axis use `prompt_ms` without a legacy fallback.
+This is model work, not HTTP overhead. For a capacity control or cold target it
+measures construction from an empty slot. For a resident-context checkpoint it
+measures only the newly processed segment after cache reuse.
+`workload_cumulative_prompt_ms` sums those resident segment durations through
+the current checkpoint. `server_prefill_ms` remains readable for historical
+rows, but the schema-v15 target and Best-balanced preparation axis use
+`prompt_ms` without a legacy fallback.
 
 ### `prompt_tps`
 
-Cold prompt-processing throughput:
+Prompt-processing throughput:
 
 ```text
 prompt_tps = prompt_n / (prompt_ms / 1000)
 ```
 
-Higher is better. It measures KV cache fill, not output generation.
+Higher is better. A capacity-control value describes the fixed cold control.
+A resident-context value describes the current incremental segment. It
+measures KV cache construction, not output generation.
 
 ### `server_ttft_ms`
 
@@ -468,13 +536,15 @@ the preceding request's timing state to those frames.
 
 ### `eval_n`
 
-Output tokens reported by llama-server for the cold measured request:
+Output tokens reported by llama-server for the measured request:
 
 ```text
 eval_n = timings.predicted_n
 ```
 
-This count includes reasoning tokens when the model emits them.
+This count includes reasoning tokens when the model emits them. Capacity
+controls require exactly 128. Resident-context checkpoints must match their
+recorded `workload_eval_target_tokens`.
 
 ### `eval_ms`
 
@@ -484,7 +554,7 @@ Server time spent generating those output tokens:
 eval_ms = timings.predicted_ms
 ```
 
-It excludes the preceding cold `prompt_ms`.
+It excludes the preceding `prompt_ms`.
 
 ### `eval_tps`
 
@@ -494,8 +564,10 @@ Official sustained decode throughput from the measured streaming request:
 eval_tps = eval_n / (eval_ms / 1000)
 ```
 
-This is the primary generation-speed metric used by winner policies. It comes
-from the normal-length cold request, not the 8-token resident-context probe.
+This is the primary generation-speed metric used by winner policies. The
+schema-v16 capacity control uses 128 output tokens; progressive checkpoints
+record their requested decode budget. The separate nested 8-token
+resident-context probe remains advisory.
 
 ### `tpot_ms`
 
@@ -663,44 +735,71 @@ measurement evidence and is not an independent launcher. A baseline candidate
 becomes policy-eligible only when every required linked target workload is
 present and successful across the complete run-config surface.
 
-Diagnostic curves are attached to the largest valid context config for the
-model. The default ladder combines:
+Schema-v16 diagnostic rows use two explicit `workload_mode` values:
 
 ```text
-micro level    = 2048 tokens
-context levels = 25%, 50%, 75%, and 90% of selected context
+capacity-control = fixed cold control for one configured context
+resident-context = progressive checkpoint at the selected edge
 ```
 
-Targets are rounded to token counts, bounded by the context reserve and
-generated-token budget, and deduplicated. A target is valid only while:
+Capacity controls use direct raw token arrays. They do not use a chat template
+or approximate token construction, so:
+
+```text
+workload_target_tokens = 2048
+workload_prompt_tokens = 2048
+workload_target_error_tokens = 0
+workload_eval_target_tokens = 128
+workload_start_tokens = 0
+```
+
+`configured_context_tokens` records the server capacity being tested.
+`capacity_sweep_id` groups controls that share exact model, variant,
+placement, and KV profile. `capacity_relation` records
+`within-observed-budget`, `beyond-observed-budget`, `unknown`, or `failed`.
+After measurement,
+`capacity_selection_kind` is one of `lower-control`, `selected-edge`,
+`first-beyond-budget`, or `not-selected`.
+`capacity_selected_source_id` links every classified control and progressive
+checkpoint to the selected edge row. Progressive checkpoints record
+`capacity_relation = within-observed-budget`.
+
+Resident checkpoints use one shared raw-token master prefix. Their fields are:
+
+```text
+workload_start_tokens          = previous requested checkpoint depth
+workload_reused_tokens         = timings.cache_n
+workload_observed_tokens       = timings.prompt_n
+workload_cumulative_prompt_ms  =
+  sum(prompt_ms from the first resident checkpoint through this checkpoint)
+```
+
+`workload_reused_tokens` is observed cache reuse, not assumed reuse from the
+planned start depth. `workload_observed_tokens` is work processed in the
+current request, not total resident depth. When any source timing is missing,
+the dependent field is `null`; calibr does not reconstruct it from target
+tokens.
+
+The initial absolute checkpoint list is 2,048, 32,768, 65,536, 131,072, and
+262,144 tokens. calibr retains configured values within:
 
 ```text
 workload_target_tokens
-  <= context size - context reserve - generated tokens
+  <= configured context - context reserve - generated tokens
 ```
 
-For every level calibr builds deterministic text, applies llama-server's chat
-template, and uses the same server's `/tokenize` endpoint until the formatted
-prompt is near the target. The slot is erased immediately before the measured
-stream, so the server must construct the KV cache cold. The request then
-generates the normal configured output length.
+It deduplicates the list and includes the largest valid target. The first
+checkpoint starts cold. Later checkpoints extend the same resident prefix and
+therefore report incremental prompt cost. They are not cold-fill estimates at
+their absolute depths.
 
-```text
-workload_target_error_tokens =
-  workload_prompt_tokens - workload_target_tokens
-```
-
-`workload_prompt_tokens` and `workload_target_error_tokens` describe client-side
-construction. The row is confirmed only by server `prompt_n`. Missing
-`prompt_n`, a failed request, or `prompt_n` below the target contract's
-`minimumObservedTokens` cannot satisfy required coverage. `prompt_ms` is the
-exact preparation-time axis used by Best-balanced for schema-v15 rows.
-
-After a successful cold request, calibr runs the nested
-`resident_context_response` probe before erasing the slot for the next level.
-This probe observes the response latency of a follow-up against resident
-context; it does not turn the cold row into a cache-reuse workload and never
-becomes a second eligibility requirement.
+A schema-v15-style cold target without `workload_mode` still uses deterministic
+chat-templated text. `workload_prompt_tokens` and
+`workload_target_error_tokens` describe that client-side construction. The row
+is confirmed only by server `prompt_n`; missing or insufficient observed depth
+cannot satisfy required target coverage. Its optional nested
+`resident_context_response` remains separate from the schema-v16 progressive
+curve.
 
 `optimize-model` accepts one exact model path/variant and one explicit
 `kv-cache-fill` target. It measures the complete baseline allocation curve
@@ -710,9 +809,9 @@ and target use the same context, placement, and runtime settings. The complete
 baseline surface is executed fresh with full telemetry and without adaptive
 run-config pruning.
 
-Legacy workload kinds `prefill` and `kv-fill` remain readable only for
+Historical workload kinds `prefill` and `kv-fill` remain readable only for
 historical result files. They used different request/cache states. calibr does
-not convert them to `kv-cache-fill`, use them for schema-v15 required coverage,
+not convert them to `kv-cache-fill`, use them for current required coverage,
 or place them in a comparable ranking slice.
 
 ### Adaptive speed-sweep fields
@@ -751,9 +850,43 @@ They are provenance, not ranking metrics.
 | `effective_parallel_slots`, `effective_n_parallel` | `n_slots` / `n_parallel` log lines | Explains vanilla/default runs that auto-parallelize differently from calibr's measured profile. |
 | `flash_attention_state` | Flash Attention scheduler log line, when present | Explains cache profiles that are syntactically accepted but fail because the backend disables Flash Attention. |
 
+### Declared CUDA buffer provenance
+
+Schema v16 parses per-device pre-load free memory and declared buffer sizes
+from llama-server stderr:
+
+```text
+device_demand_mib =
+  model_buffer_mib
+  + kv_buffer_mib
+  + compute_buffer_mib
+  + optional_rs_buffer_mib
+
+cuda_buffer_demand_mib =
+  sum(device_demand_mib across participating CUDA devices)
+
+cuda_buffer_headroom_mib =
+  min(device_free_mib - device_demand_mib)
+```
+
+A participating device is complete only when llama-server emits its pre-load
+free-memory line and its model, KV, and compute buffer lines. The
+recurrent-state (RS) buffer is included when llama-server emits it and is
+otherwise zero. If any participating device is incomplete, both aggregate
+fields are `null`.
+
+`cuda_buffer_headroom_mib` is signed. Schema-v16 capacity edge selection uses
+the exact boundary `>= 0` for the experimental diagnostic protocol. It does not
+use `shared_peak_mib`, `measurement_confidence`, percentages, or interpolated
+capacity. Outside that protocol, declared CUDA-buffer headroom is provenance
+and does not autonomously change winner eligibility or launcher selection.
+
 ### Conditional KV-rescue provenance
 
-`conditional_kind = kv_rescue` identifies a conditional capacity probe;
+`conditional_kind = kv_rescue` identifies a conditional capacity probe.
+F16/F16 is the primary control in every scope. `q8_0/q8_0` may appear only as
+the linked same-config capacity fallback, except in `exhaustive`, where it is a
+separate additional profile and never substitutes for the F16 row.
 `conditional_source_id` points to exactly one primary baseline `id` across the
 policy input. Either that primary baseline or its identity-matched required
 target row must carry direct `load_oom` or `cuda_kv_cache_oom` evidence. Rescue
@@ -1004,7 +1137,7 @@ the confidence label.
 
 KV-pressure values likewise remain evidence. `ram-pressure`,
 `paging-correlated`, and `expected-oom` do not autonomously veto or demote a
-successful candidate in V1. `allocation-failed` describes a failed measurement,
+successful candidate. `allocation-failed` describes a failed measurement,
 which cannot satisfy a required successful workload.
 
 ### `context_growth_mib_per_1k`
@@ -1079,7 +1212,7 @@ values remain readable for older result files. `context_growth_confidence` is
 profile supplied the slope. The next-step cost, headroom, risk, and reason
 fields carry the corresponding prediction provenance. Schema-v15 cold
 `kv-cache-fill` rows do not enter the historical cliff-degradation derivation
-and are not reinterpreted as legacy KV-fill evidence.
+and are not reinterpreted as historical `kv-fill` evidence.
 
 ### `mmap_mode`
 
@@ -1352,6 +1485,30 @@ With an even number of samples calibr uses the lower middle value. This keeps a
 single optimistic spike from winning. Risk metrics such as peak power,
 temperature, RAM growth, and disk throughput use the maximum.
 
+Schema-v16 declared CUDA-buffer fields and resident checkpoint fields use the
+same lower-middle median:
+
+```text
+cuda_buffer_demand_mib
+cuda_buffer_headroom_mib
+workload_start_tokens
+workload_reused_tokens
+workload_observed_tokens
+workload_cumulative_prompt_ms
+```
+
+Capacity-control edge evidence is stricter than ordinary aggregation. Every
+successful repetition must independently report `prompt_n = 2048`,
+`eval_n = 128`, `workload_reused_tokens = 0`, and finite declared CUDA-buffer
+headroom. If any repetition violates one of those requirements, the affected
+aggregate field is `null`; a lower-middle median cannot hide a mixed-invalid
+gate or make it eligible for phase-two edge selection.
+
+Item-level provenance such as `workload_mode`,
+`workload_eval_target_tokens`, `configured_context_tokens`,
+`capacity_sweep_id`, `capacity_selected_source_id`, `capacity_relation`, and
+`capacity_selection_kind` is copied unchanged into the aggregate row.
+
 Each repetition retains its own `resident_context_response`. The aggregate
 object takes numeric medians from successful resident probes only. It keeps
 `output_tokens = 8`; when no resident probe succeeds, its numeric fields are
@@ -1421,13 +1578,14 @@ The current target remains failed and deeper targets are not attempted; it is
 not downgraded to the baseline-only `skip_config_continue` action. Historical
 cached-prefix rows retain the legacy `kv_fill` phase label.
 
-Canonical retries reuse the retained llama-server process. If that process
-exits after the repetition has already entered the ladder, retrying on a newly
-loaded process would mix lifecycle provenance. The current failure therefore
-becomes `action = skip_larger_targets`, `retryable = false`, and
-`retry_exhausted = false`; the evidence states that the retained lifecycle was
-lost. Before any successful level exists, the first level may instead restart
-the process and use the normal retry budget.
+Canonical retries reuse the retained llama-server process only when the
+measured request is cold/erased. A resident-context checkpoint after the first
+does not retry even while that process remains alive, because the failed
+request may have mutated the retained slot. If the process exits after the
+repetition has already entered the ladder, retrying on a newly loaded process
+would also mix lifecycle provenance. The current failure therefore becomes
+`action = skip_larger_targets`; before any successful level exists, the first
+level may instead restart the process and use the normal retry budget.
 
 `native_telemetry_unavailable` uses phase `telemetry`, action
 `abort_benchmark`, and `retryable = false`. It means the mandatory packaged
@@ -1440,6 +1598,15 @@ workload construction.
 
 ## Compatibility
 
+Metric schema version 16 adds the experimental `capacity-control` and
+`resident-context` workload modes. A schema-v16 diagnostic row is comparable
+only when its `capacity_sweep_id`, workload mode, configured context, target,
+decode envelope, model/variant, placement, and KV profile match the intended
+slice. `capacity_relation` and `capacity_selection_kind` preserve classification
+and selection provenance. Capacity controls and resident checkpoints are not
+interchangeable: the former measure a fixed cold request under configured
+capacity, while the latter measure incremental work along one retained prefix.
+
 Metric schema version 15 defines cold `kv-cache-fill` rows, normalized
 `prompt_n`/`prompt_ms`/`prompt_tps` and `eval_n`/`eval_ms`/`eval_tps`, and the
 nested `resident_context_response` advisory object. It deliberately does not
@@ -1447,8 +1614,8 @@ convert the former workload pair:
 
 | Legacy value or field | Compatibility meaning |
 |---|---|
-| `workload_kind = prefill` | Historical cold long-prompt workload; not schema-v15 target evidence |
-| `workload_kind = kv-fill` | Historical prepared-prefix/cache-reuse workload; not schema-v15 target evidence |
+| `workload_kind = prefill` | Historical cold long-prompt workload; not current target evidence |
+| `workload_kind = kv-fill` | Historical prepared-prefix/cache-reuse workload; not current target evidence |
 | `prefill_target_tokens`, `kv_fill_target_tokens` | Historical per-kind targets; never inferred as `workload_target_tokens` |
 | `kv_fill_ms`, `kv_fill_cached_tokens` | Historical preparation/reuse fields; not aliases for cold `prompt_ms` or `resident_context_response` |
 | `server_prefill_ms` | Historical prompt-duration field; readable, but no fallback for the schema-v15 Best-balanced preparation axis |

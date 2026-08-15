@@ -26,6 +26,55 @@ test("measures context growth from dedicated plus shared memory pressure", () =>
   assert.equal(policy.next_context_step_risk, "ok");
 });
 
+test("capacity controls measure configured-context growth despite their fixed 2K workload", () => {
+  const rows = [
+    {
+      id: "control-32k",
+      model: "Q",
+      variant: "9B",
+      sweep: "context",
+      workload_kind: "kv-cache-fill",
+      workload_mode: "capacity-control",
+      workload_target_tokens: 2048,
+      configured_context_tokens: 32768,
+      ok: true,
+      vram_peak_mib: 6000,
+      shared_peak_mib: 0,
+    },
+    {
+      id: "control-65k",
+      model: "Q",
+      variant: "9B",
+      sweep: "context",
+      workload_kind: "kv-cache-fill",
+      workload_mode: "capacity-control",
+      workload_target_tokens: 2048,
+      configured_context_tokens: 65536,
+      ok: true,
+      vram_peak_mib: 6500,
+      shared_peak_mib: 0,
+    },
+    {
+      id: "control-131k",
+      model: "Q",
+      variant: "9B",
+      sweep: "context",
+      workload_kind: "kv-cache-fill",
+      workload_mode: "capacity-control",
+      workload_target_tokens: 2048,
+      configured_context_tokens: 131072,
+      ok: true,
+      vram_peak_mib: 7500,
+      shared_peak_mib: 0,
+    },
+  ];
+
+  const policy = deriveMemoryPolicies(rows, 8192).get("control-65k");
+  assert.equal(policy.context_growth_confidence, "measured");
+  assert.ok(policy.context_growth_mib_per_1k > 15);
+  assert.ok(policy.context_growth_mib_per_1k < 16);
+});
+
 test("does not predict next context risk without comparable sweep data", () => {
   const rows = [
     { id: "one", model: "Q", variant: "9B", sweep: "context", workload_kind: "baseline", ok: true, extra_args: "--ctx-size 32768", vram_peak_mib: 6200, shared_peak_mib: 100 },

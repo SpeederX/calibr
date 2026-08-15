@@ -42,10 +42,6 @@ export interface MoeDiagnosticOutput {
   ids: string[];
 }
 
-/** Backward-compatible names for callers that still import the old seam. */
-export type LegacyMoeDiagnosticInput = MoeDiagnosticInput;
-export type LegacyMoeDiagnosticOutput = MoeDiagnosticOutput;
-
 function finite(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
@@ -174,6 +170,3 @@ export function appendMoeWorkloadDiagnostics(input: MoeDiagnosticInput): MoeDiag
   }
   return { plan: [...input.plan, ...appended], appended, ids: appended.map((row) => row.id) };
 }
-
-/** @deprecated compatibility alias for the former highest-eval selector. */
-export const appendLegacyMoeWorkloadDiagnostics = appendMoeWorkloadDiagnostics;

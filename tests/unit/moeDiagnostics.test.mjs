@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendMoeWorkloadDiagnostics, appendLegacyMoeWorkloadDiagnostics } from "../../dist/engine/bench/moeDiagnostics.js";
+import { appendMoeWorkloadDiagnostics } from "../../dist/engine/bench/moeDiagnostics.js";
 
 const config = {
   wddm_detection: { shared_delta_confirm_mib: 500 },
@@ -85,5 +85,5 @@ test("missing shared is never safe, and controls, baseline-only, and optimize-mo
   assert.ok(exploratory.ids.length > 0);
   assert.ok(exploratory.appended.every((row) => row.target_selection_kind === "limited-fastest"));
   assert.deepEqual(appendMoeWorkloadDiagnostics({ plan: [candidate], results: [{ id: candidate.id, ok: true, eval_tps: 11, shared_peak_mib: 0 }], config, workloadSweep: "baseline" }).ids, []);
-  assert.deepEqual(appendLegacyMoeWorkloadDiagnostics({ plan: [candidate], results: [{ id: candidate.id, ok: true, eval_tps: 11, shared_peak_mib: 0 }], config, workloadSweep: "kv-cache-fill", benchmarkScope: "optimize-model" }).ids, []);
+  assert.deepEqual(appendMoeWorkloadDiagnostics({ plan: [candidate], results: [{ id: candidate.id, ok: true, eval_tps: 11, shared_peak_mib: 0 }], config, workloadSweep: "kv-cache-fill", benchmarkScope: "optimize-model" }).ids, []);
 });

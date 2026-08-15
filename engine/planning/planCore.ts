@@ -61,6 +61,7 @@ export interface PlanConfig {
     workload_sweeps?: {
       kv_cache_fill_micro_tokens?: number[] | null;
       kv_cache_fill_ratios?: number[] | null;
+      resident_context_checkpoints_tokens?: number[] | null;
       context_reserve_tokens?: number | null;
     } | null;
   };
@@ -211,6 +212,7 @@ export interface PlanItem {
   gguf_active_parameter_count: number | null | undefined;
   gguf_active_parameter_count_source: "gguf-gemma4-moe-v1" | null | undefined;
   workload_kind: "baseline" | "kv-cache-fill" | "prefill" | "kv-fill";
+  workload_mode?: "capacity-control" | "resident-context" | null;
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
   row_role: RowRole;
   fair_control_target_id?: string | null;
@@ -219,6 +221,15 @@ export interface PlanItem {
   conditional_kind?: "kv_rescue" | null;
   conditional_source_id?: string | null;
   workload_target_tokens?: number;
+  workload_eval_target_tokens?: number | null;
+  workload_start_tokens?: number | null;
+  configured_context_tokens?: number | null;
+  capacity_sweep_id?: string | null;
+  capacity_selected_source_id?: string | null;
+  capacity_relation?: "within-observed-budget" | "beyond-observed-budget" | "unknown" | "failed" | null;
+  capacity_selection_kind?: "lower-control" | "selected-edge" | "first-beyond-budget" | "not-selected" | null;
+  diagnostic_source_id?: string | null;
+  dynamic_plan_reason?: string | null;
   /** Legacy result/plan fields retained for read compatibility only. */
   prefill_target_tokens?: number;
   kv_fill_target_tokens?: number;
@@ -343,7 +354,7 @@ export function contextCandidateKv(candidate: {
   kv_k?: string;
   kv_v?: string;
 }): { k: string; v: string; label: string } {
-  const fallback = candidate.kv ?? "q8_0";
+  const fallback = candidate.kv ?? "f16";
   const k = candidate.kv_k ?? fallback;
   const v = candidate.kv_v ?? fallback;
   return { k, v, label: k === v ? `kv=${k}` : `kvk=${k}_kvv=${v}` };
@@ -396,12 +407,13 @@ function strategyContextCandidates(
   globalCtxCap: number,
   fallbackCtx = 16384,
 ): ContextCandidate[] {
-  const source = ctxOverride ? ctxCandidates : [{ ctx: fallbackCtx, kv: "q8_0" }];
+  const source = ctxOverride ? ctxCandidates : [{ ctx: fallbackCtx, kv: "f16" }];
   return source.filter((candidate) => testCtxAllowedForModel(candidate.ctx, globalCtxCap, perModelCap));
 }
 
 export interface PlanWorkload {
   kind?: "baseline" | "kv-cache-fill";
+  mode?: "capacity-control" | "resident-context";
   targetTokens?: number;
 }
 
@@ -411,14 +423,73 @@ function planWorkloadTargetTokens(workload: PlanWorkload): number {
 
 export function planWorkloadIdentity(workload: PlanWorkload = {}): string {
   const kind = workload.kind ?? "baseline";
-  if (kind !== "baseline") return `kvcachefill=${planWorkloadTargetTokens(workload)}`;
+  if (kind !== "baseline") {
+    const mode = workload.mode ? `${workload.mode}=` : "";
+    return `kvcachefill=${mode}${planWorkloadTargetTokens(workload)}`;
+  }
   return "";
 }
 
 export function planWorkloadId(workload: PlanWorkload = {}): string {
   const kind = workload.kind ?? "baseline";
-  if (kind !== "baseline") return `kv-cache-fill:${planWorkloadTargetTokens(workload)}`;
+  if (kind !== "baseline") {
+    const mode = workload.mode ? `${workload.mode}:` : "";
+    return `kv-cache-fill:${mode}${planWorkloadTargetTokens(workload)}`;
+  }
   return "baseline";
+}
+
+export function capacityControlTargetTokens(): number {
+  return 2048;
+}
+
+export function maxWorkloadTargetTokens(
+  contextSize: number,
+  cfg: PlanConfig,
+): number {
+  const reserve = asInt(
+    cfg.planning?.workload_sweeps?.context_reserve_tokens,
+    512,
+  );
+  const nPredict = asInt(cfg.bench?.n_predict, 128);
+  return Math.max(0, contextSize - reserve - nPredict);
+}
+
+export function maxCapacityProtocolTargetTokens(
+  contextSize: number,
+  cfg: PlanConfig,
+): number {
+  const reserve = asInt(
+    cfg.planning?.workload_sweeps?.context_reserve_tokens,
+    512,
+  );
+  return Math.max(0, contextSize - reserve - 128);
+}
+
+export function residentContextProfilesForContext(
+  contextSize: number,
+  cfg: PlanConfig,
+): PlanWorkload[] {
+  const maxTarget = maxCapacityProtocolTargetTokens(contextSize, cfg);
+  if (maxTarget <= 0) return [];
+  const configured =
+    cfg.planning?.workload_sweeps?.resident_context_checkpoints_tokens
+    ?? [2048, 32768, 65536, 131072, 262144];
+  const targets = new Set<number>();
+  for (const value of configured) {
+    const target = asInt(value);
+    if (target > 0 && target <= maxTarget) targets.add(target);
+  }
+  // Always finish at the largest honest target that fits the configured
+  // server context, reserve, and generated-token budget.
+  targets.add(maxTarget);
+  return [...targets]
+    .sort((left, right) => left - right)
+    .map((targetTokens) => ({
+      kind: "kv-cache-fill" as const,
+      mode: "resident-context" as const,
+      targetTokens,
+    }));
 }
 
 export function workloadProfilesForContext(
@@ -428,9 +499,7 @@ export function workloadProfilesForContext(
 ): PlanWorkload[] {
   if (mode === "baseline") return [];
   const settings = cfg.planning?.workload_sweeps;
-  const reserve = asInt(settings?.context_reserve_tokens, 512);
-  const nPredict = asInt(cfg.bench?.n_predict, 128);
-  const maxTarget = Math.max(0, contextSize - reserve - nPredict);
+  const maxTarget = maxWorkloadTargetTokens(contextSize, cfg);
   const out: PlanWorkload[] = [];
   const seen = new Set<number>();
   const add = (value: unknown): void => {
@@ -479,7 +548,11 @@ export function newPlanItem(
   const workloadKind = requestedWorkloadKind;
   const canonicalWorkload: PlanWorkload = workloadKind === "baseline"
     ? {}
-    : { kind: workloadKind, targetTokens: workloadTargetTokens };
+    : {
+        kind: workloadKind,
+        ...(workload.mode ? { mode: workload.mode } : {}),
+        targetTokens: workloadTargetTokens,
+      };
   const workloadIdentity = planWorkloadIdentity(canonicalWorkload);
   const identityLabel = workloadIdentity ? `${label}_${workloadIdentity}` : label;
   const sanitizedRunConfigLabel = label.replace(/[^\w]/g, "_").slice(0, 80);
@@ -505,9 +578,17 @@ export function newPlanItem(
     gguf_active_parameter_count: meta.gguf_active_parameter_count,
     gguf_active_parameter_count_source: meta.gguf_active_parameter_count_source,
     workload_kind: workloadKind,
+    workload_mode: canonicalWorkload.mode ?? null,
     control_kind: controlKind,
     row_role: inferRowRole({ control_kind: controlKind, workload_kind: workloadKind }),
     workload_target_tokens: workloadTargetTokens,
+    workload_eval_target_tokens: null,
+    workload_start_tokens: null,
+    configured_context_tokens: null,
+    capacity_sweep_id: null,
+    capacity_selected_source_id: null,
+    capacity_relation: null,
+    capacity_selection_kind: null,
     label: `${meta.model} ${meta.variant} @ ${identityLabel}`,
     extra_args: extraArgs,
     mmap_mode: mmapPolicy?.mode ?? (hasFlag(extraArgs, "--no-mmap") ? "mmap-disabled" : "mmap-default"),
@@ -538,8 +619,8 @@ function validateCompareTarget(target: CompareModelsPlanTarget | null | undefine
     || !Number.isSafeInteger(target.parallelism) || target.parallelism <= 0) {
     throw new Error("compare-models context and parallelism must be positive integers");
   }
-  if (target.primaryKvProfile !== "f16" && target.primaryKvProfile !== "q8_0") {
-    throw new Error("compare-models primary KV profile must be f16 or q8_0");
+  if (target.primaryKvProfile !== "f16") {
+    throw new Error("compare-models primary KV profile must be f16");
   }
   if (![target.contextProvenance, target.parallelismProvenance, target.primaryKvProfileProvenance]
     .every((value) => value.trim().length > 0)) {
@@ -577,8 +658,8 @@ function validateOptimizeTarget(
   if (target.workloadKind !== "kv-cache-fill") {
     throw new Error("optimize-model workload kind must be kv-cache-fill");
   }
-  if (target.primaryKvProfile !== "f16" && target.primaryKvProfile !== "q8_0") {
-    throw new Error("optimize-model primary KV profile must be f16 or q8_0");
+  if (target.primaryKvProfile !== "f16") {
+    throw new Error("optimize-model primary KV profile must be f16");
   }
   const provenances = [
     target.contextProvenance,
@@ -663,11 +744,15 @@ function matchedVanillaBaselines(
 
 function applyCompareTarget(item: PlanItem, target: CompareModelsPlanTarget): void {
   if (item.row_role !== "candidate") return;
+  const profileMatch = /--cache-type-k\s+(\S+)\s+--cache-type-v\s+(\S+)/.exec(item.extra_args);
+  const placementKvProfile = profileMatch && profileMatch[1] === profileMatch[2]
+    ? profileMatch[1]
+    : target.primaryKvProfile;
   const identityArgs = [
     `--ctx-size ${target.contextTokens}`,
     `--parallel ${target.parallelism}`,
-    `--cache-type-k ${target.primaryKvProfile}`,
-    `--cache-type-v ${target.primaryKvProfile}`,
+    `--cache-type-k ${placementKvProfile}`,
+    `--cache-type-v ${placementKvProfile}`,
   ].join(" ");
   item.extra_args = `${item.extra_args} ${identityArgs}`.trim();
   item.benchmark_scope = "compare-models";
@@ -677,7 +762,7 @@ function applyCompareTarget(item: PlanItem, target: CompareModelsPlanTarget): vo
   item.target_parallelism_provenance = target.parallelismProvenance;
   item.target_primary_kv_profile = target.primaryKvProfile;
   item.target_primary_kv_profile_provenance = target.primaryKvProfileProvenance;
-  item.placement_kv_profile = target.primaryKvProfile;
+  item.placement_kv_profile = placementKvProfile;
 }
 
 export function invokePlan(
@@ -689,8 +774,18 @@ export function invokePlan(
 ): PlanItem[] {
   const optimizeMode = opts.benchmarkScope === "optimize-model";
   const compareMode = opts.benchmarkScope === "compare-models";
+  const contextCapacityProtocol =
+    opts.workloadSweep === "kv-cache-fill"
+    && (
+      opts.benchmarkScope === "load-curves"
+      || opts.benchmarkScope === "exhaustive"
+    );
   const optimizeTarget = optimizeMode ? validateOptimizeTarget(opts.optimizeTarget, cfg) : null;
   const compareTarget = compareMode ? validateCompareTarget(opts.compareTarget) : null;
+  // F16/F16 is the control profile in every diagnostic scope. Exhaustive is
+  // the sole scope that measures q8_0 proactively; elsewhere it stays a
+  // capacity rescue linked to the matching F16 row.
+  const diagnosticKvProfiles = ["f16", "q8_0"] as const;
   const selectedCatalog = selectPlanCatalog(catalog, modelsCatalog, presets, opts);
   if (optimizeMode) {
     if (!opts.model && !opts.modelPath && !(opts.modelPaths?.length)) {
@@ -720,7 +815,7 @@ export function invokePlan(
       const kv = contextCandidateKv(candidate);
       kvByCtx[candidate.ctx] = { kv_k: kv.k, kv_v: kv.v };
     }
-    ctxCandidates = ctxOverride.map((ctx) => ({ ctx, ...(kvByCtx[ctx] ?? { kv: "q8_0" }) }));
+    ctxCandidates = ctxOverride.map((ctx) => ({ ctx, ...(kvByCtx[ctx] ?? { kv: "f16" }) }));
   }
   if (compareTarget) {
     ctxOverride = [compareTarget.contextTokens];
@@ -774,21 +869,27 @@ export function invokePlan(
       }
       const addPlacement = (spec: { args: string; label: string }): void => {
         const prefix = `--ctx-size ${optimizeTarget.contextTokens} --parallel ${optimizeTarget.parallelism} ${spec.args}`;
-        const targetIdentity = `--ctx-size ${optimizeTarget.contextTokens} --parallel ${optimizeTarget.parallelism} --cache-type-k ${optimizeTarget.primaryKvProfile} --cache-type-v ${optimizeTarget.primaryKvProfile}`;
-        const primaryArgs = `${prefix} --cache-type-k ${optimizeTarget.primaryKvProfile} --cache-type-v ${optimizeTarget.primaryKvProfile}${suffix} ${targetIdentity}`;
-        const primaryLabel = `ctx=${optimizeTarget.contextTokens}_${spec.label}_kv=${optimizeTarget.primaryKvProfile}`;
+        const primaryArgs = `${prefix} --cache-type-k f16 --cache-type-v f16${suffix}`;
+        const primaryLabel = `ctx=${optimizeTarget.contextTokens}_${spec.label}_kv=f16`;
         const primaryItems = optimizePlacementItems(
           meta, sweep, level, primaryArgs, primaryLabel, optimizeTarget,
-          optimizeTarget.primaryKvProfile, mmapPolicy,
+          "f16", mmapPolicy,
         );
         plan.push(...primaryItems);
+        const q8Args = `${prefix} --cache-type-k q8_0 --cache-type-v q8_0${suffix}`;
+        const q8Label = `ctx=${optimizeTarget.contextTokens}_${spec.label}_kv=q8_0_rescue`;
+        const q8Items = optimizePlacementItems(
+          meta, sweep, level, q8Args, q8Label, optimizeTarget,
+          "q8_0", mmapPolicy, primaryItems[0].id,
+        );
+        plan.push(...q8Items);
         const rescueEnabled = cfg.planning?.kv_rescue?.enabled !== false && opts.q4RescueSupported !== false;
         if (!rescueEnabled) return;
-        const rescueArgs = `${prefix} --cache-type-k q4_0 --cache-type-v q4_0${suffix} --ctx-size ${optimizeTarget.contextTokens} --parallel ${optimizeTarget.parallelism} --cache-type-k q4_0 --cache-type-v q4_0`;
+        const rescueArgs = `${prefix} --cache-type-k q4_0 --cache-type-v q4_0${suffix}`;
         const rescueLabel = `ctx=${optimizeTarget.contextTokens}_${spec.label}_kv=q4_0_rescue`;
         plan.push(...optimizePlacementItems(
           meta, sweep, level, rescueArgs, rescueLabel, optimizeTarget,
-          "q4_0", mmapPolicy, primaryItems[0].id,
+          "q4_0", mmapPolicy, q8Items[0].id,
         ));
       };
       for (const spec of placementSpecs) addPlacement(spec);
@@ -811,7 +912,7 @@ export function invokePlan(
         && !modelCandidates.some((candidate) => candidate.ctx === perModelCap)) {
         const next = ctxCandidates.find((candidate) => candidate.ctx > perModelCap);
         const fallback = ctxCandidates.at(-1);
-        const inherited = contextCandidateKv(next ?? fallback ?? { kv: "q8_0" });
+        const inherited = contextCandidateKv(next ?? fallback ?? { kv: "f16" });
         modelCandidates = [...ctxCandidates, {
           ctx: perModelCap,
           kv_k: inherited.k,
@@ -822,12 +923,63 @@ export function invokePlan(
       const validCandidates = modelCandidates.filter((candidate) =>
         testCtxAllowedForModel(candidate.ctx, candidate.fromModelMax ? absoluteCtxCap : globalCtxCap, perModelCap));
       let anchorPrimaryId = "";
+      const capacityGateTokens = capacityControlTargetTokens();
+      // This is a fixed cross-capacity control, independent of the ordinary
+      // benchmark decode length configured for other workflows.
+      const capacityEvalTokens = 128;
       for (const candidate of validCandidates) {
-        const kv = contextCandidateKv(candidate);
-        const label = `ctx=${candidate.ctx}_${kv.label}`;
-        const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
-        const primary = newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy);
-        plan.push(primary);
+        const primaryByKv = new Map<string, PlanItem>();
+        for (const profile of diagnosticKvProfiles) {
+          const kv = contextCandidateKv({ kv: profile });
+          const label = `ctx=${candidate.ctx}_${kv.label}`;
+          const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
+          const gateFits =
+            maxCapacityProtocolTargetTokens(candidate.ctx, cfg)
+              >= capacityGateTokens;
+          const workload: PlanWorkload =
+            contextCapacityProtocol && gateFits
+              ? {
+                  kind: "kv-cache-fill",
+                  mode: "capacity-control",
+                  targetTokens: capacityGateTokens,
+                }
+              : {};
+          const item = newPlanItem(
+            meta,
+            sweep,
+            level,
+            args,
+            label,
+            workload,
+            null,
+            mmapPolicy,
+          );
+          if (workload.mode === "capacity-control") {
+            // A capacity control replaces the old tiny baseline as the
+            // configuration-level speed observation. It is not target
+            // coverage, but remains the candidate row for placement and
+            // recommendation policy.
+            item.row_role = "candidate";
+            item.configured_context_tokens = candidate.ctx;
+            item.workload_eval_target_tokens = capacityEvalTokens;
+            item.workload_start_tokens = 0;
+            item.capacity_sweep_id = [
+              meta.path,
+              meta.variant,
+              "context",
+              "ngl=99",
+              `kv=${profile}`,
+            ].join("|");
+          }
+          const f16Primary = primaryByKv.get("f16");
+          if (profile === "q8_0" && f16Primary && opts.benchmarkScope !== "exhaustive") {
+            item.conditional_kind = "kv_rescue";
+            item.conditional_source_id = f16Primary.id;
+          }
+          primaryByKv.set(profile, item);
+          plan.push(item);
+        }
+        const primary = primaryByKv.get("f16")!;
         // validCandidates is ctx-ascending, so the last primary written is the
         // anchor candidate the matched baselines compare against.
         anchorPrimaryId = primary.id;
@@ -836,19 +988,52 @@ export function invokePlan(
         const rescueV = rescue?.kv_v ?? "q4_0";
         const rescueMinCtx = asInt(rescue?.min_context_tokens, 65536);
         if (!compareMode && rescue?.enabled !== false && candidate.ctx >= rescueMinCtx
-          && (kv.k !== rescueK || kv.v !== rescueV)) {
+          && (primary.placement_kv_profile !== rescueK || primary.placement_kv_profile !== rescueV)) {
           const rescueKv = contextCandidateKv({ kv_k: rescueK, kv_v: rescueV });
           const rescueLabel = `ctx=${candidate.ctx}_${rescueKv.label}_rescue`;
           const rescueArgs = `--ctx-size ${candidate.ctx} --gpu-layers 99 --cache-type-k ${rescueK} --cache-type-v ${rescueV}${suffix}`;
-          const rescueItem = newPlanItem(meta, sweep, level, rescueArgs, rescueLabel, {}, null, mmapPolicy);
+          const rescueGateFits =
+            maxCapacityProtocolTargetTokens(candidate.ctx, cfg)
+              >= capacityGateTokens;
+          const rescueWorkload: PlanWorkload =
+            contextCapacityProtocol && rescueGateFits
+              ? {
+                  kind: "kv-cache-fill",
+                  mode: "capacity-control",
+                  targetTokens: capacityGateTokens,
+                }
+              : {};
+          const rescueItem = newPlanItem(
+            meta,
+            sweep,
+            level,
+            rescueArgs,
+            rescueLabel,
+            rescueWorkload,
+            null,
+            mmapPolicy,
+          );
+          if (rescueWorkload.mode === "capacity-control") {
+            rescueItem.row_role = "candidate";
+            rescueItem.configured_context_tokens = candidate.ctx;
+            rescueItem.workload_eval_target_tokens = capacityEvalTokens;
+            rescueItem.workload_start_tokens = 0;
+            rescueItem.capacity_sweep_id = [
+              meta.path,
+              meta.variant,
+              "context",
+              "ngl=99",
+              `kv=${rescueK}/${rescueV}`,
+            ].join("|");
+          }
           rescueItem.conditional_kind = "kv_rescue";
-          rescueItem.conditional_source_id = primary.id;
+          rescueItem.conditional_source_id = primaryByKv.get("q8_0")?.id ?? primary.id;
           plan.push(rescueItem);
         }
       }
       const anchor = validCandidates.at(-1);
       if (anchor) {
-        const kv = contextCandidateKv(anchor);
+        const kv = contextCandidateKv({ kv: "f16" });
         for (const probe of matchedVanillaBaselines(
           meta,
           sweep,
@@ -858,36 +1043,61 @@ export function invokePlan(
         )) {
           plan.push(probe);
         }
-        const args = `--ctx-size ${anchor.ctx} --gpu-layers 99 --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
-        for (const workload of workloadProfilesForContext(anchor.ctx, cfg, opts.workloadSweep ?? "baseline")) {
-          const label = `ctx=${anchor.ctx}_${kv.label}`;
-          plan.push(newPlanItem(meta, sweep, level, args, label, workload, null, mmapPolicy));
+        for (const profile of contextCapacityProtocol ? [] : diagnosticKvProfiles) {
+          const profileKv = contextCandidateKv({ kv: profile });
+          const args = `--ctx-size ${anchor.ctx} --gpu-layers 99 --cache-type-k ${profileKv.k} --cache-type-v ${profileKv.v}${suffix}`;
+          for (const workload of workloadProfilesForContext(anchor.ctx, cfg, opts.workloadSweep ?? "baseline")) {
+            const label = `ctx=${anchor.ctx}_${profileKv.label}`;
+            const item = newPlanItem(meta, sweep, level, args, label, workload, null, mmapPolicy);
+            const f16Primary = plan.find((candidateItem) => candidateItem.id === anchorPrimaryId);
+            if (profile === "q8_0" && f16Primary && opts.benchmarkScope !== "exhaustive") {
+              item.conditional_kind = "kv_rescue";
+              item.conditional_source_id = f16Primary.id;
+            }
+            plan.push(item);
+          }
         }
       }
     } else if (sweep === "moe-cpu") {
       const strategyContexts = strategyContextCandidates(ctxCandidates, ctxOverride, perModelCap, globalCtxCap);
       const includeCtxInLabel = Boolean(ctxOverride) || strategyContexts.length > 1;
       for (const candidate of strategyContexts) {
-        const kv = contextCandidateKv(candidate);
         for (const n of (adaptive
           ? adaptivePlacementValues("moe-cpu", adaptive.calibration)
           : (cfg.planning?.moecpu_sweep ?? [28, 30, 32, 34, 36]))) {
-          const label = `${includeCtxInLabel ? `ctx=${candidate.ctx}_` : ""}ncpumoe_${n}`;
-          const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --n-cpu-moe ${n} --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
-          plan.push(newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy));
+          let f16Primary: PlanItem | null = null;
+          for (const profile of diagnosticKvProfiles) {
+            const label = `${includeCtxInLabel ? `ctx=${candidate.ctx}_` : ""}ncpumoe_${n}_kv=${profile}`;
+            const args = `--ctx-size ${candidate.ctx} --gpu-layers 99 --n-cpu-moe ${n} --cache-type-k ${profile} --cache-type-v ${profile}${suffix}`;
+            const item = newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy);
+            if (profile === "q8_0" && f16Primary && opts.benchmarkScope !== "exhaustive") {
+              item.conditional_kind = "kv_rescue";
+              item.conditional_source_id = f16Primary.id;
+            }
+            if (profile === "f16") f16Primary = item;
+            plan.push(item);
+          }
         }
       }
     } else {
       const strategyContexts = strategyContextCandidates(ctxCandidates, ctxOverride, perModelCap, globalCtxCap);
       const includeCtxInLabel = Boolean(ctxOverride) || strategyContexts.length > 1;
       for (const candidate of strategyContexts) {
-        const kv = contextCandidateKv(candidate);
         for (const n of (adaptive
           ? adaptivePlacementValues("offload", adaptive.calibration)
           : (cfg.planning?.offload_sweep ?? [20, 24, 28, 32, 36]))) {
-          const label = `${includeCtxInLabel ? `ctx=${candidate.ctx}_` : ""}ngl_${n}`;
-          const args = `--ctx-size ${candidate.ctx} --gpu-layers ${n} --cache-type-k ${kv.k} --cache-type-v ${kv.v}${suffix}`;
-          plan.push(newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy));
+          let f16Primary: PlanItem | null = null;
+          for (const profile of diagnosticKvProfiles) {
+            const label = `${includeCtxInLabel ? `ctx=${candidate.ctx}_` : ""}ngl_${n}_kv=${profile}`;
+            const args = `--ctx-size ${candidate.ctx} --gpu-layers ${n} --cache-type-k ${profile} --cache-type-v ${profile}${suffix}`;
+            const item = newPlanItem(meta, sweep, level, args, label, {}, null, mmapPolicy);
+            if (profile === "q8_0" && f16Primary && opts.benchmarkScope !== "exhaustive") {
+              item.conditional_kind = "kv_rescue";
+              item.conditional_source_id = f16Primary.id;
+            }
+            if (profile === "f16") f16Primary = item;
+            plan.push(item);
+          }
         }
       }
     }

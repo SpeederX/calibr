@@ -31,6 +31,7 @@ import {
   validateLlamaArgs,
   type LlamaCapabilities,
 } from "./llamaCompatibility.js";
+import type { RawTokenMasterRef } from "./rawTokenProtocol.js";
 
 export interface BenchCoordinatorPayload {
   item: BenchItem;
@@ -71,6 +72,12 @@ export interface BenchCoordinatorPayload {
   };
   /** The first ladder target may replace a failed process; later targets may not. */
   allowLifecycleRespawn?: boolean;
+  /** Internal raw-token cache shared by capacity/resident protocol rows. */
+  rawTokenMasterRef?: RawTokenMasterRef;
+  /** Largest literal token prefix needed by the owning protocol lifecycle. */
+  rawTokenMasterTarget?: number;
+  /** Internal override used by progressive resident-context checkpoints. */
+  eraseBeforeMeasured?: boolean;
 }
 
 export interface BenchCoordinatorOutput {
@@ -612,7 +619,11 @@ const HTTP_LATENCY_FIELDS = [
   "delivery_gap_max_ms",
 ] as const;
 
-function applyHttpResult(run: BenchRun, http: BenchRunnerOutput): void {
+function applyHttpResult(
+  run: BenchRun,
+  http: BenchRunnerOutput,
+  item?: BenchItem,
+): void {
   run.total_request_ms = http.total_request_ms;
   run.ttfr_ms = http.ttfr_ms;
   run.e2e_ttft_ms = http.e2e_ttft_ms;
@@ -626,6 +637,19 @@ function applyHttpResult(run: BenchRun, http: BenchRunnerOutput): void {
   run.latency_error = null;
   run.ok = http.ok;
   run.error = http.ok ? null : (http.error ?? "HTTP benchmark failed");
+
+  if (item?.workload_mode) {
+    run.workload_start_tokens =
+      finiteNumber(item.workload_start_tokens) ?? 0;
+    run.workload_reused_tokens =
+      finiteNumber(http.timings?.cache_n);
+    run.workload_observed_tokens =
+      finiteNumber(http.timings?.prompt_n);
+    run.workload_cumulative_prompt_ms =
+      finiteNumber(http.timings?.prompt_ms) === null
+        ? null
+        : round(http.timings?.prompt_ms as number, 2);
+  }
 
   if (!http.timings) return;
   run.prompt_n = http.timings.prompt_n ?? null;
@@ -1217,19 +1241,35 @@ async function runOne(
     });
     let http: Awaited<ReturnType<typeof runFromPayload>> | null = null;
     try {
+      const workloadMode = payload.item.workload_mode ?? null;
+      const capacityControl = workloadMode === "capacity-control";
+      const workloadTargetTokens = capacityControl
+        ? 2_048
+        : (payload.item.workload_target_tokens ?? 0);
+      const maxTokens = capacityControl
+        ? 128
+        : workloadMode === "resident-context"
+          ? 128
+          : (payload.cfg.bench?.n_predict ?? 128);
       http = await runHttp(
         {
           baseUrl,
           prompt: payload.cfg.bench?.prompt ?? "",
-          maxTokens: payload.cfg.bench?.n_predict ?? 128,
+          maxTokens,
           workloadKind: workloadKind(payload.item.workload_kind),
-          workloadTargetTokens: payload.item.workload_target_tokens ?? 0,
+          workloadMode,
+          workloadTargetTokens,
+          rawTokenMasterTarget:
+            payload.rawTokenMasterTarget ?? workloadTargetTokens,
+          rawTokenMasterRef: payload.rawTokenMasterRef,
           residentContextResponse:
-            payload.item.workload_kind === "kv-cache-fill",
+            !workloadMode
+            && payload.item.workload_kind === "kv-cache-fill",
           residentContextOutputTokens: 8,
           // Multimodal builds that cannot erase a slot are measured only on a
           // fresh, non-batched server lifecycle.
-          eraseBeforeMeasured: !payload.item.mmproj_path,
+          eraseBeforeMeasured:
+            payload.eraseBeforeMeasured ?? !payload.item.mmproj_path,
           // b9608 cannot erase slots for multimodal servers. Skip the otherwise
           // optional warmup there so the measured request still starts cold.
           warmup:
@@ -1269,7 +1309,7 @@ async function runOne(
       await inferencePollPromise;
     }
 
-    if (http) applyHttpResult(run, http);
+    if (http) applyHttpResult(run, http, payload.item);
   } else {
     run.error ??=
       spawnError !== null
@@ -1516,8 +1556,49 @@ export async function runBenchCoordinator(
       };
     }
     const count = Math.max(1, Math.trunc(payload.runs));
-    const maxAttempts = 3;
-    let effectivePayload = payload;
+    // A later resident-context checkpoint intentionally extends a live slot
+    // without erasing it. A transport failure may still have committed some or
+    // all of that prompt work server-side, so retrying the request on the same
+    // slot would measure only the residual work and corrupt the cumulative
+    // curve. Cold capacity controls and the erased first resident checkpoint
+    // remain safe to retry.
+    const maxAttempts =
+      payload.item.workload_mode === "resident-context"
+      && payload.eraseBeforeMeasured === false
+        ? 1
+        : 3;
+    const rawProtocol =
+      payload.item.workload_mode === "capacity-control"
+      || payload.item.workload_mode === "resident-context";
+    let effectivePayload: BenchCoordinatorPayload =
+      rawProtocol
+        ? {
+            ...payload,
+            item: {
+              ...payload.item,
+              workload_eval_target_tokens: 128,
+              ...(payload.item.workload_mode === "capacity-control"
+                ? {
+                    workload_target_tokens: 2_048,
+                    workload_start_tokens: 0,
+                  }
+                : {}),
+            },
+            rawTokenMasterRef:
+              payload.rawTokenMasterRef ?? { current: null },
+            rawTokenMasterTarget:
+              payload.item.workload_mode === "capacity-control"
+                ? 2_048
+                : Math.max(
+                    1,
+                    Math.trunc(
+                      payload.rawTokenMasterTarget
+                      ?? payload.item.workload_target_tokens
+                      ?? 0,
+                    ),
+                  ),
+          }
+        : payload;
     for (let i = 0; i < count; i++) {
       throwIfCoordinatorAborted(deps.abortSignal);
       if (count > 1) emit(payload.eventFile, `  run ${i + 1}/${count}`);
@@ -1696,6 +1777,18 @@ export async function runBenchCoordinatorBatch(
   const signature = llamaServerLaunchSignature(payloads[0]);
   const runConfigId = payloads[0].item.run_config_id;
   const requestedRuns = Math.max(1, Math.trunc(payloads[0].runs));
+  const residentProtocol = payloads.every(
+    (payload) => payload.item.workload_mode === "resident-context",
+  );
+  const hasExplicitProtocol = payloads.some(
+    (payload) => payload.item.workload_mode !== null
+      && payload.item.workload_mode !== undefined,
+  );
+  if (hasExplicitProtocol && !residentProtocol) {
+    throw new Error(
+      "shared lifecycle cannot mix resident-context rows with another workload mode",
+    );
+  }
   let previousTarget = 0;
   if (payloads.some((payload) =>
     payload.item.workload_kind !== "kv-cache-fill"
@@ -1719,6 +1812,13 @@ export async function runBenchCoordinatorBatch(
     }
     previousTarget = target;
   }
+  const rawTokenMasterRef: RawTokenMasterRef | undefined =
+    residentProtocol ? { current: null } : undefined;
+  const rawTokenMasterTarget = residentProtocol ? previousTarget : undefined;
+  const protocolItem = (item: BenchItem): BenchItem =>
+    residentProtocol
+      ? { ...item, workload_eval_target_tokens: 128 }
+      : item;
   const runs = requestedRuns;
   const outputs: Array<Partial<BenchCoordinatorOutput> & Pick<BenchCoordinatorOutput, "runs" | "attempts">> = payloads.map(() => ({ runs: [], attempts: [] }));
   const lifecycleBase = `kv-lifecycle-${Date.now().toString(36)}`;
@@ -1737,14 +1837,17 @@ export async function runBenchCoordinatorBatch(
         | NonNullable<BenchCoordinatorPayload["lifecycleBaseline"]>
         | undefined;
       let lifecycleModelReadySharedMib: number | null | undefined;
+      let cumulativePromptMs: number | null = 0;
       for (let index = 0; index < targetLimit; index++) {
         const source = payloads[index];
+        const sourceItem = protocolItem(source.item);
         const lifecycleId = `${lifecycleBase}-${repetition + 1}`;
         const warmup = index === 0
           ? source.cfg.bench?.warmup
           : false;
         const batchPayload: BenchCoordinatorPayload = {
           ...source,
+          item: sourceItem,
           runs: 1,
           retainServer: true,
           sharedServer: lifecycleServerRef.current,
@@ -1754,9 +1857,28 @@ export async function runBenchCoordinatorBatch(
           lifecycleModelReadySharedMib,
           lifecycleServerRef,
           allowLifecycleRespawn: index === 0,
+          ...(residentProtocol
+            ? {
+                rawTokenMasterRef,
+                rawTokenMasterTarget,
+                // The first checkpoint starts from an erased slot; every
+                // subsequent literal prefix extends the same resident cache.
+                eraseBeforeMeasured: index === 0,
+              }
+            : {}),
           cfg: { ...source.cfg, bench: { ...source.cfg.bench, warmup } },
         };
         const out = await runBenchCoordinator(batchPayload, deps);
+        if (residentProtocol && out.ok) {
+          for (const run of out.runs) {
+            const promptMs = finiteNumber(run.prompt_ms);
+            cumulativePromptMs =
+              cumulativePromptMs === null || promptMs === null
+                ? null
+                : round(cumulativePromptMs + promptMs, 2);
+            run.workload_cumulative_prompt_ms = cumulativePromptMs;
+          }
+        }
         outputs[index].runs.push(...out.runs);
         outputs[index].attempts?.push(...(out.attempts ?? out.runs));
         if (index === 0 && out.ok && out.runs[0]) {
@@ -1769,7 +1891,7 @@ export async function runBenchCoordinatorBatch(
           outputs[index].ok = false;
           outputs[index].error = out.error;
           outputs[index].failure = out.failure;
-          outputs[index].result = failureResult(source.item, source.cfg, out.attempts?.at(-1) ?? {
+          outputs[index].result = failureResult(sourceItem, source.cfg, out.attempts?.at(-1) ?? {
             run_index: repetition,
             ready: false,
             ok: false,
@@ -1791,12 +1913,13 @@ export async function runBenchCoordinatorBatch(
     outputs: outputs.map((out, index) => {
       if (out.ok === false) return out as BenchCoordinatorOutput;
       const source = payloads[index];
+      const sourceItem = protocolItem(source.item);
       if (haltedAt !== null && (index > haltedAt || out.runs.length < runs)) {
         return {
           ok: false,
           runs: out.runs,
           attempts: out.attempts,
-          result: failureResult(source.item, source.cfg, {
+          result: failureResult(sourceItem, source.cfg, {
             run_index: 0,
             ready: false,
             ok: false,
@@ -1810,7 +1933,7 @@ export async function runBenchCoordinatorBatch(
           failure: null,
         };
       }
-      const result = aggregateBenchResult({ item: source.item, cfg: source.cfg, runs: out.runs, session: source.session });
+      const result = aggregateBenchResult({ item: sourceItem, cfg: source.cfg, runs: out.runs, session: source.session });
       result.failure_reason = null;
       return { ok: true, result, runs: out.runs, attempts: out.attempts };
     }),

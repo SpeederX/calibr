@@ -13,7 +13,8 @@ import { runBenchCampaign, type BenchCampaignOutput } from "../bench/benchCampai
 import { CampaignResultStore, type StoredBenchResult } from "../bench/campaignStore.js";
 import { inspectLlamaServer } from "../bench/llamaCompatibility.js";
 import { stopActiveBenchServers } from "../bench/benchCoordinator.js";
-import { appendLegacyMoeWorkloadDiagnostics } from "../bench/moeDiagnostics.js";
+import { appendMoeWorkloadDiagnostics } from "../bench/moeDiagnostics.js";
+import { appendContextResidentDiagnostics } from "../bench/contextDiagnostics.js";
 import { selectLimitedPlacementTargets } from "../bench/limitedPlacementTargets.js";
 import { stopActiveLoadProbeServers } from "../planning/offloadProbe.js";
 import { setupLlamaServer } from "../setup/llamaSetup.js";
@@ -26,7 +27,11 @@ import {
   selectedLlamaBackend,
 } from "../setup/llamaBackends.js";
 import { createNodeCatalogGuidedRunAdapter } from "../catalog/guidedRunAdapter.js";
-import { publishReport, type ReportPublication } from "../results/reportPublisher.js";
+import {
+  publishReport,
+  refreshPublishedReportV2,
+  type ReportPublication,
+} from "../results/reportPublisher.js";
 import { readModelCatalog, readPresetCatalog } from "../catalog/catalogData.js";
 import { loadConfig, readConfigJson } from "../bootstrap/config.js";
 import {
@@ -196,7 +201,7 @@ function plannerOptions(options: GuidedWorkflowOptions): PlanOptions {
     targetTokensProvenance: options.target.tokensProvenance,
     minimumObservedTokens: options.target.minimumObservedTokens,
     minimumObservedTokensProvenance: options.target.minimumObservedTokensProvenance,
-    primaryKvProfile: options.target.primaryKvProfile ?? "q8_0",
+    primaryKvProfile: options.target.primaryKvProfile ?? "f16",
     primaryKvProfileProvenance: options.target.primaryKvProfileProvenance,
   };
   return {
@@ -385,6 +390,35 @@ function targetBundleSucceeded(campaign: BenchCampaignOutput): boolean {
       && targetOutcomeConfirmed(outcome)));
 }
 
+async function existingSessionById(runsDir: string, id: string): Promise<WorkflowSession> {
+  const rows: Record<string, unknown>[] = [];
+  for (const name of await readdir(runsDir).catch(() => [] as string[])) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const row = asRecord(JSON.parse((await readFile(join(runsDir, name), "utf8")).replace(/^\uFEFF/, "")));
+      if (row.bench_session_id === id) rows.push(row);
+    } catch {
+      // Ignore unrelated malformed rows; the report publisher owns their
+      // user-facing validation when they are in scope.
+    }
+  }
+  if (!rows.length) {
+    throw new GuidedWorkflowHostError(`Cannot continue benchmark session '${id}': no result rows were found.`);
+  }
+  const started = new Set(rows.map((row) =>
+    typeof row.bench_session_started_at === "string" ? row.bench_session_started_at.trim() : "").filter(Boolean));
+  const versions = new Set(rows.map((row) =>
+    typeof row.llama_server_version === "string" ? row.llama_server_version.trim() : "").filter(Boolean));
+  if (started.size !== 1 || versions.size > 1) {
+    throw new GuidedWorkflowHostError(`Cannot continue benchmark session '${id}': stored provenance is ambiguous.`);
+  }
+  return {
+    bench_session_id: id,
+    bench_session_started_at: [...started][0]!,
+    llama_server_version: [...versions][0] ?? "unknown",
+  };
+}
+
 function sharedConfirmMib(cfg: Record<string, unknown>): number {
   const configured = finiteNumber(asRecord(cfg.wddm_detection).shared_delta_confirm_mib);
   return configured !== null && configured >= 0 ? configured : 500;
@@ -463,9 +497,16 @@ export function createGuidedWorkflowHost(options: GuidedWorkflowHostOptions = {}
       )) effects.emitRawLine?.(`WARNING: ${warning}`);
       return { cfg: { ...cfg, llama_server_exe: llamaServer }, llamaServer, backend };
     },
-    async createSession(runtime) {
+    async createSession(runtime, workflowOptions) {
+      if (workflowOptions.continueSessionId) {
+        const continued = await existingSessionById(runsDir, workflowOptions.continueSessionId);
+        effects.emitRawLine?.(`[session] id=${continued.bench_session_id} continued=1`);
+        return continued;
+      }
       const capabilities = inspectLlamaServer(runtime.llamaServer);
-      return session(normalizedLlamaVersion(capabilities.version ?? "unknown"), effects.now?.() ?? new Date());
+      const created = session(normalizedLlamaVersion(capabilities.version ?? "unknown"), effects.now?.() ?? new Date());
+      effects.emitRawLine?.(`[session] id=${created.bench_session_id} continued=0`);
+      return created;
     },
     async loadRerunRow(id) {
       if (effects.loadRerunRow) return effects.loadRerunRow(id);
@@ -797,10 +838,62 @@ export function createGuidedWorkflowHost(options: GuidedWorkflowHostOptions = {}
         prompt_tps?: number;
         shared_peak_mib?: number | null;
         measurement_confidence?: string | null;
+        workload_mode?: string | null;
+        configured_context_tokens?: number | null;
+        workload_target_tokens?: number | null;
+        workload_reused_tokens?: number | null;
+        prompt_n?: number | null;
+        eval_n?: number | null;
+        cuda_buffer_headroom_mib?: number | null;
       }] : []) ?? [];
-      return appendLegacyMoeWorkloadDiagnostics({ plan: plan as unknown as PlanItem[], results, config: runtime.cfg as PlanConfig,
+      const contextDiagnostics = appendContextResidentDiagnostics({
+        plan: plan as unknown as PlanItem[],
+        results,
+        config: runtime.cfg as PlanConfig,
+        workloadSweep: workflowOptions.workloadSweep,
+        benchmarkScope: workflowOptions.benchmarkScope,
+        deepContextValidation: workflowOptions.deepContextValidation,
+      });
+      if (campaign) {
+        const resultStore = new CampaignResultStore(runsDir);
+        for (const annotation of contextDiagnostics.annotations) {
+          const outcome = campaign.outcomes.find(
+            (candidate) => candidate.item.id === annotation.id,
+          );
+          if (!outcome?.result) continue;
+          Object.assign(outcome.item, {
+            capacity_selected_source_id:
+              annotation.capacity_selected_source_id,
+            capacity_relation:
+              annotation.capacity_relation,
+            capacity_selection_kind:
+              annotation.capacity_selection_kind,
+          });
+          Object.assign(outcome.result, annotation);
+          if (
+            !effects.executeCampaign
+            && (outcome.status === "run" || outcome.status === "cached")
+          ) {
+            await resultStore.write(annotation.id, outcome.result);
+          }
+        }
+      }
+      for (const unresolved of contextDiagnostics.unresolved) {
+        effects.emitRawLine?.(
+          `[capacity] ${unresolved.capacity_sweep_id}: ${unresolved.reason}`,
+        );
+      }
+      const availableDepthLanes = new Set(
+        contextDiagnostics.annotations
+          .filter((annotation) => annotation.capacity_selection_kind === "selected-edge")
+          .map((annotation) => annotation.capacity_selected_source_id)
+          .filter((id): id is string => Boolean(id)),
+      ).size;
+      effects.emitRawLine?.(`[deep-validation] available=${availableDepthLanes}`);
+      const moe = appendMoeWorkloadDiagnostics({ plan: plan as unknown as PlanItem[], results, config: runtime.cfg as PlanConfig,
         workloadSweep: workflowOptions.workloadSweep, benchmarkScope: workflowOptions.benchmarkScope,
-        limitedPlacementTargets: workflowOptions.limitedPlacementTargets }).appended as unknown as WorkflowPlanRow[];
+        limitedPlacementTargets: workflowOptions.limitedPlacementTargets });
+      return [...contextDiagnostics.appended, ...moe.appended] as unknown as WorkflowPlanRow[];
     },
     hasSessionResults: (benchSession) => effects.hasSessionResults?.(benchSession) ?? hasSessionResults(runsDir, benchSession),
     async publish(runtime, benchSession, workflowOptions) {
@@ -816,6 +909,12 @@ export function createGuidedWorkflowHost(options: GuidedWorkflowHostOptions = {}
       return publication as ReportPublication;
     },
     async publishExisting(workflowOptions) {
+      if (workflowOptions.refreshCurrentReport) {
+        return refreshPublishedReportV2({
+          resultsDir: hostPaths.resultsDir,
+          now: effects.now?.() ?? new Date(),
+        });
+      }
       const cfg = configFor(workflowOptions, effects);
       // A Layer 2 input carries references to every deep session in the
       // comparison. Its publisher resolves that inventory directly; choosing

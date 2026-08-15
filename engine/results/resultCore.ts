@@ -21,6 +21,14 @@ export interface BenchItem {
   level?: string;
   sweep?: string;
   workload_kind?: "baseline" | "kv-cache-fill" | "prefill" | "kv-fill";
+  workload_mode?: "capacity-control" | "resident-context" | null;
+  configured_context_tokens?: number | null;
+  capacity_sweep_id?: string | null;
+  capacity_selected_source_id?: string | null;
+  capacity_relation?: "within-observed-budget" | "beyond-observed-budget" | "unknown" | "failed" | null;
+  capacity_selection_kind?: string | null;
+  workload_eval_target_tokens?: number | null;
+  workload_start_tokens?: number | null;
   control_kind?: "vanilla" | "vanilla-matched" | "vanilla-adjacent" | null;
   row_role?: RowRole | string | null;
   fair_control_target_id?: string | null;
@@ -138,6 +146,29 @@ export function optimizeModelTargetFingerprint(
 
 export function benchItemProvenance(item: BenchItem): Record<string, unknown> {
   const provenance: Record<string, unknown> = {};
+  if (item.workload_mode) {
+    provenance.workload_mode = item.workload_mode;
+  }
+  if (typeof item.configured_context_tokens === "number"
+    && Number.isFinite(item.configured_context_tokens)) {
+    provenance.configured_context_tokens = Math.trunc(item.configured_context_tokens);
+  }
+  if (item.capacity_sweep_id) {
+    provenance.capacity_sweep_id = item.capacity_sweep_id;
+  }
+  if (item.capacity_selected_source_id) {
+    provenance.capacity_selected_source_id = item.capacity_selected_source_id;
+  }
+  if (item.capacity_relation) {
+    provenance.capacity_relation = item.capacity_relation;
+  }
+  if (item.capacity_selection_kind) {
+    provenance.capacity_selection_kind = item.capacity_selection_kind;
+  }
+  if (typeof item.workload_eval_target_tokens === "number"
+    && Number.isFinite(item.workload_eval_target_tokens)) {
+    provenance.workload_eval_target_tokens = Math.trunc(item.workload_eval_target_tokens);
+  }
   if (item.diagnostic_source_id) {
     provenance.diagnostic_source_id = item.diagnostic_source_id;
   }
@@ -221,6 +252,8 @@ export interface BenchRun {
   cuda_model_mib?: number | null;
   kv_cache_mib?: number | null;
   compute_cuda_mib?: number | null;
+  cuda_buffer_demand_mib?: number | null;
+  cuda_buffer_headroom_mib?: number | null;
   compute_host_mib?: number | null;
   layers_offloaded?: string | null;
   effective_context_size?: number | null;
@@ -252,6 +285,10 @@ export interface BenchRun {
   workload_prepare_ms?: number | null;
   workload_prompt_tokens?: number | null;
   workload_target_error_tokens?: number | null;
+  workload_start_tokens?: number | null;
+  workload_reused_tokens?: number | null;
+  workload_observed_tokens?: number | null;
+  workload_cumulative_prompt_ms?: number | null;
   kv_fill_ms?: number | null;
   kv_fill_cached_tokens?: number | null;
   resident_context_response?: ResidentContextResponse | null;
@@ -359,7 +396,7 @@ export interface ResultCoreSession {
   llama_server_version?: string;
 }
 
-export const METRIC_SCHEMA_VERSION = 15;
+export const METRIC_SCHEMA_VERSION = 16;
 
 export type ModelStorage = "not-measured" | "memory-model" | "file-backed-model";
 export type PagingState = "not-measured" | "not-observed" | "load-read" | "runtime-read";
@@ -424,8 +461,17 @@ export const METRIC_GLOSSARY = {
   gpu_energy_wh: "Estimated GPU-board energy used during the measured run, integrated from sampled power over elapsed time.",
   run_duration_ms: "Wall-clock duration from the beginning to the end of the measured llama-server run.",
   telemetry: "Time-series samples for prompt processing, reasoning, answer, server generation rate, delivery gaps, memory pressure, and utilization.",
-  workload_prompt_tokens: "Actual chat-templated prompt tokens prepared for the diagnostic workload.",
-  workload_target_tokens: "Requested cold KV cache fill depth for the canonical diagnostic workload.",
+  workload_prompt_tokens: "Actual prompt tokens prepared for the measured workload.",
+  workload_target_tokens: "Requested prompt depth for the measured workload.",
+  workload_mode: "Capacity strategy role: capacity-control or resident-context.",
+  configured_context_tokens: "Configured llama-server context capacity for this workload.",
+  workload_eval_target_tokens: "Requested decode-token count paired with the workload.",
+  workload_start_tokens: "Resident prompt depth at the start of this workload segment.",
+  workload_reused_tokens: "Prompt tokens reused from the resident KV cache for this workload.",
+  workload_observed_tokens: "Prompt tokens observed as processed for this workload segment.",
+  workload_cumulative_prompt_ms: "Cumulative prompt-processing duration through this resident-context checkpoint.",
+  cuda_buffer_demand_mib: "Sum of declared CUDA model, KV, compute, and optional recurrent-state buffers across complete devices.",
+  cuda_buffer_headroom_mib: "Minimum per-device declared free VRAM minus declared CUDA buffer demand; null when device evidence is incomplete.",
   resident_context_response: "Advisory 8-token follow-up latency measured while the cold-filled context remains resident; never ranking evidence.",
   kv_fill_cached_tokens: "Prompt tokens reused from the prepared KV prefix by the measured request.",
   fit_status: "llama.cpp fit-params projection: success, not_fit, or unknown; never an observed run failure.",
@@ -438,6 +484,8 @@ export interface ParsedLlamaServerStderr {
   kv_cache_mib?: number;
   compute_cuda_mib?: number;
   compute_host_mib?: number;
+  cuda_buffer_demand_mib: number | null;
+  cuda_buffer_headroom_mib: number | null;
   layers_offloaded?: string;
   effective_context_size?: number;
   effective_parallel_slots?: number;
@@ -552,7 +600,11 @@ export function fitObservationDelta(
 }
 
 export function parseLlamaServerStderr(stderr: string): ParsedLlamaServerStderr {
-  const out: ParsedLlamaServerStderr = { fit_status: "unknown" };
+  const out: ParsedLlamaServerStderr = {
+    cuda_buffer_demand_mib: null,
+    cuda_buffer_headroom_mib: null,
+    fit_status: "unknown",
+  };
   type NumericStderrKey =
     | "cpu_model_mib"
     | "cuda_model_mib"
@@ -569,6 +621,63 @@ export function parseLlamaServerStderr(stderr: string): ParsedLlamaServerStderr 
   for (const [key, pattern] of numeric) {
     const match = stderr.match(pattern);
     if (match) out[key] = Number.parseFloat(match[1]);
+  }
+  type CudaDeviceEvidence = {
+    free?: number;
+    model?: number;
+    kv?: number;
+    rs?: number;
+    compute?: number;
+  };
+  const cudaDevices = new Map<number, CudaDeviceEvidence>();
+  const cudaDevice = (index: number): CudaDeviceEvidence => {
+    const existing = cudaDevices.get(index);
+    if (existing) return existing;
+    const created: CudaDeviceEvidence = {};
+    cudaDevices.set(index, created);
+    return created;
+  };
+  for (const match of stderr.matchAll(
+    /using device CUDA(\d+).*?-\s*([\d.]+)\s*MiB free/gi,
+  )) {
+    cudaDevice(Number.parseInt(match[1], 10)).free = Number.parseFloat(match[2]);
+  }
+  for (const match of stderr.matchAll(
+    /CUDA(\d+)\s+(model|KV|RS|compute) buffer size\s*=\s*([\d.]+)\s*MiB/gi,
+  )) {
+    const device = cudaDevice(Number.parseInt(match[1], 10));
+    const kind = match[2].toLowerCase();
+    const value = Number.parseFloat(match[3]);
+    if (kind === "model") device.model = value;
+    else if (kind === "kv") device.kv = value;
+    else if (kind === "rs") device.rs = value;
+    else if (kind === "compute") device.compute = value;
+  }
+  const bufferDevices = [...cudaDevices.values()].filter((device) =>
+    device.model !== undefined
+    || device.kv !== undefined
+    || device.rs !== undefined
+    || device.compute !== undefined);
+  const completeCudaEvidence = bufferDevices.length > 0 && bufferDevices.every((device) =>
+    Number.isFinite(device.free)
+    && Number.isFinite(device.model)
+    && Number.isFinite(device.kv)
+    && Number.isFinite(device.compute));
+  if (completeCudaEvidence) {
+    const demands = bufferDevices.map((device) =>
+      (device.model as number)
+      + (device.kv as number)
+      + (device.compute as number)
+      + (device.rs ?? 0));
+    out.cuda_buffer_demand_mib = round(
+      demands.reduce((total, demand) => total + demand, 0),
+      2,
+    );
+    out.cuda_buffer_headroom_mib = round(
+      Math.min(...bufferDevices.map((device, index) =>
+        (device.free as number) - demands[index])),
+      2,
+    );
   }
   const layers = stderr.match(/offloaded (\d+)\/(\d+) layers/);
   if (layers) out.layers_offloaded = `${layers[1]}/${layers[2]}`;
@@ -989,7 +1098,12 @@ export function buildReportRows(
 
   const kvAnchorEvalByConfig = new Map<string, number>();
   for (const result of results) {
-    if ((result.workload_kind ?? "baseline") !== "baseline") continue;
+    if (
+      (result.workload_kind ?? "baseline") !== "baseline"
+      && result.workload_mode !== "capacity-control"
+    ) {
+      continue;
+    }
     const evalTps = num(result.eval_tps);
     if (evalTps === null || evalTps <= 0) continue;
     const key = kvComparableKey(result);
@@ -1445,6 +1559,30 @@ export function aggregateBenchResult(payload: {
   const gpuEnergyJ = runs.reduce((sum, run) => sum + (num(run.gpu_energy_j) ?? 0), 0);
   const satRatio = vramTotal > 0 ? round(vramPeakMed / vramTotal, 3) : 0;
   const extraArgs = item.extra_args ?? "";
+  const capacityControl = item.workload_mode === "capacity-control";
+  // A schema-v16 control is an exact repeated gate, not a best-effort
+  // aggregate. Any mismatching repetition invalidates the corresponding
+  // evidence field so phase two cannot select a mixed-validity result.
+  const capacityPromptN = capacityControl
+    ? (runs.every((run) => num(run.prompt_n) === 2_048) ? 2_048 : null)
+    : first.prompt_n;
+  const capacityEvalN = capacityControl
+    ? (runs.every((run) => num(run.eval_n) === 128) ? 128 : null)
+    : first.eval_n;
+  const capacityHeadroomMib = capacityControl
+    ? (
+        runs.every((run) => num(run.cuda_buffer_headroom_mib) !== null)
+          ? metricMedian("cuda_buffer_headroom_mib")
+          : null
+      )
+    : metricMedian("cuda_buffer_headroom_mib");
+  const capacityReusedTokens = capacityControl
+    ? (
+        runs.every((run) => num(run.workload_reused_tokens) === 0)
+          ? 0
+          : null
+      )
+    : metricMedian("workload_reused_tokens");
 
   const result = {
     metric_schema_version: METRIC_SCHEMA_VERSION,
@@ -1524,12 +1662,14 @@ export function aggregateBenchResult(payload: {
     load_sec: first.load_sec,
     load_ms: num(first.load_ms) ?? (num(first.load_sec) === null ? null : round((num(first.load_sec) as number) * 1000, 2)),
     ready: first.ready,
-    prompt_n: first.prompt_n,
-    eval_n: first.eval_n,
+    prompt_n: capacityPromptN,
+    eval_n: capacityEvalN,
     cpu_model_mib: first.cpu_model_mib,
     cuda_model_mib: first.cuda_model_mib,
     kv_cache_mib: first.kv_cache_mib,
     compute_cuda_mib: first.compute_cuda_mib,
+    cuda_buffer_demand_mib: roundOrNull(metricMedian("cuda_buffer_demand_mib"), 2),
+    cuda_buffer_headroom_mib: roundOrNull(capacityHeadroomMib, 2),
     compute_host_mib: first.compute_host_mib,
     layers_offloaded: first.layers_offloaded,
     effective_context_size: first.effective_context_size,
@@ -1585,6 +1725,16 @@ export function aggregateBenchResult(payload: {
     workload_prepare_ms: roundOrNull(metricMedian("workload_prepare_ms"), 2),
     workload_prompt_tokens: roundOrNull(metricMedian("workload_prompt_tokens"), 0),
     workload_target_error_tokens: roundOrNull(metricMedian("workload_target_error_tokens"), 0),
+    workload_start_tokens: roundOrNull(
+      metricMedian("workload_start_tokens") ?? num(item.workload_start_tokens),
+      0,
+    ),
+    workload_reused_tokens: roundOrNull(capacityReusedTokens, 0),
+    workload_observed_tokens: roundOrNull(metricMedian("workload_observed_tokens"), 0),
+    workload_cumulative_prompt_ms: roundOrNull(
+      metricMedian("workload_cumulative_prompt_ms"),
+      2,
+    ),
     ...(item.workload_kind === "kv-fill"
       ? {
           kv_fill_ms: roundOrNull(metricMedian("kv_fill_ms"), 2),

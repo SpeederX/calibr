@@ -21,7 +21,7 @@ type Screen =
   | { kind: "allOptions" }
   | { kind: "llamaPath" }
   | { kind: "preferences" }
-  | { kind: "run"; args: string[]; label: string; trace?: TraceContext }
+  | { kind: "run"; args: string[]; label: string; trace?: TraceContext; returnTo?: "menu" | "resultsMenu" }
   | { kind: "multiModelCampaign"; campaign: MultiModelCampaignSpec }
   | { kind: "resultsMenu" }
   | { kind: "results" }
@@ -185,7 +185,22 @@ export function App() {
   if (screen.kind === "run") {
     return (
       <Box flexDirection="column" paddingX={1} paddingY={1}>
-        <ReportBenchView args={screen.args} label={screen.label} trace={screen.trace} onExit={() => setScreen({ kind: "menu" })} />
+        <ReportBenchView
+          args={screen.args}
+          label={screen.label}
+          trace={screen.trace}
+          onExit={() => setScreen({ kind: screen.returnTo ?? "menu" })}
+          onDeepValidation={(args, label) => setScreen({
+            kind: "run",
+            args,
+            label,
+            trace: {
+              flow: "guided-run",
+              action: "validate long-context depth",
+              message: "post-report long-context depth validation",
+            },
+          })}
+        />
       </Box>
     );
   }
@@ -225,6 +240,17 @@ export function App() {
         <ResultsMenuView
           onResults={() => setScreen({ kind: "results" })}
           onLogs={() => setScreen({ kind: "benchmarkLogs" })}
+          onRegenerateReport={() => setScreen({
+            kind: "run",
+            args: ["report", "-RefreshCurrent"],
+            label: "regenerate report",
+            returnTo: "resultsMenu",
+            trace: {
+              flow: "results",
+              action: "regenerate report",
+              message: "results > regenerate report",
+            },
+          })}
           onExit={() => setScreen({ kind: "menu" })}
         />
       </Box>

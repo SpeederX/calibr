@@ -198,6 +198,7 @@ function totalVramPeakMib(
 
 function contextTokens(row: Record<string, unknown>): number | null {
   return (
+    numberValue(row.configured_context_tokens) ??
     numberValue(row.ctx_size) ??
     numberValue(row.requested_context_size) ??
     contextFromArgs(row)
@@ -317,6 +318,11 @@ function comparableContextSlopeKey(row: Record<string, unknown>): string {
   ].join("|");
 }
 
+function isConfigurationControlRow(row: Record<string, unknown>): boolean {
+  return (row.workload_kind ?? "baseline") === "baseline"
+    || row.workload_mode === "capacity-control";
+}
+
 function measuredContextGrowth(
   group: Array<Record<string, unknown>>,
   sharedThresholdMib: number,
@@ -325,12 +331,15 @@ function measuredContextGrowth(
 
   for (const row of group) {
     if (row.ok !== true) continue;
-    if ((row.workload_kind ?? "baseline") !== "baseline") continue;
+    if (!isConfigurationControlRow(row)) continue;
     if (row.sweep !== "context") continue;
     if (
-      (numberValue(row.workload_target_tokens) ?? 0) > 0 ||
-      (numberValue(row.prefill_target_tokens) ?? 0) > 0 ||
-      (numberValue(row.kv_fill_target_tokens) ?? 0) > 0
+      row.workload_mode !== "capacity-control"
+      && (
+        (numberValue(row.workload_target_tokens) ?? 0) > 0
+        || (numberValue(row.prefill_target_tokens) ?? 0) > 0
+        || (numberValue(row.kv_fill_target_tokens) ?? 0) > 0
+      )
     ) {
       continue;
     }
@@ -471,7 +480,7 @@ function uniqueContextLoads(
   for (const row of group) {
     if (
       row.ok !== true ||
-      (row.workload_kind ?? "baseline") !== "baseline" ||
+      !isConfigurationControlRow(row) ||
       row.sweep !== "context" ||
       (numberValue(row.shared_peak_mib) ?? 0) >= sharedThresholdMib
     ) {
@@ -663,7 +672,7 @@ export function deriveMemoryPolicies(
       const rowIsMoe = isMoeExpected(row);
       const denseBaselineSharedRisk =
         !rowIsMoe &&
-        (row.workload_kind ?? "baseline") === "baseline" &&
+        isConfigurationControlRow(row) &&
         shared >= DENSE_SHARED_RISK_FLOOR_MIB;
 
       let memoryState: MemoryState = "dedicated";

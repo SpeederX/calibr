@@ -46,7 +46,6 @@ export interface WorkflowExecution {
 }
 
 export interface WorkflowPublication {
-  reportPath?: string | null;
   reportV2Path?: string | null;
   recommendationPath?: string | null;
   guidedDecisionPath?: string | null;
@@ -61,7 +60,7 @@ export type GuidedWorkflowEvent =
 
 export interface GuidedWorkflowDeps {
   ensureReady(options: GuidedWorkflowOptions, signal?: AbortSignal): Promise<WorkflowRuntime>;
-  createSession(runtime: WorkflowRuntime): Promise<WorkflowSession>;
+  createSession(runtime: WorkflowRuntime, options: GuidedWorkflowOptions): Promise<WorkflowSession>;
   loadRerunRow(id: string): Promise<WorkflowPlanRow>;
   discoverLocal(runtime: WorkflowRuntime, options: GuidedWorkflowOptions, signal?: AbortSignal): Promise<WorkflowCatalog>;
   resolveCatalogEntries(runtime: WorkflowRuntime, options: GuidedWorkflowOptions): Promise<readonly WorkflowCatalogEntry[]>;
@@ -216,7 +215,13 @@ async function executeDiagnostics(
   let executedRows = 0;
   const run = async (rows: WorkflowPlanRow[]): Promise<WorkflowExecution | null> => {
     if (!rows.length) return null;
-    const execution = await deps.execute(rows, runtime, session, options, signal);
+    const execution = await deps.execute(
+      rows,
+      runtime,
+      session,
+      options.deepContextValidation ? { ...options, force: true } : options,
+      signal,
+    );
     executedRows += rows.length;
     return execution;
   };
@@ -285,7 +290,7 @@ async function publishWhenEligible(
     return output("completed", session, plannedRows, executedRows);
   }
   const publication = await deps.publish(runtime, session, options, signal);
-  const path = publication.reportPath ?? publication.guidedDecisionPath;
+  const path = publication.reportV2Path ?? publication.guidedDecisionPath;
   if (path) emit(deps, { kind: "report", path });
   return output("completed", session, plannedRows, executedRows, publication);
 }
@@ -323,7 +328,7 @@ async function executeCatalog(
         emit(deps, { kind: "message", message: `Dry run: planned ${plan.length} config(s) for ${entry.id}; benchmark and report publication skipped.` });
         continue;
       }
-      session ??= await deps.createSession(runtime);
+      session ??= await deps.createSession(runtime, options);
       execution = await deps.execute(plan, runtime, session, options, signal);
       executedRows += plan.length;
       if (execution.aborted || aborted(signal)) {
@@ -389,7 +394,7 @@ export async function runGuidedWorkflow(
       return output("completed", null, 0, 0);
     }
     const publication = await deps.publishExisting(options, signal);
-    const path = publication.reportPath ?? publication.guidedDecisionPath;
+    const path = publication.reportV2Path ?? publication.guidedDecisionPath;
     if (path) emit(deps, { kind: "report", path });
     return output("completed", null, 0, 0, publication);
   }
@@ -418,7 +423,7 @@ export async function runGuidedWorkflow(
       emit(deps, { kind: "message", message: "Dry run complete: selected config resolved; benchmark write skipped." });
       return output("completed", null, 1, 0);
     }
-    const session = await deps.createSession(runtime);
+    const session = await deps.createSession(runtime, options);
     if (aborted(signal)) return output("aborted", session, 1, 0, null, abortMessage(signal));
     const execution = await deps.execute([row], runtime, session, options, signal);
     if (execution.aborted || aborted(signal)) {
@@ -456,7 +461,7 @@ export async function runGuidedWorkflow(
     emit(deps, { kind: "message", message: `Dry run complete: ${plan.length} config(s) planned; benchmark and report publication skipped.` });
     return output("completed", null, plan.length, 0);
   }
-  const session = await deps.createSession(runtime);
+  const session = await deps.createSession(runtime, options);
   const execution = await deps.execute(plan, runtime, session, options, signal);
   let plannedRows = plan.length;
   let executedRows = plan.length;

@@ -76,12 +76,12 @@ test("Node workflow host composes injected production boundaries and retains UI 
         finalItems: [], counts: { total: 1, ok: 1, fail: 0, skip: 0 }, failures: [],
       }),
       hasSessionResults: async () => true,
-      publish: async () => ({ reportPath: "C:/tmp/report.html", reportV2Path: null, recommendationPath: null, launcherPublication: "not-published" }),
+      publish: async () => ({ reportV2Path: "C:/tmp/report-v2.html", recommendationPath: null, launcherPublication: "not-published" }),
     },
   });
   assert.equal(output.status, "completed");
   assert.equal(output.executedRows, 1);
-  assert.ok(lines.some((line) => line === "Report: C:/tmp/report.html"));
+  assert.ok(lines.some((line) => line === "Report: C:/tmp/report-v2.html"));
 });
 
 test("optimize-model reuses baseline evidence without rerunning it and retries matching limited bundles", async (t) => {
@@ -290,6 +290,136 @@ test("full-exhaustive diagnostic selection receives shared evidence and the limi
   ]);
 });
 
+test("deep validation continues the exact shallow session instead of rebinding it", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-continue-depth-session-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const paths = sandboxPaths(root);
+  const runsDir = join(paths.resultsDir, "runs");
+  mkdirSync(runsDir, { recursive: true });
+  writeFileSync(join(runsDir, "capacity.json"), JSON.stringify({
+    id: "capacity",
+    bench_session_id: "shallow-session",
+    bench_session_started_at: "2026-07-30T10:00:00.000Z",
+    llama_server_version: "b9999",
+  }));
+  const lines = [];
+  const host = createGuidedWorkflowHost({
+    paths,
+    effects: { emitRawLine: (line) => lines.push(line) },
+  });
+  const options = parseGuidedWorkflowArgs([
+    "all",
+    "-WorkloadSweep", "kv-cache-fill",
+    "-BenchmarkScope", "exhaustive",
+    "-DeepContextValidation",
+    "-ContinueSession", "shallow-session",
+  ]);
+  const continued = await host.createSession(
+    { cfg: {}, llamaServer: "unused-during-continuation", backend: "cuda" },
+    options,
+  );
+  assert.deepEqual(continued, {
+    bench_session_id: "shallow-session",
+    bench_session_started_at: "2026-07-30T10:00:00.000Z",
+    llama_server_version: "b9999",
+  });
+  assert.deepEqual(lines, ["[session] id=shallow-session continued=1"]);
+});
+
+test("full-exhaustive dense capacity controls select one observed edge and append its resident curve", async () => {
+  const capacity = (id, context) => ({
+    ...optimizeRow(
+      id,
+      id,
+      "kv-cache-fill:capacity-control:2048",
+      {
+        benchmark_scope: "exhaustive",
+        model: "Dense",
+        model_path: "C:/models/dense.gguf",
+        sweep: "context",
+        workload_mode: "capacity-control",
+        workload_target_tokens: 2048,
+        workload_eval_target_tokens: 128,
+        workload_start_tokens: 0,
+        configured_context_tokens: context,
+        capacity_sweep_id: "dense|Q4|context|ngl=99|kv=f16",
+        extra_args: `--ctx-size ${context} --gpu-layers 99 --cache-type-k f16 --cache-type-v f16`,
+      },
+    ),
+  });
+  const low = capacity("dense-32k", 32768);
+  const edge = capacity("dense-65k", 65536);
+  const beyond = capacity("dense-70k", 70000);
+  const plan = [low, edge, beyond];
+  const headroom = new Map([
+    [low.id, 1000],
+    [edge.id, 17.7],
+    [beyond.id, -180.3],
+  ]);
+  const campaign = campaignFor(plan, (item) => ({
+    id: item.id,
+    ok: true,
+    workload_mode: "capacity-control",
+    configured_context_tokens: item.configured_context_tokens,
+    workload_target_tokens: 2048,
+    workload_reused_tokens: 0,
+    prompt_n: 2048,
+    eval_n: 128,
+    cuda_buffer_headroom_mib: headroom.get(item.id),
+  }));
+  const lines = [];
+  const host = createGuidedWorkflowHost({
+    effects: {
+      emitRawLine: (line) => lines.push(line),
+      executeCampaign: async () => campaign,
+    },
+  });
+  const options = {
+    ...parseGuidedWorkflowArgs(["all"]),
+    benchmarkScope: "exhaustive",
+    workloadSweep: "kv-cache-fill",
+    deepContextValidation: true,
+  };
+  const diagnostics = await host.selectDiagnostics(
+    plan,
+    { ok: true, aborted: false, resultCount: 3, evidence: campaign },
+    {
+      cfg: {
+        planning: {
+          workload_sweeps: {
+            resident_context_checkpoints_tokens: [2048, 32768, 65536],
+            context_reserve_tokens: 512,
+          },
+        },
+        bench: { n_predict: 8 },
+      },
+      llamaServer: "test",
+      backend: "cuda",
+    },
+    options,
+  );
+
+  assert.deepEqual(
+    diagnostics.map((row) => [
+      row.workload_mode,
+      row.workload_target_tokens,
+      row.workload_start_tokens,
+      row.capacity_selected_source_id,
+      row.workload_eval_target_tokens,
+    ]),
+    [
+      ["resident-context", 2048, 0, edge.id, 128],
+      ["resident-context", 32768, 2048, edge.id, 128],
+      ["resident-context", 64896, 32768, edge.id, 128],
+    ],
+  );
+  assert.equal(campaign.outcomes[0].result.capacity_selection_kind, "lower-control");
+  assert.equal(campaign.outcomes[1].result.capacity_selection_kind, "selected-edge");
+  assert.equal(campaign.outcomes[2].result.capacity_selection_kind, "first-beyond-budget");
+  assert.equal(campaign.outcomes[2].result.capacity_relation, "beyond-observed-budget");
+  assert.ok(lines.includes("[deep-validation] available=1"));
+});
+
 test("full-exhaustive retry completion fails closed on server prompt_n coverage", async () => {
   const rows = [
     {
@@ -330,6 +460,38 @@ test("Node host fails setup through Node boundaries instead of spawning PowerShe
     effects: { ensureReady: async () => { throw new Error("Node setup unavailable"); } },
   }).catch((error) => error);
   assert.match(String(output), /Node setup unavailable/);
+});
+
+test("Node report refresh uses the published snapshot before config or latest-session lookup", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-refresh-report-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const currentDir = join(root, "results", "current");
+  mkdirSync(currentDir, { recursive: true });
+  const reportPath = join(currentDir, "report-v2.html");
+  writeFileSync(reportPath, [
+    "<!doctype html><script>",
+    "const DATA = [{\"id\":\"saved\"}];",
+    "const WINNERS = [];",
+    "const CFG = {\"saved\":true};",
+    "const POLICY_DECISION = {\"status\":\"not-evaluated\"};",
+    "const GENERATED_AT = \"2026-07-27 10:00\";",
+    "</script>",
+  ].join("\n"), "utf8");
+  const host = createGuidedWorkflowHost({
+    paths: sandboxPaths(root),
+    effects: {
+      loadConfig() { throw new Error("refresh must not hydrate config"); },
+      now: () => new Date(2026, 6, 27, 12, 34),
+    },
+  });
+
+  const publication = await host.publishExisting(
+    parseGuidedWorkflowArgs(["report", "-RefreshCurrent"]),
+  );
+
+  assert.equal(publication.reportV2Path, reportPath);
+  assert.match(readFileSync(reportPath, "utf8"), /^const DATA = \[{"id":"saved"}\];$/m);
+  assert.match(readFileSync(reportPath, "utf8"), /^const GENERATED_AT = "2026-07-27 12:34";$/m);
 });
 
 test("Node workflow fails closed on a malformed explicit config", async (t) => {

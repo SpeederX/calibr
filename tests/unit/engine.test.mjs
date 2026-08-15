@@ -30,19 +30,12 @@ test("engine trace arguments redact local model paths", () => {
     "-ModelPathsJson", "<model_files_json>",
   ]);
 });
-test("prefers report V2 and falls back to the established report", () => {
+test("opens only the canonical report V2", () => {
   rmSync(engine.CALIBR_REPORT_V2, { force: true });
-  rmSync(engine.CALIBR_REPORT, { force: true });
   assert.equal(engine.preferredReportPath(), null);
-
-  writeFileSync(engine.CALIBR_REPORT, "legacy");
-  assert.equal(engine.preferredReportPath(), engine.CALIBR_REPORT);
-
   writeFileSync(engine.CALIBR_REPORT_V2, "v2");
   assert.equal(engine.preferredReportPath(), engine.CALIBR_REPORT_V2);
-
   rmSync(engine.CALIBR_REPORT_V2, { force: true });
-  rmSync(engine.CALIBR_REPORT, { force: true });
 });
 
 test("download footprint separates total transfer from peak disk working-set", () => {

@@ -99,16 +99,30 @@ test("new KV cache fill rows expose both measured passes and the advisory reside
   assert.doesNotMatch(resident.headline + resident.detail, /eval|generation speed/i);
 });
 
-test("legacy workload rows stay visibly separate from the new KV cache fill workload", () => {
+test("historical workload rows are not described as current KV cache fill measurements", () => {
   assert.equal(workloadFromResult({
     workload_kind: "prefill",
     prefill_target_tokens: 8192,
-  }), "legacy prefill 8192 tok");
+  }), "unsupported historical workload");
   assert.equal(workloadFromResult({
     workload_kind: "kv-fill",
     kv_fill_target_tokens: 12288,
     kv_fill_cached_tokens: 12000,
-  }), "legacy KV-fill 12288 tok · 12000 cached");
+  }), "unsupported historical workload");
+});
+
+test("schema-v16 context rows use their capacity and resident semantics in Ink", () => {
+  assert.equal(workloadFromResult({
+    workload_kind: "kv-cache-fill",
+    workload_mode: "capacity-control",
+    configured_context_tokens: 65536,
+    workload_target_tokens: 2048,
+  }), "configured capacity control 65536 tok");
+  assert.equal(workloadFromResult({
+    workload_kind: "kv-cache-fill",
+    workload_mode: "resident-context",
+    workload_target_tokens: 32768,
+  }), "resident-context checkpoint 32768 tok");
 });
 
 test("Layer 2 results summarize exact winners, alternatives, and no-winner classes", async () => {

@@ -37,8 +37,8 @@ function harness(overrides = {}) {
     async selectDiagnostics() { calls.push("diagnostics"); return [{ id: "kv", label: "kv" }]; },
     async completeCatalogEntry(prepared) { calls.push(`complete:${prepared.entry.id}`); },
     async hasSessionResults() { calls.push("has-results"); return true; },
-    async publish() { calls.push("publish"); return { reportPath: "D:\\data\\report.html" }; },
-    async publishExisting() { calls.push("publish-existing"); return { reportPath: "D:\\data\\report.html" }; },
+    async publish() { calls.push("publish"); return { reportV2Path: "D:\\data\\report-v2.html" }; },
+    async publishExisting() { calls.push("publish-existing"); return { reportV2Path: "D:\\data\\report-v2.html" }; },
     emit(event) { events.push(event); },
     ...overrides,
   };
@@ -52,7 +52,7 @@ test("local workflow preserves discover -> plan -> bench -> report ordering", as
   assert.deepEqual(h.calls, ["ready", "discover", "plan", "session", "execute:baseline", "has-results", "publish"]);
   assert.equal(result.plannedRows, 1);
   assert.equal(result.executedRows, 1);
-  assert.equal(formatGuidedWorkflowEvent(h.events.at(-1)), "Report: D:\\data\\report.html");
+  assert.equal(formatGuidedWorkflowEvent(h.events.at(-1)), "Report: D:\\data\\report-v2.html");
 });
 
 test("unsupported backends fail explicitly before discovery, planning, or benchmark execution", async () => {
@@ -111,6 +111,32 @@ test("load-curve workflow keeps the current explicit diagnostic selector as a se
   assert.deepEqual(h.calls.filter(call => call.startsWith("execute")), ["execute:baseline", "execute:kv"]);
   assert.ok(h.calls.indexOf("diagnostics") > h.calls.indexOf("execute:baseline"));
   assert.ok(h.calls.indexOf("diagnostics") < h.calls.indexOf("execute:kv"));
+});
+
+test("explicit depth validation reuses shallow rows but forces a fresh resident diagnostic", async () => {
+  const forceByPhase = [];
+  const h = harness({
+    async selectDiagnostics() {
+      h.calls.push("diagnostics");
+      return [{ id: "resident", label: "resident", workload_mode: "resident-context" }];
+    },
+    async execute(rows, _runtime, _session, runOptions) {
+      h.calls.push(`execute:${rows.map((row) => row.id).join(",")}`);
+      forceByPhase.push({ ids: rows.map((row) => row.id), force: runOptions.force });
+      return { ok: true, aborted: false, resultCount: rows.length };
+    },
+  });
+  const result = await runGuidedWorkflow(options({
+    workloadSweep: "kv-cache-fill",
+    benchmarkScope: "exhaustive",
+    deepContextValidation: true,
+    continueSessionId: "abc",
+  }), h.deps);
+  assert.equal(result.status, "completed");
+  assert.deepEqual(forceByPhase, [
+    { ids: ["baseline"], force: false },
+    { ids: ["resident"], force: true },
+  ]);
 });
 
 test("limited diagnostic retry keeps source bundles intact and stops after the first complete slower bundle", async () => {
@@ -266,6 +292,21 @@ test("catalog cleanup errors do not mask failed or aborted benchmark outcomes", 
     assert.equal(result.error, execution.error);
     assert.match(h.events.at(-2).message, /Catalog retention cleanup failed/);
   }
+});
+
+test("infrastructure execution errors still stop before report publication", async () => {
+  const h = harness({
+    async execute() {
+      h.calls.push("execute:baseline");
+      throw new Error("native telemetry unavailable");
+    },
+  });
+  await assert.rejects(
+    runGuidedWorkflow(options({ workloadSweep: "kv-cache-fill", benchmarkScope: "exhaustive" }), h.deps),
+    /native telemetry unavailable/,
+  );
+  assert.equal(h.calls.includes("diagnostics"), false);
+  assert.equal(h.calls.includes("publish"), false);
 });
 
 test("catalog cleanup errors do not mask an earlier planning exception", async () => {

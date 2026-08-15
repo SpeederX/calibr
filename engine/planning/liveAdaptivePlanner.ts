@@ -93,7 +93,7 @@ export async function resolveLiveAdaptiveCalibrations(
     const mmproj = meta.mmproj ? await fileStamp(meta.mmproj) : null;
     const kind = meta.is_moe ? "moe_planning" : "offload_planning";
     const planSettings = planningValue(cfg, kind);
-    const requestedKv = typeof planSettings.kv_type === "string" ? planSettings.kv_type : "q8_0";
+    const requestedKv = typeof planSettings.kv_type === "string" ? planSettings.kv_type : "f16";
     // PS applies this compatibility resolution to the MoE probe path only.
     const kvType = meta.is_moe
       ? (compatibleCacheType(requestedKv, runtime.capabilities.cacheTypesK) ?? requestedKv)

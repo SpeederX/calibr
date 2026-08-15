@@ -5,10 +5,11 @@ import { RESULTS_MENU_ITEMS, reduceResultsMenu } from "./resultsMenu.js";
 interface Props {
   onResults: () => void;
   onLogs: () => void;
+  onRegenerateReport: () => void;
   onExit: () => void;
 }
 
-export function ResultsMenuView({ onResults, onLogs, onExit }: Props) {
+export function ResultsMenuView({ onResults, onLogs, onRegenerateReport, onExit }: Props) {
   const [cursor, setCursor] = useState(0);
   useInput((input, key) => {
     const action = reduceResultsMenu(cursor, {
@@ -24,7 +25,9 @@ export function ResultsMenuView({ onResults, onLogs, onExit }: Props) {
         setCursor(action.cursor);
         break;
       case "select":
-        (action.target === "results" ? onResults : onLogs)();
+        if (action.target === "results") onResults();
+        else if (action.target === "logs") onLogs();
+        else onRegenerateReport();
         break;
       case "exit":
         onExit();

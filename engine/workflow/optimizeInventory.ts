@@ -35,7 +35,7 @@ export interface OptimizeInventoryEntry {
 }
 
 export interface OptimizeModelInventory {
-  /** v2 is legacy prefill + kv-fill coverage; v3 is canonical KV cache fill. */
+  /** v2 is historical split-workload coverage; v3 is canonical KV cache fill. */
   schema_version: 2 | 3;
   benchmark_scope: "optimize-model";
   bench_session_id: string;

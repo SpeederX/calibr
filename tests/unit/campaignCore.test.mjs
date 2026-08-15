@@ -175,8 +175,38 @@ test("vanilla max-context outcome skips lower anchors and q4 rescue is an explic
   assert.match(q4.extra_args, /--ctx-size 8192/);
   assert.match(q4.extra_args, /--cache-type-k q4_0 --cache-type-v q4_0/);
   assert.equal(q4.dynamic_plan_reason, "vanilla_capacity_rescue");
+  assert.equal(q4.workload_mode, null);
+  assert.equal(q4.configured_context_tokens, null);
+  assert.equal(q4.capacity_sweep_id, null);
   assert.equal(enqueueCampaignItem(rescueState, q4), true);
   assert.equal(enqueueCampaignItem(rescueState, q4), false);
+});
+
+test("legacy dynamic q4 rescue ignores schema-v16 capacity-control templates", () => {
+  const vanilla = item("vanilla", { control_kind: "vanilla" });
+  const capacityTemplate = item("capacity-template", {
+    workload_kind: "kv-cache-fill",
+    workload_mode: "capacity-control",
+    workload_target_tokens: 2048,
+    workload_eval_target_tokens: 128,
+    configured_context_tokens: 8192,
+    capacity_sweep_id: "model|context|kv=q8_0",
+  });
+  const state = createCampaignState([vanilla, capacityTemplate]);
+  nextCampaignCommand(state);
+  const events = recordCampaignOutcome(
+    state,
+    {
+      ok: false,
+      gguf_context_length: 8192,
+      failure: {
+        cause: "cuda_kv_cache_oom",
+        action: "reduce_kv_cache_or_context",
+      },
+    },
+    { supportsQ40Kv: true },
+  );
+  assert.deepEqual(events, []);
 });
 
 test("vanilla single-slot execution skips a redundant parallel1 control", () => {
@@ -227,4 +257,91 @@ test("compare-models keeps lower context candidates but still skips a redundant 
   const skipped = nextCampaignCommand(state);
   assert.equal(skipped.kind, "skip");
   assert.match(skipped.reason, /one slot/);
+});
+
+test("the first negative CUDA-buffer capacity control retains the boundary and skips larger controls in the same lane", () => {
+  const capacity = (id, context) => item(id, {
+    workload_id: "kv-cache-fill:capacity-control:2048",
+    workload_kind: "kv-cache-fill",
+    workload_mode: "capacity-control",
+    workload_target_tokens: 2048,
+    workload_eval_target_tokens: 128,
+    configured_context_tokens: context,
+    capacity_sweep_id: "m.gguf|q4|context|ngl=99|kv=f16",
+  });
+  const otherLane = capacity("q8-131k", 131072);
+  otherLane.capacity_sweep_id = "m.gguf|q4|context|ngl=99|kv=q8_0";
+  const state = createCampaignState([
+    capacity("f16-65k", 65536),
+    capacity("f16-131k", 131072),
+    otherLane,
+    capacity("f16-262k", 262144),
+  ]);
+
+  assert.equal(nextCampaignCommand(state).item.id, "f16-65k");
+  recordCampaignOutcome(state, {
+    ok: true,
+    eval_tps: 50,
+    prompt_n: 2048,
+    eval_n: 128,
+    workload_reused_tokens: 0,
+    cuda_buffer_headroom_mib: 17.7,
+  });
+  assert.equal(nextCampaignCommand(state).item.id, "f16-131k");
+  recordCampaignOutcome(state, {
+    ok: true,
+    eval_tps: 34,
+    prompt_n: 2048,
+    eval_n: 128,
+    workload_reused_tokens: 0,
+    cuda_buffer_headroom_mib: -180.3,
+  });
+
+  assert.equal(nextCampaignCommand(state).item.id, "q8-131k");
+  recordCampaignOutcome(state, {
+    ok: true,
+    eval_tps: 40,
+    prompt_n: 2048,
+    eval_n: 128,
+    workload_reused_tokens: 0,
+    cuda_buffer_headroom_mib: 300,
+  });
+  const skipped = nextCampaignCommand(state);
+  assert.equal(skipped.kind, "skip");
+  assert.equal(skipped.item.id, "f16-262k");
+  assert.match(skipped.reason, /declared CUDA-buffer deficit/);
+});
+
+test("an invalid negative-headroom gate cannot prune the lane or activate its KV fallback", () => {
+  const capacity = (id, context, extra = {}) => item(id, {
+    workload_id: "kv-cache-fill:capacity-control:2048",
+    workload_kind: "kv-cache-fill",
+    workload_mode: "capacity-control",
+    workload_target_tokens: 2048,
+    workload_eval_target_tokens: 128,
+    configured_context_tokens: context,
+    capacity_sweep_id: "m.gguf|q4|context|ngl=99|kv=f16",
+    ...extra,
+  });
+  const invalid = capacity("invalid-65k", 65536);
+  const fallback = capacity("q8-65k", 65536, {
+    capacity_sweep_id: "m.gguf|q4|context|ngl=99|kv=q8_0",
+    conditional_kind: "kv_rescue",
+    conditional_source_id: invalid.id,
+  });
+  const larger = capacity("f16-131k", 131072);
+  const state = createCampaignState([invalid, fallback, larger]);
+
+  assert.equal(nextCampaignCommand(state).item.id, invalid.id);
+  recordCampaignOutcome(state, {
+    ok: true,
+    prompt_n: 2048,
+    eval_n: 127,
+    workload_reused_tokens: 0,
+    cuda_buffer_headroom_mib: -180.3,
+  });
+  const skippedFallback = nextCampaignCommand(state);
+  assert.equal(skippedFallback.kind, "skip");
+  assert.equal(skippedFallback.item.id, fallback.id);
+  assert.equal(nextCampaignCommand(state).item.id, larger.id);
 });

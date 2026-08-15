@@ -111,7 +111,6 @@ function writeCampaignArtifacts(resultsDir) {
   mkdirSync(batsDir, { recursive: true });
   mkdirSync(join(resultsDir, "decisions"), { recursive: true });
   writeFileSync(join(resultsDir, "current", "recommendation.json"), "{}\n", "utf8");
-  writeFileSync(join(resultsDir, "current", "report.html"), "legacy report\n", "utf8");
   writeFileSync(join(resultsDir, "current", "report-v2.html"), "report v2\n", "utf8");
   writeFileSync(join(batsDir, "recommended.bat"), "@echo off\n", "utf8");
   writeFileSync(join(batsDir, "recommended.sh"), "#!/bin/sh\n", "utf8");
@@ -150,7 +149,6 @@ test("campaign cleanup removes temporary recommendation, reports, and both canon
     writeCampaignArtifacts(resultsDir);
     cleanupCampaignArtifacts({ resultsDir });
     assert.equal(existsSync(join(resultsDir, "current", "recommendation.json")), false);
-    assert.equal(existsSync(join(resultsDir, "current", "report.html")), false);
     assert.equal(existsSync(join(resultsDir, "current", "report-v2.html")), false);
     assert.equal(existsSync(join(resultsDir, "current", "launchers", "recommended.bat")), false);
     assert.equal(existsSync(join(resultsDir, "current", "launchers", "recommended.sh")), false);
@@ -158,8 +156,6 @@ test("campaign cleanup removes temporary recommendation, reports, and both canon
     writeCampaignArtifacts(resultsDir);
     cleanupCampaignArtifacts({ resultsDir, preserveRecommendation: true });
     assert.equal(existsSync(join(resultsDir, "current", "recommendation.json")), true);
-    assert.equal(existsSync(join(resultsDir, "current", "report.html")), false);
-
     assert.equal(existsSync(join(resultsDir, "current", "report-v2.html")), false);
     assert.equal(existsSync(join(resultsDir, "current", "launchers", "recommended.bat")), false);
     assert.equal(existsSync(join(resultsDir, "current", "launchers", "recommended.sh")), false);
@@ -167,7 +163,6 @@ test("campaign cleanup removes temporary recommendation, reports, and both canon
     writeCampaignArtifacts(resultsDir);
     cleanupCampaignArtifacts({ resultsDir, preserveRecommendation: true, preserveReports: true });
     assert.equal(existsSync(join(resultsDir, "current", "recommendation.json")), true);
-    assert.equal(existsSync(join(resultsDir, "current", "report.html")), true);
     assert.equal(existsSync(join(resultsDir, "current", "report-v2.html")), true);
     assert.equal(existsSync(join(resultsDir, "current", "launchers", "recommended.bat")), false);
     assert.equal(existsSync(join(resultsDir, "current", "launchers", "recommended.sh")), false);
@@ -203,7 +198,6 @@ test("campaign artifact snapshot restores exact bytes and prior absence", () => 
     const snapshot = captureCampaignArtifactSnapshot({ resultsDir });
 
     writeFileSync(join(resultsDir, "current", "recommendation.json"), "replacement\n", "utf8");
-    writeFileSync(join(resultsDir, "current", "report.html"), "replacement legacy\n", "utf8");
     writeFileSync(join(resultsDir, "current", "report-v2.html"), "replacement v2\n", "utf8");
     writeFileSync(join(resultsDir, "current", "launchers", "recommended.bat"), "replacement bat\n", "utf8");
     writeFileSync(join(resultsDir, "current", "launchers", "recommended.sh"), "replacement sh\n", "utf8");
@@ -213,7 +207,6 @@ test("campaign artifact snapshot restores exact bytes and prior absence", () => 
     restoreCampaignArtifactSnapshot(snapshot, { resultsDir });
 
     assert.equal(readFileSync(join(resultsDir, "current", "recommendation.json"), "utf8"), "{}\n");
-    assert.equal(readFileSync(join(resultsDir, "current", "report.html"), "utf8"), "legacy report\n");
     assert.equal(readFileSync(join(resultsDir, "current", "launchers", "recommended.bat"), "utf8"), "@echo off\n");
     assert.equal(existsSync(join(resultsDir, "current", "report-v2.html")), false);
     assert.equal(existsSync(join(resultsDir, "current", "launchers", "recommended.sh")), false);
@@ -240,7 +233,7 @@ test("campaign artifact snapshot restores canonical and provenance mtimes", () =
   const resultsDir = mkdtempSync(join(tmpdir(), "calibr-campaign-snapshot-mtime-"));
   try {
     writeCampaignArtifacts(resultsDir);
-    const reportPath = join(resultsDir, "current", "report.html");
+    const reportPath = join(resultsDir, "current", "report-v2.html");
     const policyPath = join(resultsDir, "decisions", "layer2-policy-input.json");
     writeFileSync(policyPath, "old policy\n", "utf8");
     const reportMtime = new Date("2020-01-02T03:04:05.000Z");

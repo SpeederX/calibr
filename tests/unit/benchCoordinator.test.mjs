@@ -254,6 +254,272 @@ test("canonical kv-cache-fill batch reuses one server per repetition and erases 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("capacity-control always runs an exact raw 2048-token gate with 128-token decode", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-capacity-control-"));
+  const requests = [];
+  try {
+    const out = await runBenchCoordinator({
+      item: {
+        id: "capacity-control",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 32768",
+        workload_kind: "kv-cache-fill",
+        workload_mode: "capacity-control",
+        workload_target_tokens: 999,
+        workload_eval_target_tokens: 7,
+        workload_start_tokens: 0,
+        row_role: "candidate",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        bench: {
+          prompt: "hi",
+          n_predict: 8,
+          port: 18080,
+          wait_sec_ready: 1,
+          warmup: false,
+        },
+      },
+      runs: 2,
+      minimalPolling: true,
+      eventFile: join(root, "events.log"),
+      logFile: join(root, "bench.log"),
+    }, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => child(),
+      waitReady: async () => ({ ready: true, loadMs: 1, reason: "ready" }),
+      collectSample: async () => metricSample(),
+      runHttp: async (payload) => {
+        requests.push(payload);
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 100,
+          timings: {
+            cache_n: 0,
+            prompt_n: 2048,
+            prompt_per_second: 1024,
+            prompt_ms: 2000,
+            predicted_n: 128,
+            predicted_per_second: 40,
+            predicted_ms: 3200,
+          },
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(out.ok, true);
+    assert.equal(requests.length, 2);
+    assert.ok(requests.every((request) => request.workloadMode === "capacity-control"));
+    assert.ok(requests.every((request) => request.workloadTargetTokens === 2048));
+    assert.ok(requests.every((request) => request.maxTokens === 128));
+    assert.ok(requests.every((request) => request.rawTokenMasterTarget === 2048));
+    assert.ok(requests.every((request) => request.eraseBeforeMeasured === true));
+    assert.ok(requests.every((request) => request.residentContextResponse === false));
+    assert.strictEqual(requests[0].rawTokenMasterRef, requests[1].rawTokenMasterRef);
+    assert.equal(out.result.workload_target_tokens, 2048);
+    assert.equal(out.result.workload_eval_target_tokens, 128);
+    assert.equal(out.result.workload_reused_tokens, 0);
+    assert.equal(out.result.workload_observed_tokens, 2048);
+    assert.equal(out.result.workload_cumulative_prompt_ms, 2000);
+    assert.equal(out.result.prompt_n, 2048);
+    assert.equal(out.result.eval_n, 128);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("resident-context batch extends one raw master and erases only the first checkpoint", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-resident-context-"));
+  const targets = [2048, 32768, 65536];
+  const promptMs = new Map([[2048, 10], [32768, 20], [65536, 30]]);
+  const requests = [];
+  let spawns = 0;
+  let warmups = 0;
+  let erases = 0;
+  try {
+    const rows = targets.map((target, index) => ({
+      item: {
+        id: `resident-${target}`,
+        run_config_id: "resident-shared",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 131072",
+        workload_kind: "kv-cache-fill",
+        workload_mode: "resident-context",
+        workload_target_tokens: target,
+        workload_eval_target_tokens: 7,
+        workload_start_tokens: index === 0 ? 0 : targets[index - 1],
+        row_role: "diagnostic",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        bench: {
+          prompt: "hi",
+          n_predict: 8,
+          port: 18080,
+          wait_sec_ready: 1,
+          warmup: true,
+        },
+      },
+      runs: 2,
+      eventFile: join(root, "events.log"),
+      appendEvents: true,
+      logFile: join(root, `resident-${target}.log`),
+    }));
+
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => {
+        spawns++;
+        return child();
+      },
+      waitReady: async () => ({ ready: true, loadMs: 1, reason: "ready" }),
+      collectSample: async () => metricSample(),
+      runHttp: async (payload) => {
+        requests.push(payload);
+        if (payload.warmup) warmups++;
+        if (payload.eraseBeforeMeasured !== false) erases++;
+        const target = payload.workloadTargetTokens;
+        const index = targets.indexOf(target);
+        const start = index === 0 ? 0 : targets[index - 1];
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 100,
+          timings: {
+            cache_n: start,
+            prompt_n: target - start,
+            prompt_per_second: 1000,
+            prompt_ms: promptMs.get(target),
+            predicted_n: 128,
+            predicted_per_second: 40,
+            predicted_ms: 3200,
+          },
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(spawns, 2);
+    assert.equal(warmups, 2);
+    assert.equal(erases, 2);
+    assert.equal(requests.length, 6);
+    assert.ok(requests.every((request) => request.workloadMode === "resident-context"));
+    assert.ok(requests.every((request) => request.maxTokens === 128));
+    assert.ok(requests.every((request) => request.rawTokenMasterTarget === 65536));
+    assert.ok(requests.every(
+      (request) => request.rawTokenMasterRef === requests[0].rawTokenMasterRef,
+    ));
+    assert.deepEqual(
+      requests.slice(0, 3).map((request) => request.eraseBeforeMeasured),
+      [true, false, false],
+    );
+    assert.deepEqual(
+      requests.slice(3, 6).map((request) => request.eraseBeforeMeasured),
+      [true, false, false],
+    );
+
+    assert.equal(out.outputs[0].result.workload_reused_tokens, 0);
+    assert.equal(out.outputs[0].result.workload_observed_tokens, 2048);
+    assert.equal(out.outputs[0].result.workload_cumulative_prompt_ms, 10);
+    assert.equal(out.outputs[1].result.workload_reused_tokens, 2048);
+    assert.equal(out.outputs[1].result.workload_observed_tokens, 30720);
+    assert.equal(out.outputs[1].result.workload_cumulative_prompt_ms, 30);
+    assert.equal(out.outputs[2].result.workload_reused_tokens, 32768);
+    assert.equal(out.outputs[2].result.workload_observed_tokens, 32768);
+    assert.equal(out.outputs[2].result.workload_cumulative_prompt_ms, 60);
+    assert.ok(out.outputs.every(
+      (output) => output.result.workload_eval_target_tokens === 128,
+    ));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a later resident-context checkpoint never retries on its potentially mutated slot", async () => {
+  const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-resident-no-retry-"));
+  const targets = [2048, 32768, 65536];
+  let httpCalls = 0;
+  try {
+    const rows = targets.map((target, index) => ({
+      item: {
+        id: `resident-no-retry-${target}`,
+        run_config_id: "resident-no-retry",
+        model: "X",
+        model_path: "x.gguf",
+        extra_args: "--ctx-size 131072",
+        workload_kind: "kv-cache-fill",
+        workload_mode: "resident-context",
+        workload_target_tokens: target,
+        workload_eval_target_tokens: 128,
+        workload_start_tokens: index === 0 ? 0 : targets[index - 1],
+        row_role: "diagnostic",
+      },
+      cfg: {
+        llama_server_exe: "llama-server",
+        bench: {
+          prompt: "hi",
+          n_predict: 8,
+          port: 18080,
+          wait_sec_ready: 1,
+          warmup: false,
+        },
+      },
+      runs: 1,
+      eventFile: join(root, "events.log"),
+      appendEvents: true,
+      logFile: join(root, `resident-no-retry-${target}.log`),
+    }));
+
+    const out = await runBenchCoordinatorBatch(rows, {
+      inspectLlama: () => testCapabilities,
+      spawnServer: () => child(),
+      waitReady: async () => ({ ready: true, loadMs: 1, reason: "ready" }),
+      collectSample: async () => metricSample(),
+      runHttp: async (payload) => {
+        httpCalls++;
+        if (payload.workloadTargetTokens === 32768) {
+          return {
+            ok: false,
+            status: 500,
+            total_request_ms: 10,
+            timings: null,
+            error: "fetch failed: ECONNRESET",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          total_request_ms: 10,
+          timings: {
+            cache_n: 0,
+            prompt_n: payload.workloadTargetTokens,
+            prompt_per_second: 100,
+            prompt_ms: 10,
+            predicted_n: 128,
+            predicted_per_second: 40,
+            predicted_ms: 3200,
+          },
+        };
+      },
+      sleep: async () => {},
+    });
+
+    assert.equal(httpCalls, 2);
+    assert.equal(out.outputs[0].ok, true);
+    assert.equal(out.outputs[1].ok, false);
+    assert.equal(out.outputs[1].attempts.length, 1);
+    assert.equal(out.outputs[1].failure?.cause, "transport_error");
+    assert.equal(out.outputs[2].ok, false);
+    assert.equal(out.outputs[2].runs.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("first canonical target retries a transport failure on the retained server", async () => {
   const root = mkdtempSync(join(tmpdir(), "calibr-coordinator-kv-retry-"));
   let spawns = 0;

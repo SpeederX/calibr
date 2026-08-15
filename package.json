@@ -33,7 +33,6 @@
     "config/config.default.json",
     "config/default_bench_presets.json",
     "config/models_catalog.json",
-    "templates/reports/v1/template.html",
     "templates/reports/v2/generated-template.html",
     "adapters/windows/bin",
     "README.md",
@@ -48,14 +47,13 @@
     "build:report-v2": "node scripts/build/build-report-v2.mjs",
     "typecheck:report-v2": "tsc -p tsconfig.report-v2.json --noEmit",
     "check:report-v2": "npm run typecheck:report-v2 && node scripts/build/build-report-v2.mjs --check",
-    "check-report-winner-policy": "node scripts/build/sync-report-winner-policy.mjs --check",
-    "prepack": "tsc && npm run check-report-winner-policy && npm run check:report-v2 && node scripts/release/verify-native-adapter-integrity.mjs",
+    "prepack": "tsc && npm run check:report-v2 && node scripts/release/verify-native-adapter-integrity.mjs",
     "dev": "tsx console/index.tsx",
     "start": "node dist/console/index.js",
     "uat:stream-overhead": "npm run build && node dist/engine/uat/streamingOverheadUatCli.js",
     "catalog:refresh": "node scripts/maintenance/refresh-catalog-metadata.mjs",
     "test:components": "tsc && npm run check:report-v2 && node tests/run-component-tests.mjs",
-    "test": "npm run build && npm run check-report-winner-policy && npm run check:report-v2 && node tests/smoke/all-options-keypress.mjs && node tests/package/smoke-install.mjs && node tests/run-component-tests.mjs"
+    "test": "npm run build && npm run check:report-v2 && node tests/smoke/all-options-keypress.mjs && node tests/package/smoke-install.mjs && node tests/run-component-tests.mjs"
   },
   "engines": {
     "node": ">=18"

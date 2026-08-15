@@ -120,6 +120,46 @@ test("parses compare-model exact paths and preserves their identity", () => {
   assert.equal(parsed.target.primaryKvProfile, "q8_0");
 });
 
+test("KV cache fill scopes are inferred for direct commands and deep validation is explicit", () => {
+  assert.equal(
+    parseGuidedWorkflowArgs(["all", "-WorkloadSweep", "kv-cache-fill"]).benchmarkScope,
+    "load-curves",
+  );
+  assert.equal(
+    parseGuidedWorkflowArgs([
+      "all",
+      "-WorkloadSweep", "kv-cache-fill",
+      "-FullSpeedCurve",
+    ]).benchmarkScope,
+    "exhaustive",
+  );
+  const deep = parseGuidedWorkflowArgs([
+    "all",
+    "-WorkloadSweep", "kv-cache-fill",
+    "-BenchmarkScope", "exhaustive",
+    "-DeepContextValidation",
+    "-ContinueSession", "session-a",
+  ]);
+  assert.equal(deep.deepContextValidation, true);
+  assert.equal(deep.continueSessionId, "session-a");
+  assert.throws(
+    () => parseGuidedWorkflowArgs([
+      "all",
+      "-WorkloadSweep", "kv-cache-fill",
+      "-DeepContextValidation",
+    ]),
+    /requires -ContinueSession/,
+  );
+  assert.throws(
+    () => parseGuidedWorkflowArgs(["all", "-ContinueSession", "session-a"]),
+    /requires -DeepContextValidation/,
+  );
+  assert.throws(
+    () => parseGuidedWorkflowArgs(["all", "-DeepContextValidation", "-ContinueSession", "session-a"]),
+    /requires an all run with a load-curves or exhaustive KV cache fill scope/,
+  );
+});
+
 test("accepts only runnable canonical workload values", () => {
   assert.equal(parseGuidedWorkflowArgs(["all", "-WorkloadSweep", "kv-cache-fill"]).workloadSweep, "kv-cache-fill");
   assert.throws(() => parseGuidedWorkflowArgs(["all", "-WorkloadSweep", "all"]), /unsupported value 'all'/);
@@ -144,6 +184,17 @@ test("accepts report publication inputs and PowerShell-compatible defaults", () 
   assert.equal(parsed.runs, 0);
   assert.equal(parsed.vramUsageWarningPct, -1);
   assert.equal(parsed.downloadRetention, "cleanup");
+  assert.equal(parsed.refreshCurrentReport, false);
+});
+
+test("parses report snapshot refresh only for the report command", () => {
+  const parsed = parseGuidedWorkflowArgs(["report", "-RefreshCurrent"]);
+  assert.equal(parsed.command, "report");
+  assert.equal(parsed.refreshCurrentReport, true);
+  assert.throws(
+    () => parseGuidedWorkflowArgs(["all", "-RefreshCurrent"]),
+    /supported only by the Node report command/,
+  );
 });
 
 test("parses one exact Node rerun and rejects raw or ambiguous forms", () => {

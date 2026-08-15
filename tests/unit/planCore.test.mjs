@@ -83,7 +83,7 @@ const optimizeTarget = {
   targetTokensProvenance: "guided-run-explicit",
   minimumObservedTokens: 59000,
   minimumObservedTokensProvenance: "guided-run-explicit",
-  primaryKvProfile: "q8_0",
+  primaryKvProfile: "f16",
   primaryKvProfileProvenance: "guided-run-explicit",
 };
 
@@ -94,12 +94,18 @@ test("invokePlan matches the PowerShell-equivalent mixed-sweep fixture", () => {
   assert.ok(plan.filter((p) => p.control_kind === "vanilla").every((p) => p.row_role === "raw_control"));
   assert.ok(plan.filter((p) => p.control_kind === "vanilla-matched").every((p) => p.row_role === "fair_control"));
   assert.ok(plan.filter((p) => p.workload_kind && p.workload_kind !== "baseline").every((p) => p.row_role === "diagnostic"));
-  assert.deepEqual(plan.filter((p) => !p.control_kind).map((p) => ({
-    id: p.id,
+  const candidates = plan.filter((p) => !p.control_kind);
+  const f16 = candidates.filter((p) => p.extra_args.includes("--cache-type-k f16 --cache-type-v f16"));
+  const q8 = candidates.filter((p) => p.extra_args.includes("--cache-type-k q8_0 --cache-type-v q8_0"));
+  assert.equal(f16.length, q8.length);
+  assert.ok(f16.every((p) => !p.conditional_kind));
+  assert.ok(q8.every((p) => p.conditional_kind === "kv_rescue"));
+  assert.deepEqual(q8.map((p) => ({
+    id: p.sweep === "context" ? p.id : p.id.replace(/_kv_q8_0$/, ""),
     model: p.model,
     level: p.level,
     sweep: p.sweep,
-    label: p.label,
+    label: p.sweep === "context" ? p.label : p.label.replace(/_kv=q8_0$/, ""),
     extra_args: p.extra_args,
   })), [
     {
@@ -199,7 +205,9 @@ test("invokePlan applies preset context caps and explicit context overrides", ()
     contextSizes: [8192, 16384, 65536],
   });
   assert.deepEqual(plan.filter((p) => !p.control_kind).map((p) => p.label), [
+    "Qwen3.5-4B Q4_K_M @ ctx=8192_kv=f16",
     "Qwen3.5-4B Q4_K_M @ ctx=8192_kv=q8_0",
+    "Qwen3.5-4B Q4_K_M @ ctx=16384_kv=f16",
     "Qwen3.5-4B Q4_K_M @ ctx=16384_kv=q8_0",
   ]);
 });
@@ -212,7 +220,7 @@ test("invokePlan keeps the model max-context anchor for vanilla comparison", () 
   assert.ok(labels.includes("Qwen3.5-4B Q4_K_M @ ctx=32768_kv=q8_0"));
   assert.ok(labels.includes("Qwen3.5-4B Q4_K_M @ ctx=131072_kv=q8_0"));
   assert.ok(plan.some((p) => p.control_kind === "vanilla-matched"
-    && p.label.includes("llama_cpp_matched_ctx=131072_parallel1_kv=q8_0")));
+    && p.label.includes("llama_cpp_matched_ctx=131072_parallel1_kv=f16")));
 });
 
 test("invokePlan keeps the model max-context anchor when it is already a default candidate", () => {
@@ -237,10 +245,10 @@ test("invokePlan keeps the model max-context anchor when it is already a default
   assert.ok(labels.includes("Qwen3.5-4B Q4_K_M @ ctx=32768_kv=q8_0"));
   assert.ok(labels.includes("Qwen3.5-4B Q4_K_M @ ctx=262144_kv=q8_0"));
   assert.ok(plan.some((p) => p.control_kind === "vanilla-matched"
-    && p.label.includes("llama_cpp_matched_ctx=262144_parallel1_kv=q8_0")));
+    && p.label.includes("llama_cpp_matched_ctx=262144_parallel1_kv=f16")));
 });
 
-test("long-context candidates keep q8 primary and generate same-context q4 rescue", () => {
+test("long-context candidates keep F16 primary and chain Q8 then Q4 capacity fallbacks", () => {
   assert.deepEqual(contextCandidateKv({ kv: "q8_0" }), {
     k: "q8_0", v: "q8_0", label: "kv=q8_0",
   });
@@ -271,19 +279,22 @@ test("long-context candidates keep q8 primary and generate same-context q4 rescu
     [],
     {},
   ).filter((item) => !item.control_kind);
-  const standard = planned.find((item) => item.label.includes("ctx=65536"));
+  const standard = planned.find((item) => item.label.includes("ctx=65536") && !item.conditional_kind);
   const longContextPrimary = planned.find((item) =>
     item.label.includes("ctx=131072") && !item.conditional_kind);
   const rescue = planned.find((item) =>
-    item.label.includes("ctx=131072") && item.conditional_kind === "kv_rescue");
-  assert.match(standard.extra_args, /--cache-type-k q8_0 --cache-type-v q8_0/);
-  assert.match(longContextPrimary.extra_args, /--cache-type-k q8_0 --cache-type-v q8_0/);
-  assert.match(longContextPrimary.label, /kv=q8_0/);
+    item.label.includes("ctx=131072") && item.label.includes("kv=q4_0_rescue"));
+  assert.match(standard.extra_args, /--cache-type-k f16 --cache-type-v f16/);
+  assert.match(longContextPrimary.extra_args, /--cache-type-k f16 --cache-type-v f16/);
+  assert.match(longContextPrimary.label, /kv=f16/);
   assert.match(rescue.extra_args, /--cache-type-k q4_0 --cache-type-v q4_0/);
-  assert.equal(rescue.conditional_source_id, longContextPrimary.id);
+  const q8 = planned.find((item) => item.label.includes("ctx=131072_kv=q8_0"));
+  assert.ok(q8);
+  assert.equal(q8.conditional_source_id, longContextPrimary.id);
+  assert.equal(rescue.conditional_source_id, q8.id);
   const maxContextPrimary = planned.find((item) =>
     item.label.includes("ctx=262144") && !item.conditional_kind);
-  assert.match(maxContextPrimary.extra_args, /--cache-type-k q8_0 --cache-type-v q8_0/);
+  assert.match(maxContextPrimary.extra_args, /--cache-type-k f16 --cache-type-v f16/);
   assert.ok(planned.some((item) =>
     item.label.includes("ctx=262144") && item.conditional_kind === "kv_rescue"));
 });
@@ -314,8 +325,8 @@ test("vanilla controls include raw default plus matched baselines and stay out o
       workload_kind: "baseline",
     },
     {
-      label: "Qwen3.5-4B Q4_K_M @ llama_cpp_matched_ctx=131072_parallel1_kv=q8_0",
-      extra_args: "--ctx-size 131072 --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0",
+      label: "Qwen3.5-4B Q4_K_M @ llama_cpp_matched_ctx=131072_parallel1_kv=f16",
+      extra_args: "--ctx-size 131072 --parallel 1 --cache-type-k f16 --cache-type-v f16",
       workload_kind: "baseline",
     },
   ]);
@@ -410,16 +421,71 @@ test("canonical KV cache fill profiles are target-ascending at a small context",
   ]);
 });
 
+test("dense exhaustive context planning emits fixed capacity controls and defers the resident curve", () => {
+  const experimentalCfg = {
+    ...cfg,
+    bench: { n_predict: 999 },
+    planning: {
+      ...cfg.planning,
+      workload_sweeps: {
+        capacity_control_prompt_tokens: 2048,
+        resident_context_checkpoints_tokens: [2048, 32768, 65536],
+        context_reserve_tokens: 512,
+      },
+    },
+  };
+  const plan = invokePlan(
+    [catalog[0]],
+    experimentalCfg,
+    modelsCatalog,
+    presets,
+    {
+      workloadSweep: "kv-cache-fill",
+      benchmarkScope: "exhaustive",
+    },
+  );
+  const controls = plan.filter((item) => item.workload_mode === "capacity-control");
+
+  assert.equal(controls.length, 8);
+  assert.ok(controls.every((item) => (
+    item.workload_id === "kv-cache-fill:capacity-control:2048"
+    && item.workload_target_tokens === 2048
+    && item.workload_eval_target_tokens === 128
+    && item.workload_start_tokens === 0
+    && item.row_role === "candidate"
+    && item.capacity_sweep_id
+  )));
+  assert.deepEqual(
+    [...new Set(controls.map((item) => item.configured_context_tokens))],
+    [16384, 32768, 65536, 131072],
+  );
+  assert.equal(
+    plan.some((item) => item.workload_mode === "resident-context"),
+    false,
+  );
+  assert.equal(
+    plan.some((item) => (
+      item.workload_kind === "kv-cache-fill"
+      && !item.workload_mode
+    )),
+    false,
+  );
+});
+
 test("MoE planning honors explicit context overrides", () => {
   const plan = invokePlan([catalog[1]], cfg, modelsCatalog, presets, {
     contextSizes: [65536, 131072],
   });
   const candidates = plan.filter((item) => !item.control_kind);
   assert.deepEqual(candidates.map((item) => item.label), [
-    "Qwen3.6-35B-A3B Q4_K_M @ ctx=65536_ncpumoe_28",
-    "Qwen3.6-35B-A3B Q4_K_M @ ctx=65536_ncpumoe_30",
-    "Qwen3.6-35B-A3B Q4_K_M @ ctx=131072_ncpumoe_28",
-    "Qwen3.6-35B-A3B Q4_K_M @ ctx=131072_ncpumoe_30",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=65536_ncpumoe_28_kv=f16",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=65536_ncpumoe_28_kv=q8_0",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=65536_ncpumoe_30_kv=f16",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=65536_ncpumoe_30_kv=q8_0",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=131072_ncpumoe_28_kv=f16",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=131072_ncpumoe_28_kv=q8_0",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=131072_ncpumoe_30_kv=f16",
+    "Qwen3.6-35B-A3B Q4_K_M @ ctx=131072_ncpumoe_30_kv=q8_0",
   ]);
   assert.ok(candidates.every((item) => !item.extra_args.includes("--ctx-size 16384")));
   assert.ok(candidates.some((item) => item.extra_args.includes("--ctx-size 131072 --gpu-layers 99 --n-cpu-moe 30")));
@@ -431,10 +497,14 @@ test("offload planning honors explicit context overrides", () => {
   });
   const candidates = plan.filter((item) => !item.control_kind);
   assert.deepEqual(candidates.map((item) => item.label), [
-    "Phi-4-reasoning-plus Q4_K_M @ ctx=32768_ngl_20",
-    "Phi-4-reasoning-plus Q4_K_M @ ctx=32768_ngl_24",
-    "Phi-4-reasoning-plus Q4_K_M @ ctx=65536_ngl_20",
-    "Phi-4-reasoning-plus Q4_K_M @ ctx=65536_ngl_24",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=32768_ngl_20_kv=f16",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=32768_ngl_20_kv=q8_0",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=32768_ngl_24_kv=f16",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=32768_ngl_24_kv=q8_0",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=65536_ngl_20_kv=f16",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=65536_ngl_20_kv=q8_0",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=65536_ngl_24_kv=f16",
+    "Phi-4-reasoning-plus Q4_K_M @ ctx=65536_ngl_24_kv=q8_0",
   ]);
   assert.ok(candidates.every((item) => !item.extra_args.includes("--ctx-size 16384")));
   assert.ok(candidates.some((item) => item.extra_args.includes("--ctx-size 65536 --gpu-layers 24")));
@@ -463,10 +533,15 @@ test("compare-models keeps the shallow placement sweep target-aligned without ta
   assert.ok(candidates.every((item) => item.target_context_tokens === 65536));
   assert.ok(candidates.every((item) => item.target_parallelism === 4));
   assert.ok(candidates.every((item) => item.target_primary_kv_profile === "f16"));
-  assert.ok(candidates.every((item) => item.placement_kv_profile === "f16"));
+  const f16Candidates = candidates.filter((item) => item.placement_kv_profile === "f16");
+  const q8Candidates = candidates.filter((item) => item.placement_kv_profile === "q8_0");
+  assert.ok(f16Candidates.length > 0);
+  assert.equal(q8Candidates.length, f16Candidates.length);
+  assert.ok(f16Candidates.every((item) => !item.conditional_kind));
+  assert.ok(q8Candidates.every((item) => item.conditional_kind === "kv_rescue"));
   assert.ok(candidates.every((item) => item.extra_args.lastIndexOf("--parallel 4") > item.extra_args.lastIndexOf("--parallel 1")));
-  assert.ok(candidates.every((item) => item.extra_args.endsWith("--cache-type-v f16")));
-  assert.equal(candidates.some((item) => item.conditional_kind === "kv_rescue"), false);
+  assert.ok(f16Candidates.every((item) => item.extra_args.endsWith("--cache-type-v f16")));
+  assert.ok(q8Candidates.every((item) => item.extra_args.endsWith("--cache-type-v q8_0")));
 });
 
 test("exact model paths select only the requested local models, independent of display-name regexes", () => {
@@ -475,7 +550,7 @@ test("exact model paths select only the requested local models, independent of d
     contextProvenance: "guided-run-explicit",
     parallelism: 1,
     parallelismProvenance: "guided-run-explicit",
-    primaryKvProfile: "q8_0",
+    primaryKvProfile: "f16",
     primaryKvProfileProvenance: "guided-run-explicit",
   };
   const plan = invokePlan(catalog, cfg, modelsCatalog, presets, {
@@ -534,8 +609,8 @@ test("optimize-model plans a same-placement baseline and KV cache fill target pl
     optimizeTarget,
     limitedPlacementTargetPolicy: "fastest-with-slower-retry",
   });
-  assert.equal(plan.length, 8);
-  assert.deepEqual([...new Set(plan.map((item) => item.run_config_id))].length, 4);
+  assert.equal(plan.length, 12);
+  assert.deepEqual([...new Set(plan.map((item) => item.run_config_id))].length, 6);
   for (const groupId of new Set(plan.map((item) => item.run_config_id))) {
     const rows = plan.filter((item) => item.run_config_id === groupId);
     assert.deepEqual(rows.map((item) => item.workload_id).sort(), ["baseline", "kv-cache-fill:60000"]);

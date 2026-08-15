@@ -24,6 +24,6 @@ Each app launch starts a new session section in `action-trace.log`. `session.end
 | configure llama path > save path | The user confirmed a custom `llama-server` path. | Write `llama_server_exe` to the local config. |
 | configure llama path > use cached llama.cpp | The user selected an auto-fetched cached build. | Use that cached `llama-server` path as the configured binary. |
 | configure llama path > delete cached llama.cpp | The user deleted an auto-fetched cached build. | Remove the cached build folder from `llama-bin/<build>/<flavor>`. |
-| results > open report | The user asked to open the generated HTML report. | Launch the OS browser command or record that `report.html` is missing/open failed. |
+| results > open report | The user asked to open the generated HTML report. | Launch the OS browser command or record that `report-v2.html` is missing/open failed. |
 | results > re-run selected config | The user re-ran one benchmark result. | Reconstruct and run that exact stored result through the Node coordinator with fresh measurements; it does not re-enter adaptive campaign pruning. |
 

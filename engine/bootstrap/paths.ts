@@ -11,7 +11,6 @@ export interface PackagePaths {
   configDefault: string;
   catalog: string;
   defaultPresets: string;
-  reportTemplate: string;
   reportV2Template: string;
   metricsAdapter: string;
   dialogAdapter: string;
@@ -35,7 +34,6 @@ function hasRequiredPackageResources(root: string): boolean {
   return existsSync(join(root, "config", "config.default.json"))
     && existsSync(join(root, "config", "models_catalog.json"))
     && existsSync(join(root, "config", "default_bench_presets.json"))
-    && existsSync(join(root, "templates", "reports", "v1", "template.html"))
     && existsSync(join(root, "templates", "reports", "v2", "generated-template.html"));
 }
 
@@ -75,7 +73,6 @@ export const packagePaths: PackagePaths = {
   configDefault: join(location.root, "config", "config.default.json"),
   catalog: join(location.root, "config", "models_catalog.json"),
   defaultPresets: join(location.root, "config", "default_bench_presets.json"),
-  reportTemplate: join(location.root, "templates", "reports", "v1", "template.html"),
   reportV2Template: join(location.root, "templates", "reports", "v2", "generated-template.html"),
   metricsAdapter: join(location.root, "adapters", "windows", "bin", "win32-x64", "calibr-metrics-adapter.exe"),
   dialogAdapter: join(location.root, "adapters", "windows", "bin", "win32-x64", "calibr-dialog-adapter.exe"),
@@ -151,7 +148,6 @@ export const CALIBR_RUNS_DIR = runtimePaths.runs;
 export const CALIBR_LOGS_DIR = runtimePaths.log;
 export const CALIBR_ACTION_TRACE = join(runtimePaths.log, "action-trace.jsonl");
 export const CALIBR_ACTION_TRACE_LOG = join(runtimePaths.log, "action-trace.log");
-export const CALIBR_REPORT = join(runtimePaths.current, "report.html");
 export const CALIBR_REPORT_V2 = join(runtimePaths.current, "report-v2.html");
 export const CALIBR_RECOMMENDATION = join(runtimePaths.current, "recommendation.json");
 export const CALIBR_DEFAULT_CFG = packagePaths.configDefault;

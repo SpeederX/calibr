@@ -75,7 +75,7 @@
     },
     "moe_planning": {
       "context_size": 16384,
-      "kv_type": "q8_0",
+      "kv_type": "f16",
       "runtime_reserve_mib": 512,
       "benchmark_offsets": [-3, -1, 0, 1, 2, 3],
       "benchmark_ratios": [0.5, 0.75],
@@ -91,7 +91,7 @@
     },
     "offload_planning": {
       "context_size": 16384,
-      "kv_type": "q8_0",
+      "kv_type": "f16",
       "runtime_reserve_mib": 512,
       "benchmark_offsets": [-6, -3, -1, 0, 1, 3],
       "max_probe_count": 4,
@@ -106,22 +106,23 @@
     "workload_sweeps": {
       "kv_cache_fill_micro_tokens": [2048],
       "kv_cache_fill_ratios": [0.25, 0.5, 0.75, 0.9],
+      "resident_context_checkpoints_tokens": [2048, 32768, 65536, 131072, 262144],
       "context_reserve_tokens": 512,
-      "_comment": "KV cache fill uses one 2048-token micro level plus 25/50/75/90% of the selected context, bounded by the usable token budget and deduplicated after token rounding. Every level starts from an erased slot and performs cold prompt processing followed by the configured generation. An 8-token resident-context response-latency probe runs immediately afterward on the still-resident context; it is advisory and never a ranking workload. For MoE, the baseline allocation sweep completes first and diagnostics run only on its empirical speed winner. Reserve leaves room for chat-template overhead, the resident probe suffix, and generated tokens."
+      "_comment": "Dense context sweeps in load-curves and exhaustive use an exact 2048-token raw prompt plus the configured 128-token decode at every context capacity that can contain the control. The largest valid control with non-negative declared CUDA-buffer headroom selects one progressive resident-context curve. Its configured checkpoints are clipped to the usable context budget and the exact maximum is appended. The older micro/ratio ladder remains active for placement/target diagnostic paths that have not yet adopted the experimental capacity protocol. Reserve leaves room for generated tokens."
     }
   },
 
   "context_candidates": [
-    { "ctx": 2048,   "kv": "q8_0" },
-    { "ctx": 4096,   "kv": "q8_0" },
-    { "ctx": 8192,   "kv": "q8_0" },
-    { "ctx": 16384,  "kv": "q8_0" },
-    { "ctx": 32768,  "kv": "q8_0" },
-    { "ctx": 65536,  "kv": "q8_0" },
-    { "ctx": 131072, "kv": "q8_0" },
-    { "ctx": 262144, "kv": "q8_0" }
+    { "ctx": 2048,   "kv": "f16" },
+    { "ctx": 4096,   "kv": "f16" },
+    { "ctx": 8192,   "kv": "f16" },
+    { "ctx": 16384,  "kv": "f16" },
+    { "ctx": 32768,  "kv": "f16" },
+    { "ctx": 65536,  "kv": "f16" },
+    { "ctx": 131072, "kv": "f16" },
+    { "ctx": 262144, "kv": "f16" }
   ],
-  "_comment_candidates": "Quality-first primary context policy. Every context target is attempted with q8_0/q8_0 first so context growth does not silently lower cache quality or introduce model/backend-specific Flash Attention requirements. q4_0/q4_0 is generated separately as a conditional same-context rescue and is never a default primary profile.",
+  "_comment_candidates": "F16/F16 is the primary control at every context target. q8_0/q8_0 is generated only as a same-context capacity fallback, except exhaustive scope where it is an additional measured profile; it never replaces the F16 control.",
   "_comment_candidates_low": "The 2048/4096/8192 rungs exist for frontier-scale models that cannot be held in RAM+VRAM and are served from a disk mapping. There, a cold KV cache fill at the old 16384 floor costs hours before producing any signal, so the sweep had no reachable low end and those models were effectively untestable. They are ordinary rungs, not a frontier-only mode: they also give small models a cheap short-context anchor. Adding them widens the default sweep from five contexts to eight, which lengthens ordinary runs -- drop the rungs you do not want rather than leaving a gap below 16384.",
 
   "max_context_cap": 262144,

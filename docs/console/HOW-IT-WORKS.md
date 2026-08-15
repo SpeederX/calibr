@@ -108,10 +108,11 @@ failure does not change campaign ownership.
      ctx+parallel=1+KV cache type. These isolate why llama.cpp defaults may be
      faster or slower than calibr's fully controlled profile and provide the
      preferred apples-to-apples uplift reference;
-   - quality-first context/KV sweep for models expected to fit: every primary
-     context target uses `q8_0/q8_0`; `q4_0/q4_0` is a conditional fallback at
-     the same run config after a uniquely linked higher-quality primary fails
-     with direct load/KV-allocation capacity evidence;
+   - every scope keeps an `f16/f16` primary context control. `q8_0/q8_0` is a
+     conditional same-config capacity fallback after its linked F16 source
+     fails with direct load/KV-allocation evidence; `exhaustive` also measures
+     q8_0 as a separate profile without replacing the F16 control. `q4_0/q4_0`
+     remains a later conditional capacity fallback;
    - when a preset caps the regular context sweep below the model's declared
      maximum context, keep one max-context anchor if it is allowed by the
      global config cap. This keeps the calibrated profile comparable with
@@ -130,7 +131,9 @@ failure does not change campaign ownership.
      around that measured cliff;
    - cap contexts at model metadata and selected policy limits;
    - attach either the baseline profile or an explicit `kv-cache-fill` target
-     to every measured config;
+     to every measured config. In dense/context `load-curves` and `exhaustive`,
+     replace eligible context baselines with the exact schema-v16
+     `capacity-control` request;
    - inspect the selected `llama-server --help`, adapt cache types to the
      values exposed by that build, and omit unsupported optional harness flags;
    - in `optimize-model`, plan the complete baseline allocation curve first;
@@ -159,17 +162,29 @@ sets can spend substantial time here before token generation begins.
      the model's declared max context, baseline mode skips lower regular
      context anchors and keeps `parallel=1` controls only when vanilla actually
      auto-parallelized above one slot;
-   - optionally warm up once, then erase the KV slot before measurement;
-   - for a KV cache fill curve, run the 2,048-token micro level plus
-     25/50/75/90% of selected context, bounded by the usable token budget and
-     deduplicated after token rounding;
-   - start every level from an erased slot and issue one normal-length streaming
-     request; use its server `prompt_n`, `prompt_ms`, and `prompt_tps` for the
-     cold KV cache fill and `eval_n`, `eval_ms`, and `eval_tps` for generation;
-   - immediately follow a successful level with an 8-token question against the
-     still-resident context; record client response latency, reused/recomputed
-     prompt evidence, and incremental prompt timing as advisory data only;
-   - erase the same slot before the next level instead of reloading the model;
+   - for every non-multimodal dense/context `load-curves` or `exhaustive`
+     capacity that can contain the fixed request, start an independent
+     lifecycle and measure the same exact raw 2,048-token prompt plus 128-token
+     decode control from an empty slot;
+   - accept a capacity control for edge selection only when it succeeds,
+     reuses zero prompt tokens, reports exact `prompt_n = 2048` and
+     `eval_n = 128`, and carries finite signed
+     `cuda_buffer_headroom_mib`;
+   - select the highest valid control with non-negative declared CUDA-buffer
+     headroom, retain the first valid control beyond that budget, and skip
+     larger controls in the same lane. Do not use shared memory,
+     `measurement_confidence`, percentages, relative speed, or interpolation
+     for this selection;
+   - stop the default pass after the fixed shallow controls and publish the
+     report. The post-run screen explains their limited coverage;
+   - only after explicit long-context depth validation, load the selected edge
+     once, erase its slot before the first progressive checkpoint, then extend
+     one deterministic raw prefix through the configured checkpoints without
+     further slot erases. Request the recorded decode budget, record
+     prompt/decode metrics at every checkpoint, and republish the same report;
+   - keep this experimental two-phase protocol limited to non-multimodal
+     dense/context `load-curves` and `exhaustive`; models paired with an
+     `mmproj` are excluded and Linux CUDA user acceptance testing is pending;
    - collect TTFT, TPOT, ITL, delivery, VRAM/RAM, process RAM, disk I/O, power,
      temperature, and utilization from the same measured run;
    - force fresh execution, full telemetry, and the complete planned GPU/CPU
@@ -198,15 +213,14 @@ sets can spend substantial time here before token generation begins.
      run-config coverage are missing;
    - keep resident-context response latency outside eligibility, ranking, and
      launcher selection;
-   - render the established full-history diagnostics surface at
-     `results/current/report.html` and the decision-first V2 dashboard at
-     `results/current/report-v2.html` from the same canonical rows, config, launchers,
+   - render the decision-first dashboard at `results/current/report-v2.html`
+     from the canonical rows, config, launchers,
      and precomputed policy decision. V2 embeds only the result rows linked to
      that session or comparison campaign; repeated run and telemetry blocks
      are omitted from the standalone dashboard;
    - generate `results/current/launchers/recommended.bat` or `recommended.sh` only
      when a configuration policy returns a unique winner. Multiple
-     Best-balanced alternatives and all V1 capability-class model decisions
+     Best-balanced alternatives and all capability-class model decisions
      produce no global launcher;
    - persist the same decision in `results/current/recommendation.json` for Ink;
    - during `compare-models`, write each deep model's local decision to a
@@ -220,14 +234,13 @@ sets can spend substantial time here before token generation begins.
      an evidence-based ETA when enough completed configs exist; the full raw log
      remains available for diagnosis;
 - expose both the benchmark leaderboard and retained run logs under the
-  CLI's `results` menu. The Report V2 leaderboard supports three
-  display-only grouping modes: by capability class (the default), overall
-  (flat), and by hardware fit. Only the default guarantees every table stays
-  inside one capability class; overall and by hardware fit are explicit
-  opt-ins that can place different capability classes, target depths,
-  contexts, parallelism, or KV profiles in one table, where position is a
-  display order, not a cross-class ranking. Grouping does not change
-  ranking, eligibility, or the recommendation.
+  CLI's `results` menu. The report scoreboard groups successful measured
+  candidates by exact model and exact comparable workload slice. It shows
+  capability-class or hardware-fit controls only when those recorded
+  dimensions divide the candidate set. Raw or matched controls, incomplete
+  measurements, and failed attempts use separate sections outside candidate
+  ordering. Sorting, filtering, and grouping do not change eligibility,
+  policy decisions, or the recommendation.
 
 The raw vanilla control receives only the model/support assets plus unavoidable
 benchmark harness arguments for localhost networking and temporary state. It
@@ -276,8 +289,9 @@ llama.cpp's canonical CLI registry lives in
 but calibr does not identify support from a hard-coded build-number table.
 The selected executable is the authority: calibr parses its `--help` output,
 records option aliases and the allowed K/V cache types, and validates every
-generated launch before starting the server. Unsupported cache requests fall
-back quality-first to `q8_0`, then `f16`; optional harness flags such as
+generated launch before starting the server. An unsupported required F16
+request fails explicitly; it is not silently substituted with q8_0. Optional
+harness flags such as
 `--cache-ram`, `--slot-save-path`, and `--no-warmup` are emitted only when the
 build exposes them. A missing required sweep flag produces an explicit
 compatibility failure instead of a misleading readiness timeout.
@@ -358,6 +372,12 @@ exact session ID/start it just produced and validated. `optimize-model` also
 uses `selection_mode = guided-inventory` and accepts only the exact inventory
 session, even when another result has a later timestamp.
 
+The Ink `results` menu also exposes `regenerate report`. This operation applies
+the current bundled template to the result, configuration, and policy snapshot
+already embedded in `results/current/report-v2.html`. It does not select a
+different session, recalculate the recommendation, modify its launcher, start
+llama-server, or rerun a benchmark.
+
 The diagnostic report keeps aggregate fields for every retained historical
 row, but it does not embed every raw sample from every run. Only the selected
 report session retains compact run timelines; those timelines keep the
@@ -387,49 +407,80 @@ The stage modules are useful implementation boundaries:
 | Node discovery | inspect model files and normalize metadata | `state/catalog.json` |
 | Node planner | expand models into candidate run configs | `state/plan.json` |
 | Node campaign + coordinator | schedule, execute, and measure configs | `results/runs/*.json` |
-| Node publisher + result policy | build reports and persist the canonical decision | `results/current/report-v2.html`, `results/current/report.html`, `results/current/recommendation.json`; one recommended launcher only for a unique configuration winner |
+| Node publisher + result policy | build the report and persist the canonical decision | `results/current/report-v2.html`, `results/current/recommendation.json`; one recommended launcher only for a unique configuration winner |
 
 These boundaries provide resume, cache, auditability, and focused tests. They
 do not imply that users should manually run four commands.
 
 ## Benchmark request
 
-Metric schema v15 makes cold `kv-cache-fill` the canonical target workload. One
-repetition of a consecutive, identically launched diagnostic ladder uses one
-llama-server load. Baseline rows and separately gated target rows are not folded
-into that lifecycle. After optional warm-up, every planned ladder level reuses
-the server process but starts from an erased slot:
+Metric schema v16 separates two diagnostic questions for non-multimodal
+dense/context `load-curves` and `exhaustive`. Models paired with an `mmproj`
+remain outside this initial protocol.
+
+Configured capacity-cost asks how the same small workload behaves when only the
+configured server context changes. Every context whose usable budget can
+contain the request receives an independent llama-server lifecycle, an empty
+slot, an exact raw 2,048-token prompt, and exactly 128 decode tokens. Direct
+raw tokens remove chat-template and token-target approximation from this
+control.
+
+An edge control is valid only when the request succeeds, cache reuse is zero,
+`prompt_n` equals 2,048, `eval_n` equals 128, and declared CUDA-buffer
+headroom is finite. calibr chooses the highest valid control with
+`cuda_buffer_headroom_mib >= 0`, retains the first valid negative-headroom
+control, and skips larger capacity controls in that lane. This selection does
+not consume WDDM shared memory,
+`measurement_confidence`, percentages, relative throughput, or interpolation.
+
+The optional resident-context curve then asks how one prefix behaves as it grows
+at that selected edge. The CLI offers this as an explicit post-report action
+because it can take substantially longer than the shallow controls. The
+follow-up reuses eligible shallow evidence and republishes the same canonical
+report; one llama-server lifecycle owns the complete curve:
 
 ```text
-server ready
+server ready at selected edge
   -> optional warm-up
   -> KV erase
-  -> cold KV cache fill + normal generation
-  -> resident-context response-latency probe (8 output tokens)
-  -> KV erase
-  -> next level
+  -> first raw-prefix checkpoint + recorded decode budget
+  -> extend the same resident prefix + recorded decode budget
+  -> repeat through the bounded checkpoint list
 ```
 
-Every row in that repetition retains the same resource baseline sampled before
-the shared server was loaded, plus the same model-ready shared-memory sample.
-Its request peaks remain level-specific. Reused rows record `load_ms = null`
-rather than inventing a zero load or rebasing RAM/VRAM/shared growth after the
-model is resident.
+The first checkpoint starts cold. Every later checkpoint uses the same slot and
+literal raw-token prefix without an erase. Each row records the previous
+checkpoint, observed cache reuse, newly processed prompt tokens, segment
+`prompt_ms`, cumulative prompt time, and the recorded decode metrics.
+A complete stored curve may be reused as one lane. If even one checkpoint is
+missing from cache, calibr reruns the complete lane in one new lifecycle; it
+never combines cached and fresh checkpoint segments.
+Every row also retains the lifecycle's pre-load resource baseline and
+model-ready shared-memory sample. Reused rows record `load_ms = null` rather
+than inventing a zero load or rebasing memory after the model is resident.
 
-Transient request failures retry on the same retained server. If that process
-exits after the repetition has already entered the ladder, calibr does not
-insert a newly loaded server midway through the series: the current level
-fails closed and higher levels are skipped. A failed first level can start a
-replacement process because no successful level from that repetition would be
-mixed with it.
+Schema-v16 rows identify this provenance with `workload_mode`,
+`configured_context_tokens`, `capacity_sweep_id`,
+`capacity_selected_source_id`, `capacity_relation`,
+`capacity_selection_kind`, and `workload_eval_target_tokens`. Progressive rows
+add `workload_start_tokens`, `workload_reused_tokens`,
+`workload_observed_tokens`, and `workload_cumulative_prompt_ms`.
 
-The cold request has the configured normal output length (128 tokens by
-default), deterministic sampling, `timings_per_token`, and continuous socket
-draining. Server `prompt_n`, `prompt_ms`, and `prompt_tps` describe cold KV
-construction at that level. Server `eval_n`, `eval_ms`, and `eval_tps` describe
-the following generation. The nested 8-token probe exists only to make the
-first visible output reliably observable; its eval rate is too short to be a
-sustained-speed claim and is not ranked. See
+The raw stream succeeds only after an explicit llama.cpp completion marker and
+final non-progress timings prove exact prompt coverage
+(`cache_n + prompt_n = submitted prompt tokens`) and the exact 128-token decode.
+A clean but partial EOF fails closed.
+
+The erased first checkpoint may use the normal request retry budget. Later
+checkpoints never retry a failed request on their retained slot: the server may
+already have committed partial prompt work, which would make a retry measure
+only the residual segment. The current checkpoint therefore fails closed and
+higher checkpoints are skipped. If the process exits after the curve begins,
+calibr likewise does not insert a newly loaded server midway.
+
+The configured absolute checkpoints default to 2,048, 32,768, 65,536, 131,072,
+and 262,144 tokens. calibr bounds and deduplicates them against the selected
+edge's usable token budget, then includes the largest valid target. See
 [METRICS.md](../reference/METRICS.md).
 
 On Windows, the WDDM sampler keeps both the existing baseline-adjusted shared
@@ -438,25 +489,25 @@ and at whole-run/request peaks. The raw totals make pre-existing and
 model-ready shared usage inspectable; they remain provenance only because the
 counter is system-wide and includes other applications.
 
-Opt-in workload curves use the largest valid context config for each model.
-Their ladder combines a 2,048-token micro level with 25/50/75/90% of selected
-context. Targets are bounded by the usable token budget, rounded to token
-counts, and deduplicated. Every level sends its token-targeted prompt cold, so the
-prompt timings are directly about filling an empty KV cache rather than
-extending or reusing a previously prepared prefix.
+Separately, the coordinator parses llama-server's per-device CUDA allocation
+contract. It sums model, KV, compute, and optional recurrent-state buffers
+across participating devices. `cuda_buffer_headroom_mib` is the minimum signed
+per-device free-minus-demand value. Both demand and headroom remain `null` when
+a participating device lacks its free, model, KV, or compute line. This log
+contract supplies the experimental capacity edge; WDDM shared memory does not.
 
-`workload_prompt_tokens` records the prompt calibr constructed after applying
-the chat template. The authoritative observed depth is llama-server
-`prompt_n`. Required coverage fails closed when `prompt_n` is missing or below
-the target contract's explicit `minimumObservedTokens`; a planned or
-tokenizer-side count cannot substitute for server evidence.
+Schema-v16 capacity controls and progressive checkpoints use raw token arrays,
+so `workload_prompt_tokens` equals `workload_target_tokens` and
+`workload_target_error_tokens` is zero. `workload_observed_tokens` retains
+llama-server `prompt_n`; `workload_reused_tokens` retains `cache_n`.
 
-Immediately after a successful cold level, the resident-context request sends
-the same context plus a short question and asks for 8 output tokens. It records
-how many tokens llama-server reused, how much prefix it recomputed, the new
-suffix size, incremental prompt timing, client time to first visible output,
-and total request time. This nested observation is advisory and never changes
-eligibility, ranking, recommendation, or the generated launcher.
+Targeted scopes retain the cold schema-v15-style `kv-cache-fill` workload
+without a `workload_mode`. For those rows, `workload_prompt_tokens` records the
+chat-templated prompt calibr constructed. Required coverage still fails closed
+when `prompt_n` is missing or below the explicit `minimumObservedTokens`.
+Their immediate 8-token `resident_context_response` request remains advisory
+and never changes eligibility, ranking, recommendation, or the generated
+launcher.
 
 The optional warm-up remains non-streaming. Its local HTTP transport uses the
 benchmark's configured request deadline as the authoritative deadline, without
@@ -484,12 +535,14 @@ policy returns `no-winner` with
 as inferior.
 
 Guided run exposes this as `benchmark scope`. `baseline` keeps the fast path.
-`baseline + load curves` maps to the cold KV cache fill ladder.
-`exhaustive` preserves the complete baseline GPU/CPU allocation curve instead
-of stopping after the measured speed peak
-starts descending. It still measures only the baseline on those run configs;
-it does not run the selected target workload for each one. These three
-diagnostic scopes publish measurements and reports with
+For dense/context sweeps, `baseline + load curves` maps to the fixed
+configured capacity controls and one selected-edge resident curve per
+evaluated lane.
+`exhaustive` uses the same two-phase context protocol and preserves the
+complete baseline GPU/CPU allocation curve instead of stopping after the
+measured speed peak starts descending. It still does not run a selected
+recommendation target on every run config. These three diagnostic scopes
+publish measurements and reports with
 `not-evaluated / recommendation_not_requested`; they do not ask the user for a
 recommendation category or eval floor and do not turn the absence of a target
 contract into `invalid_constraints`.
@@ -516,8 +569,9 @@ baseline-only group is omitted from winner reconstruction. A promoted target
 left planned, skipped, or missing still blocks a recommendation as incomplete
 coverage.
 
-Stored `prefill` and `kv-fill` rows remain readable as legacy results. They are
-not rewritten as `kv-cache-fill`, do not satisfy schema-v15 target coverage, and
+Historical `prefill` and `kv-fill` rows remain readable at the raw storage
+boundary. They are excluded from the current Ink and report surfaces, are not
+rewritten as `kv-cache-fill`, do not satisfy current target coverage, and
 are never compared with new rows as if their timings had the same meaning.
 
 `compare-models` is a Guided multi-stage orchestration rather than one Node
@@ -529,7 +583,7 @@ decision into explicit multi-session policy input, then invokes `report` for
 the final capability-class decisions. The Layer 2 policy evaluates those
 classes independently and never produces a global launcher.
 
-Guided `compare-models` V1 publishes that input and decision only after the
+Guided `compare-models` publishes that input and decision only after the
 complete shortlisted campaign is captured. Incomplete shallow capability or
 exact-identity evidence, a failed deep workflow, or an unlinked deep session
 stops the whole campaign; it does not publish unaffected classes as a partial
@@ -593,7 +647,7 @@ identity return `no-winner / incomplete_balanced_evidence`.
 The Guided `optimize-model` scope accepts one exact model, so its
 `right-sized` option uses only the within-model KV and target-eval tie-breaks.
 The cross-model capability ordering implemented by that policy is not exposed
-as a Guided comparison mode in V1. `compare-models` instead uses
+as a Guided comparison mode in the current product. `compare-models` instead uses
 `best-balanced-model`.
 
 Experimental `best-balanced-model` groups by exact GGUF total-parameter class.
@@ -604,7 +658,7 @@ frontier point; otherwise the report exposes the measured model alternatives.
 Exact parameter totals do not rank models within a class. Incomplete local
 coverage blocks the class, primary KV identities must agree, and an eligible
 f16/bf16 or q8 point suppresses Q4 rescue across that class. The optional class
-filter limits output groups but does not replace class grouping. V1 deliberately
+filter limits output groups but does not replace class grouping. The contract deliberately
 emits no global model winner or launcher across classes.
 
 Experimental `best-long-context` ranks target-eligible candidates by their validated run-config context in tokens. Eligibility is the same as `fastest-usable-eval`. Ties on equal context across different models return `ambiguous_top_candidates`; equal context within the same model breaks on the higher measured target eval.
@@ -630,10 +684,16 @@ engine deep-merges local values over the defaults; CLI and guided-session
 choices override the merged view without being persisted. Unsetting a local
 key removes that override and restores the default.
 
-`planning.workload_sweeps.kv_cache_fill_micro_tokens` and
-`planning.workload_sweeps.kv_cache_fill_ratios` define the cold fill ladder.
-`context_reserve_tokens` bounds every level. Resident-context output length is
-fixed at 8 tokens by the metric contract rather than exposed as a ranking knob.
+The capacity control is fixed at an exact 2,048-token raw prompt and 128 decode
+tokens; it is not a configuration knob.
+`planning.workload_sweeps.resident_context_checkpoints_tokens` defines the
+configurable absolute progressive checkpoint list.
+`context_reserve_tokens` bounds each resident target. The measured capacity
+protocol fixes decode at 128 tokens. Existing
+`kv_cache_fill_micro_tokens` and `kv_cache_fill_ratios` remain available to
+workload policies outside the initial dense/context capacity slice. The nested
+target-workload resident response remains fixed at 8 output tokens and is not a
+ranking knob.
 
 ## Main files
 
@@ -645,8 +705,8 @@ adapters/system/        system opener boundary
 adapters/windows/       Windows metrics and dialog adapters
 adapters/windows/native/ source for the separate Win32 metrics and dialog executables
 config/                 bundled defaults, catalog, presets, and local override location
-templates/reports/      V1 template plus modular/generated V2 report template
-scripts/build/          report-template build and policy synchronization
+templates/reports/      modular source and generated template for the current report
+scripts/build/          report-template generation and verification
 state/                  durable catalog, plan, calibration, and inventory artifacts
 cache/                  reusable local cache
 results/                run rows, decisions, current reports, and launchers

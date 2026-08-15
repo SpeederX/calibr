@@ -71,11 +71,30 @@ export type BenchCampaignProgress = Pick<
 const asRecord = (value: unknown): StoredBenchResult => (typeof value === "object" && value !== null ? value as StoredBenchResult : {});
 const numberOrNull = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 
+function observedMetric(value: unknown, unit: string): string {
+  const observed = numberOrNull(value);
+  return observed === null ? "-" : `${observed} ${unit}`;
+}
+
+function benchStatusLine(item: CampaignItem, result: StoredBenchResult): string {
+  return [
+    `${result.ok === true ? "[OK]" : "[FAIL]"} ${item.label}`,
+    `prompt=${observedMetric(result.prompt_tps, "tok/s")}`,
+    `eval=${observedMetric(result.eval_tps, "tok/s")}`,
+    `VRAM peak=${observedMetric(result.vram_peak_mib, "MiB")}`,
+  ].join(" | ");
+}
+
 function toCoreOutcome(result: StoredBenchResult): CampaignOutcome {
   const failure = asRecord(result.failure);
   return {
     ok: result.ok === true,
     eval_tps: numberOrNull(result.eval_tps),
+    prompt_n: numberOrNull(result.prompt_n),
+    eval_n: numberOrNull(result.eval_n),
+    workload_reused_tokens:
+      numberOrNull(result.workload_reused_tokens),
+    cuda_buffer_headroom_mib: numberOrNull(result.cuda_buffer_headroom_mib),
     gguf_context_length: numberOrNull(result.gguf_context_length),
     effective_context_size: numberOrNull(result.effective_context_size),
     effective_parallel_slots: numberOrNull(result.effective_parallel_slots),
@@ -194,7 +213,7 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
     if (!payload.exactRerun) applySpeed(result, state, item);
     if (status !== "missing") await store.write(item.id, result);
     outcomes.push({ item, status, result });
-    await append(payload.eventFile, `${coreOutcome.ok ? "[OK]" : "[FAIL]"} ${item.label}`);
+    await append(payload.eventFile, benchStatusLine(item, result));
     if (!coreOutcome.ok) {
       const failure = coreOutcome.failure;
       failures.push({ id: item.id, cause: failure?.cause ?? "unknown", action: failure?.action ?? "unknown", evidence: failure?.evidence ?? String(result.error ?? "benchmark failed") });
@@ -254,6 +273,107 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
       await store.remove(item.id);
       await append(payload.eventFile, `[MISSING] ${item.label} (${preflight.missing.join(", ")})`);
     } else {
+      const coordinatorPayloadFor = (
+        candidate: CampaignItem,
+      ): BenchCoordinatorPayload => ({
+        item: candidate as unknown as BenchItem,
+        cfg: payload.cfg,
+        runs: requestedRuns,
+        minimalPolling: payload.minimalPolling,
+        eventFile: payload.eventFile,
+        appendEvents: true,
+        logFile: join(payload.logsDir, `${candidate.id}.log`),
+        session: payload.session,
+      });
+      const isResidentDiagnostic = (candidate: CampaignItem): boolean =>
+        candidate.workload_kind === "kv-cache-fill"
+        && candidate.workload_mode === "resident-context"
+        && candidate.row_role === "diagnostic"
+        && !candidate.conditional_kind
+        && !candidate.mmproj_path
+        && candidate.run_config_id === item.run_config_id
+        && candidate.capacity_sweep_id === item.capacity_sweep_id;
+
+      if (isResidentDiagnostic(item)) {
+        const firstPayload = coordinatorPayloadFor(item);
+        const signature = llamaServerLaunchSignature(firstPayload);
+        const laneItems = [item];
+        // A resident curve is one measurement unit. Gather the complete
+        // consecutive lane before consulting cache so a partial hit can never
+        // split its retained server lifecycle.
+        for (let offset = state.cursor; offset < state.queue.length; offset++) {
+          const candidate = state.queue[offset];
+          if (!isResidentDiagnostic(candidate)) break;
+          const candidatePayload = coordinatorPayloadFor(candidate);
+          if (llamaServerLaunchSignature(candidatePayload) !== signature) break;
+          const candidatePreflight = preflightModelFiles(candidate, deps.fileExists);
+          if (!candidatePreflight.ok) break;
+          laneItems.push(candidate);
+        }
+
+        const cachedLane: StoredBenchResult[] = [];
+        for (const candidate of laneItems) {
+          const hit = await store.reusable({
+            id: candidate.id,
+            requestedRuns,
+            force: payload.force,
+            benchmarkScope: candidate.benchmark_scope,
+            session: payload.session ?? {},
+            item: candidate as unknown as BenchItem,
+          });
+          if (!hit) break;
+          cachedLane.push(hit.result);
+        }
+
+        if (cachedLane.length === laneItems.length) {
+          for (let index = 0; index < laneItems.length; index++) {
+            const laneItem = index === 0 ? item : (() => {
+              const next = nextCampaignCommand(state);
+              if (next.kind !== "run" || next.item.id !== laneItems[index].id) {
+                throw new Error("resident-context cache lane diverged from campaign eligibility");
+              }
+              return next.item;
+            })();
+            await append(payload.eventFile, `[CACHE] ${laneItem.label}`);
+            const completed = await completeItem(
+              laneItem,
+              cachedLane[index],
+              "cached",
+            );
+            if (completed) return completed;
+            if (cachedLane[index].ok !== true) break;
+          }
+          continue;
+        }
+
+        let batch: BenchCoordinatorBatchOutput;
+        try {
+          batch = await coordinatorBatch(
+            laneItems.map(coordinatorPayloadFor),
+          );
+        } catch (error: unknown) {
+          if (deps.abortSignal?.aborted) return abortedOutput();
+          throw error;
+        }
+        for (let index = 0; index < laneItems.length; index++) {
+          const laneItem = index === 0 ? item : (() => {
+            const next = nextCampaignCommand(state);
+            if (next.kind !== "run" || next.item.id !== laneItems[index].id) {
+              throw new Error("resident-context batch diverged from campaign eligibility");
+            }
+            return next.item;
+          })();
+          const completed = await completeItem(
+            laneItem,
+            batch.outputs[index].result as StoredBenchResult,
+            "run",
+          );
+          if (completed) return completed;
+          if (!batch.outputs[index].ok) break;
+        }
+        continue;
+      }
+
       const cached = await store.reusable({ id: item.id, requestedRuns, force: payload.force, benchmarkScope: item.benchmark_scope, session: payload.session ?? {}, item: item as unknown as BenchItem });
       if (cached) {
         result = cached.result;
@@ -262,16 +382,13 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
       } else {
         const isCanonicalDiagnostic = (candidate: CampaignItem) =>
           candidate.workload_kind === "kv-cache-fill"
+          && candidate.workload_mode !== "capacity-control"
           && candidate.row_role === "diagnostic"
           && !candidate.conditional_kind
           && !candidate.mmproj_path
           && candidate.run_config_id === item.run_config_id;
         if (isCanonicalDiagnostic(item)) {
-          const firstPayload: BenchCoordinatorPayload = {
-            item: item as unknown as BenchItem, cfg: payload.cfg, runs: requestedRuns,
-            minimalPolling: payload.minimalPolling, eventFile: payload.eventFile,
-            appendEvents: true, logFile: join(payload.logsDir, `${item.id}.log`), session: payload.session,
-          };
+          const firstPayload = coordinatorPayloadFor(item);
           const signature = llamaServerLaunchSignature(firstPayload);
           const batchItems = [item];
           // Only consecutive, already-unconditional queue rows are eligible.
@@ -280,10 +397,7 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
           for (let offset = state.cursor; offset < state.queue.length; offset++) {
             const candidate = state.queue[offset];
             if (!isCanonicalDiagnostic(candidate)) break;
-            const candidatePayload: BenchCoordinatorPayload = {
-              ...firstPayload, item: candidate as unknown as BenchItem,
-              logFile: join(payload.logsDir, `${candidate.id}.log`),
-            };
+            const candidatePayload = coordinatorPayloadFor(candidate);
             if (llamaServerLaunchSignature(candidatePayload) !== signature) break;
             const candidatePreflight = preflightModelFiles(candidate, deps.fileExists);
             if (!candidatePreflight.ok) break;
@@ -294,10 +408,9 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
           if (batchItems.length > 1) {
             let batch: BenchCoordinatorBatchOutput;
             try {
-              batch = await coordinatorBatch(batchItems.map((candidate) => ({
-                ...firstPayload, item: candidate as unknown as BenchItem,
-                logFile: join(payload.logsDir, `${candidate.id}.log`),
-              })));
+              batch = await coordinatorBatch(
+                batchItems.map(coordinatorPayloadFor),
+              );
             } catch (error: unknown) {
               if (deps.abortSignal?.aborted) return abortedOutput();
               throw error;
@@ -317,16 +430,7 @@ export async function runBenchCampaign(payload: BenchCampaignPayload, deps: Camp
         }
         let coordinated: BenchCoordinatorOutput;
         try {
-          coordinated = await coordinator({
-            item: item as unknown as BenchItem,
-            cfg: payload.cfg,
-            runs: requestedRuns,
-            minimalPolling: payload.minimalPolling,
-            eventFile: payload.eventFile,
-            appendEvents: true,
-            logFile: join(payload.logsDir, `${item.id}.log`),
-            session: payload.session,
-          });
+          coordinated = await coordinator(coordinatorPayloadFor(item));
         } catch (error: unknown) {
           if (deps.abortSignal?.aborted) return abortedOutput();
           throw error;

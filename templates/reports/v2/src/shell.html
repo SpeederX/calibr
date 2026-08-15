@@ -4,7 +4,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>calibr report V2</title>
+<title>calibr report</title>
 <link rel="icon" type="image/png" href="%%CALIBR_MARK_DATA_URI%%">
 <style>
 %%REPORT_V2_STYLES%%
@@ -14,16 +14,17 @@
 <a class="skip-link" href="#main-content">Skip to report content</a>
 <div class="app-shell">
 <aside class="sidebar">
-  <a class="brand" href="#summary" aria-label="calibr report overview">
+  <a class="brand" href="#verdict" aria-label="calibr report overview">
     <img class="brand-wordmark" src="%%CALIBR_WORDMARK_DATA_URI%%" alt="calibr">
   </a>
   <nav class="nav" aria-label="Report sections">
-    <a href="#summary" data-report-nav>Overview</a>
-    <a href="#leaderboard" data-report-nav>Leaderboard</a>
-    <a href="#decision" data-report-nav>Recommendations</a>
-    <a href="#coverage" data-report-nav>Validation</a>
+    <a href="#verdict" data-report-nav>Verdict</a>
+    <a href="#scoreboard" data-report-nav>Scoreboard</a>
+    <a href="#models" data-report-nav>Models</a>
+    <a href="#kv-curve" data-report-nav>Context curves</a>
     <a href="#comparison" data-report-nav>Compare</a>
-    <a href="#measured" data-report-nav>Measurements</a>
+    <a href="#frontier" data-report-nav>Frontier</a>
+    <a href="#failures" data-report-nav>Failures <span class="nav-count is-bad" id="nav-failures"></span></a>
     <a href="#details" data-report-nav>Run details</a>
   </nav>
   <div id="report-status" class="report-status info" role="status" aria-live="polite">
@@ -38,18 +39,52 @@
   </div>
 </header>
 <main id="main-content" tabindex="-1">
-  <div class="report-heading">
-    <div class="eyebrow">Report V2</div>
-    <h1 id="report-title">Measured recommendation</h1>
-    <p id="report-subtitle">Decision first, measured evidence second.</p>
-  </div>
-  <section id="summary"><h2 id="summary-heading">Run summary</h2><div id="summary-content"></div></section>
-  <section id="leaderboard"><h2>Measured leaderboard</h2><p class="lede">Explore absolute benchmark results in comparable workload slices, grouped by capability class by default so classes, target depths, contexts, parallelism, and KV profiles are never ranked across one another. Overall and by-hardware-fit are opt-in groupings that can mix capability classes in one table; this view never changes the recommendation.</p><div id="leaderboard-content"></div></section>
-  <section id="decision"><h2>Decision</h2><div id="decision-content"></div></section>
-  <section id="coverage"><h2>Target coverage</h2><p class="lede">Baseline and required target workloads recorded for recommendation evaluation, when requested.</p><div id="coverage-content"></div></section>
-  <section id="comparison"><h2>Compare measured options</h2><p class="lede">Select two measured model configurations. Absolute values are authoritative; the radar is a display-only view and does not change the recommendation.</p><div id="comparison-content"></div></section>
-  <section id="measured"><h2>Measured configurations</h2><p class="lede" id="measured-lede">A compact view of the selected benchmark session. Technical identifiers stay in row details.</p><div id="measured-content"></div></section>
-  <section id="details"><h2 id="details-heading">Run details</h2><div id="details-content"></div></section>
+  <section class="band" id="verdict">
+    <div class="report-heading">
+      <div class="eyebrow">calibr benchmark report</div>
+      <h1 id="report-title">Measured recommendation</h1>
+      <p id="report-subtitle">Decision first, measured evidence second.</p>
+    </div>
+    <div id="summary-content"></div>
+    <div id="decision-content"></div>
+    <details class="coverage-disclosure">
+      <summary>Target coverage and eligibility evidence</summary>
+      <p class="lede">Baseline and required target workloads recorded for recommendation evaluation, when requested.</p>
+      <div id="coverage-content"></div>
+    </details>
+  </section>
+  <section class="band" id="scoreboard">
+    <div class="band-head"><div><h2>Scoreboard</h2><p class="lede">Absolute measurements remain separated by workload depth, context, parallelism, and KV profile. Changing this view never changes the recommendation.</p></div></div>
+    <div id="leaderboard-content"></div>
+  </section>
+  <section class="band" id="models">
+    <div class="band-head"><div><h2>Configuration sweep by model</h2><p class="lede">Generation throughput across the measured GPU/CPU placement ladder, with the raw llama.cpp control shown separately when available.</p></div></div>
+    <div id="models-content"></div>
+  </section>
+  <section class="band" id="kv-curve">
+    <div class="band-head"><div><h2>Context capacity diagnostics</h2><p class="lede">Fresh-load controls reveal the configured-capacity cost and observed CUDA budget edge. When depth validation is explicitly requested, progressive checkpoints show prompt and generation behavior while context remains resident.</p></div></div>
+    <div id="kv-curve-content"></div>
+  </section>
+  <section class="band" id="comparison">
+    <div class="band-head"><div><h2>Compare two configurations</h2><p class="lede">Select two measured configurations. Use the absolute values for decisions; the radar only shows their relative shape.</p></div></div>
+    <div id="comparison-content"></div>
+  </section>
+  <section class="band" id="frontier">
+    <div class="band-head"><div><h2>Measured frontier</h2><p class="lede">Generation throughput against one selected resource measurement. Each point is an observation, not a score.</p></div></div>
+    <div id="frontier-content"></div>
+  </section>
+  <section class="band" id="failures">
+    <div class="band-head"><div><h2>Failures</h2><p class="lede">Runs that stopped without a valid measurement, grouped by the recorded failure reason.</p></div></div>
+    <div id="failures-content"></div>
+  </section>
+  <section class="band" id="measured">
+    <div class="band-head"><div><h2>All measurements</h2><p class="lede" id="measured-lede">The selected benchmark session, with filterable technical fields.</p></div></div>
+    <div id="measured-content"></div>
+  </section>
+  <section class="band" id="details">
+    <div class="band-head"><div><h2 id="details-heading">Run details</h2><p class="lede">Hardware, policy, session provenance, and report-generation details.</p></div></div>
+    <div id="details-content"></div>
+  </section>
 </main>
 </div>
 </div>

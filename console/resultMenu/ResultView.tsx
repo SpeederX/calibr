@@ -46,11 +46,7 @@ export function mainMeasurementSummary(result: Result): {
 } {
   const promptLabel = result.workload_kind === "kv-cache-fill"
     ? "KV cache fill"
-    : result.workload_kind === "prefill"
-      ? "legacy prefill"
-      : result.workload_kind === "kv-fill"
-        ? "legacy KV-fill"
-        : "prompt processing";
+    : "prompt processing";
   return {
     fill: `${promptLabel}: ${fmtMetric(result.prompt_n, 0)} tokens | ${fmtMetric(result.prompt_ms)} ms | ${fmtMetric(result.prompt_tps)} tokens/s`,
     generation: `generation: ${fmtMetric(result.eval_n, 0)} tokens | ${fmtMetric(result.eval_ms)} ms | ${fmtMetric(result.eval_tps)} tokens/s`,
@@ -166,15 +162,17 @@ function launchProfileFromResult(result: Result): string {
 export function workloadFromResult(result: Result): string {
   if (rowRoleFromResult(result) === "raw_control") return "raw llama.cpp control";
   if (rowRoleFromResult(result) === "fair_control") return "fair comparison control";
-  if (result.control_kind === "vanilla-adjacent") return "legacy matched diagnostic";
+  if (result.control_kind === "vanilla-adjacent") return "matched diagnostic";
   if (result.workload_kind === "kv-cache-fill") {
+    if (result.workload_mode === "capacity-control") {
+      return `configured capacity control ${result.configured_context_tokens ?? "?"} tok`;
+    }
+    if (result.workload_mode === "resident-context") {
+      return `resident-context checkpoint ${result.workload_target_tokens ?? "?"} tok`;
+    }
     return `KV cache fill ${result.workload_target_tokens ?? result.prompt_n ?? "?"} tok`;
   }
-  if (result.workload_kind === "prefill") return `legacy prefill ${result.workload_prompt_tokens ?? result.prefill_target_tokens ?? "?"} tok`;
-  if (result.workload_kind === "kv-fill") {
-    const cached = result.kv_fill_cached_tokens != null ? ` · ${result.kv_fill_cached_tokens} cached` : "";
-    return `legacy KV-fill ${result.workload_prompt_tokens ?? result.kv_fill_target_tokens ?? "?"} tok${cached}`;
-  }
+  if (result.workload_kind === "prefill" || result.workload_kind === "kv-fill") return "unsupported historical workload";
   return "baseline";
 }
 
@@ -233,9 +231,7 @@ function balancedAxisSummary(alternative: BalancedAlternative): string {
   if (!axes) return "absolute axes unavailable";
   const prepSource = axes.targetPreparationSource === "prompt_ms"
     ? "KV cache fill"
-    : axes.targetPreparationSource === "kv_fill_ms"
-      ? "legacy KV-fill"
-      : "legacy prefill";
+    : "historical preparation";
   return [
     "generation " + axes.targetEvalTps.toFixed(2) + " tok/s",
     prepSource + " " + Math.round(axes.targetPreparationMs) + " ms",
@@ -407,7 +403,11 @@ export function Layer2PolicySummary({ decision }: { decision: RecommendationDeci
 
 export function ResultView({ onExit, onRun }: Props) {
   const threshold = useMemo(() => getSharedThreshold(), []);
-  const results = useMemo<Result[]>(readResults, []);
+  const results = useMemo<Result[]>(
+    () => readResults().filter((result) =>
+      result.workload_kind !== "prefill" && result.workload_kind !== "kv-fill"),
+    [],
+  );
   const recommendation = useMemo<RecommendationDecision>(() => readRecommendationDecision(results), [results]);
   const groups = useMemo<ModelGroup[]>(() => groupByModel(results, recommendation), [results, recommendation]);
   const balanced = useMemo(() => balancedAlternatives(recommendation), [recommendation]);
@@ -582,6 +582,22 @@ function DetailView({
           <Text bold>{sel.label}</Text>
           <Text dimColor>row role: {rowRoleFromResult(sel)}</Text>
           <Text dimColor>workload: {workloadFromResult(sel)}</Text>
+          {sel.workload_mode === "capacity-control" && (
+            <Text dimColor>
+              configured capacity: {sel.configured_context_tokens ?? "â€”"} tok
+              {" | "}CUDA buffer headroom: {sel.cuda_buffer_headroom_mib ?? "â€”"} MiB
+              {" | "}{sel.capacity_relation ?? "unknown"}
+              {" | "}{sel.capacity_selection_kind ?? "not-selected"}
+            </Text>
+          )}
+          {sel.workload_mode === "resident-context" && (
+            <Text dimColor>
+              resident segment: {sel.workload_start_tokens ?? "â€”"} â†’ {sel.workload_target_tokens ?? "â€”"} tok
+              {" | "}reused {sel.workload_reused_tokens ?? "â€”"}
+              {" | "}processed {sel.workload_observed_tokens ?? "â€”"}
+              {" | "}cumulative prompt {sel.workload_cumulative_prompt_ms ?? "â€”"} ms
+            </Text>
+          )}
           <Text dimColor>launch profile: {launchProfileFromResult(sel)}</Text>
           {measurements && (
             <>
@@ -598,7 +614,6 @@ function DetailView({
           {sel.workload_kind && sel.workload_kind !== "baseline" && (
             <Text dimColor>
               preparation: {sel.workload_prepare_ms ?? "—"} ms · target error: {sel.workload_target_error_tokens ?? "—"} tok
-              {sel.kv_fill_ms != null ? ` · legacy KV-fill: ${sel.kv_fill_ms} ms` : ""}
             </Text>
           )}
           {calibrationFromResult(sel) && <Text color="magenta">{calibrationFromResult(sel)}</Text>}

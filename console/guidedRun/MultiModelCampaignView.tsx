@@ -210,7 +210,6 @@ function campaignLogName(): string {
 }
 
 const CAMPAIGN_CANONICAL_ARTIFACT_RELATIVE_PATHS = [
-  join("current", "report.html"),
   join("current", "report-v2.html"),
   join("current", "recommendation.json"),
   join("current", "launchers", "recommended.bat"),
@@ -242,7 +241,7 @@ export function cleanupCampaignArtifacts({
   ];
   if (!preserveRecommendation) paths.push(join(resultsDir, "current", "recommendation.json"));
   if (!preserveReports) {
-    paths.push(join(resultsDir, "current", "report.html"), join(resultsDir, "current", "report-v2.html"));
+    paths.push(join(resultsDir, "current", "report-v2.html"));
   }
   for (const path of paths) {
     try { rmSync(path, { force: true, maxRetries: 2, retryDelay: 20 }); }

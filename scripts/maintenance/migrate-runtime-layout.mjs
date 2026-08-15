@@ -125,6 +125,7 @@ async function archiveLegacy() {
 
 function archiveOnlyLegacyEntry(name) {
   return name === "reports"
+    || name === "report.html"
     || name === "repairs"
     || /^overnight-backup-/i.test(name)
     || /^report-v(?!2\.html$)/i.test(name)
@@ -138,7 +139,7 @@ function destinationForLegacyEntry(name) {
   if (name === "logs") return repoTarget("log");
   if (name === "downloaded-models") return repoTarget("cache", "downloaded-models");
   if (name === "llama-bin") return repoTarget("cache", "llama");
-  if (name === "report.html" || name === "report-v2.html" || name === "recommendation.json") return repoTarget("results", "current", name);
+  if (name === "report-v2.html" || name === "recommendation.json") return repoTarget("results", "current", name);
   if (name === "bats") return repoTarget("results", "current", "launchers");
   if (name === "diagnostics") return repoTarget("state", "diagnostics");
   if (name === "doctor-report.json") return repoTarget("state", "diagnostics", name);

@@ -46,8 +46,7 @@ for (const [name, path] of [
   ["default config", mod.packagePaths.configDefault],
   ["model catalog", mod.packagePaths.catalog],
   ["bench presets", mod.packagePaths.defaultPresets],
-  ["V1 report template", mod.packagePaths.reportTemplate],
-  ["V2 report template", mod.packagePaths.reportV2Template],
+  ["report template", mod.packagePaths.reportV2Template],
 ]) {
   check(`${name} is bundled`, existsSync(path), path);
 }

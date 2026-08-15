@@ -33,6 +33,13 @@ function item(overrides = {}) {
     level: "high",
     sweep: "context",
     workload_kind: "kv-cache-fill",
+    workload_mode: "resident-context",
+    configured_context_tokens: 65536,
+    capacity_sweep_id: "capacity-qwen35-q4km-f16",
+    capacity_selected_source_id: "qwen3.5-9b-q4km__ctx65536_f16",
+    capacity_selection_kind: "highest-confident",
+    workload_eval_target_tokens: 128,
+    workload_start_tokens: 32768,
     workload_target_tokens: 49152,
     conditional_kind: "kv_rescue",
     conditional_source_id: "qwen3.5-9b-q4km__ctx16384_q8_primary",
@@ -118,6 +125,8 @@ function run(i, vramPeak, sharedPeak, promptTps, evalTps) {
     cuda_model_mib: 5200,
     kv_cache_mib: 1024,
     compute_cuda_mib: 360,
+    cuda_buffer_demand_mib: [5090.3, 5100.3, 5080.3][i] ?? 5090.3,
+    cuda_buffer_headroom_mib: [2063.7, 2053.7, 2073.7][i] ?? 2063.7,
     compute_host_mib: 80,
     layers_offloaded: "33/33",
     effective_context_size: 4096,
@@ -127,6 +136,10 @@ function run(i, vramPeak, sharedPeak, promptTps, evalTps) {
     fit_status: "success",
     ttft_sec: 0.2 + i / 10,
     prompt_ms: 200 + i * 100,
+    workload_start_tokens: 32768,
+    workload_reused_tokens: 32700 + i * 10,
+    workload_observed_tokens: 16384 + i,
+    workload_cumulative_prompt_ms: 30000 + i * 1000,
     ttfr_ms: 100 + i * 20,
     e2e_ttft_ms: 180 + i * 60,
     total_request_ms: 3000 + i * 200,
@@ -199,6 +212,12 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.repeat_eval_tps, 55);
   assert.equal(result.eval_spread_pct, 32.7);
   assert.equal(result.workload_kind, "kv-cache-fill");
+  assert.equal(result.workload_mode, "resident-context");
+  assert.equal(result.configured_context_tokens, 65536);
+  assert.equal(result.capacity_sweep_id, "capacity-qwen35-q4km-f16");
+  assert.equal(result.capacity_selected_source_id, "qwen3.5-9b-q4km__ctx65536_f16");
+  assert.equal(result.capacity_selection_kind, "highest-confident");
+  assert.equal(result.workload_eval_target_tokens, 128);
   assert.equal(result.run_config_id, "qwen3.5-9b-q4km__ctx16384_q8");
   assert.equal(result.workload_id, "kv-cache-fill:49152");
   assert.equal(result.row_role, "diagnostic");
@@ -227,8 +246,14 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.target_selection_source_id, "qwen3.5-9b-q4km__ctx16384_q8_primary");
   assert.equal(result.target_shared_threshold_mib, 500);
   assert.equal(result.target_fingerprint, "preserved-campaign-fingerprint");
-  assert.equal(result.metric_schema_version, 15);
+  assert.equal(result.metric_schema_version, 16);
   assert.equal(result.eval_ms, 2600);
+  assert.equal(result.cuda_buffer_demand_mib, 5090.3);
+  assert.equal(result.cuda_buffer_headroom_mib, 2063.7);
+  assert.equal(result.workload_start_tokens, 32768);
+  assert.equal(result.workload_reused_tokens, 32710);
+  assert.equal(result.workload_observed_tokens, 16385);
+  assert.equal(result.workload_cumulative_prompt_ms, 31000);
   assert.deepEqual(result.resident_context_response, {
     ok: true,
     output_tokens: 8,
@@ -273,6 +298,51 @@ test("aggregateBenchResult preserves first run and computes median/peaks", () =>
   assert.equal(result.disk_read_peak_mb_s, 500);
   assert.equal(result.bench_session_id, "s1");
   assert.equal(result.llama_server_version, "b9999");
+});
+
+test("capacity-control aggregation fails closed when any repetition violates the exact gate", () => {
+  const capacityItem = item({
+    workload_mode: "capacity-control",
+    workload_target_tokens: 2048,
+    workload_eval_target_tokens: 128,
+    workload_start_tokens: 0,
+  });
+  const exactRuns = [0, 1, 2].map((index) => ({
+    ...run(index, 7000 + index * 10, 0, 400, 40),
+    prompt_n: 2048,
+    eval_n: 128,
+    workload_reused_tokens: 0,
+    workload_observed_tokens: 2048,
+    cuda_buffer_headroom_mib: 100 - index,
+  }));
+  const exact = aggregateBenchResult({
+    item: capacityItem,
+    cfg: cfg(),
+    runs: exactRuns,
+  });
+  assert.equal(exact.prompt_n, 2048);
+  assert.equal(exact.eval_n, 128);
+  assert.equal(exact.workload_reused_tokens, 0);
+  assert.equal(exact.cuda_buffer_headroom_mib, 99);
+
+  const mixed = aggregateBenchResult({
+    item: capacityItem,
+    cfg: cfg(),
+    runs: exactRuns.map((sample, index) => ({
+      ...sample,
+      ...(index === 1
+        ? {
+            prompt_n: 2047,
+            workload_reused_tokens: 1,
+            cuda_buffer_headroom_mib: null,
+          }
+        : {}),
+    })),
+  });
+  assert.equal(mixed.prompt_n, null);
+  assert.equal(mixed.eval_n, 128);
+  assert.equal(mixed.workload_reused_tokens, null);
+  assert.equal(mixed.cuda_buffer_headroom_mib, null);
 });
 
 test("aggregateBenchResult preserves vanilla control provenance", () => {
@@ -372,10 +442,12 @@ test("fit projection stays separate from observed failure classification", () =>
 
 test("parseLlamaServerStderr extracts buffers, offload, architecture, and fit", () => {
   const parsed = parseLlamaServerStderr([
+    "llama_prepare_model_devices: using device CUDA0 (NVIDIA GeForce RTX 2070) (0000:09:00.0) - 7154 MiB free",
     "CPU model buffer size = 100.50 MiB",
-    "CUDA0 model buffer size = 5200.25 MiB",
-    "CUDA0 KV buffer size = 1024.00 MiB",
-    "CUDA0 compute buffer size = 360.75 MiB",
+    "CUDA0 model buffer size = 4861.28 MiB",
+    "CUDA0 KV buffer size = 88.00 MiB",
+    "CUDA0 RS buffer size = 50.25 MiB",
+    "CUDA0 compute buffer size = 90.77 MiB",
     "CUDA_Host compute buffer size = 80.00 MiB",
     "offloaded 33/33 layers to GPU",
     "srv  llama_server: n_parallel is set to auto, using n_parallel = 4 and kv_unified = true",
@@ -386,10 +458,12 @@ test("parseLlamaServerStderr extracts buffers, offload, architecture, and fit", 
   ].join("\n"));
   assert.deepEqual(parsed, {
     cpu_model_mib: 100.5,
-    cuda_model_mib: 5200.25,
-    kv_cache_mib: 1024,
-    compute_cuda_mib: 360.75,
+    cuda_model_mib: 4861.28,
+    kv_cache_mib: 88,
+    compute_cuda_mib: 90.77,
     compute_host_mib: 80,
+    cuda_buffer_demand_mib: 5090.3,
+    cuda_buffer_headroom_mib: 2063.7,
     layers_offloaded: "33/33",
     effective_context_size: 4096,
     effective_parallel_slots: 4,
@@ -401,6 +475,34 @@ test("parseLlamaServerStderr extracts buffers, offload, architecture, and fit", 
   const unsupported = parseLlamaServerStderr("unknown model architecture: 'qwen-next'\nfailed to fit params");
   assert.equal(unsupported.unsupported_architecture, "qwen-next");
   assert.equal(unsupported.fit_status, "not_fit");
+  assert.equal(unsupported.cuda_buffer_demand_mib, null);
+  assert.equal(unsupported.cuda_buffer_headroom_mib, null);
+});
+
+test("parseLlamaServerStderr uses total demand and minimum per-device CUDA headroom", () => {
+  const parsed = parseLlamaServerStderr([
+    "using device CUDA0 (GPU A) - 8000 MiB free",
+    "using device CUDA1 (GPU B) - 12000 MiB free",
+    "CUDA0 model buffer size = 4000.00 MiB",
+    "CUDA0 KV buffer size = 1000.00 MiB",
+    "CUDA0 RS buffer size = 250.00 MiB",
+    "CUDA0 compute buffer size = 500.00 MiB",
+    "CUDA1 model buffer size = 7000.00 MiB",
+    "CUDA1 KV buffer size = 1000.00 MiB",
+    "CUDA1 compute buffer size = 750.00 MiB",
+  ].join("\n"));
+  assert.equal(parsed.cuda_buffer_demand_mib, 14500);
+  assert.equal(parsed.cuda_buffer_headroom_mib, 2250);
+});
+
+test("parseLlamaServerStderr leaves CUDA allocation evidence null when a buffer device is incomplete", () => {
+  const parsed = parseLlamaServerStderr([
+    "using device CUDA0 (GPU A) - 8000 MiB free",
+    "CUDA0 model buffer size = 4000.00 MiB",
+    "CUDA0 KV buffer size = 1000.00 MiB",
+  ].join("\n"));
+  assert.equal(parsed.cuda_buffer_demand_mib, null);
+  assert.equal(parsed.cuda_buffer_headroom_mib, null);
 });
 
 test("finalizeBenchRun keeps silent fit projection unknown regardless of shared allocation", () => {
@@ -697,7 +799,7 @@ test("buildReportRows assigns cold load and disk once per model", () => {
   assert.equal(rows[0].model_cold_load_ms, 1500);
   assert.equal(rows[0].model_cold_disk_read_peak_mb_s, 400);
   assert.equal(rows[1].model_cold_load_ms, 1500);
-  assert.equal(rows[1].metric_schema_version, 15);
+  assert.equal(rows[1].metric_schema_version, 16);
 });
 
 

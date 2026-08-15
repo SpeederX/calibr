@@ -20,6 +20,56 @@ test("20/19/18 dense offload stops the fourth row and persists only executed row
   assert.deepEqual(readdirSync(payload.runsDir).sort(), ["a.json", "b.json", "c.json"]);
 });
 
+test("completion status exposes aggregated prompt, eval, and VRAM metrics", async (t) => {
+  const { root, payload } = fixture([row("a")]);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const events = [];
+  await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinator: async ({ item }) => ({
+      ok: true,
+      runs: [],
+      result: {
+        ok: true,
+        id: item.id,
+        prompt_tps: 123.45,
+        eval_tps: 20,
+        vram_peak_mib: 4096,
+      },
+    }),
+    appendEvent: async (_path, line) => { events.push(line); },
+  });
+  assert.ok(events.includes(
+    "[OK] a | prompt=123.45 tok/s | eval=20 tok/s | VRAM peak=4096 MiB",
+  ));
+});
+
+test("completion status uses placeholders for unavailable metrics", async (t) => {
+  const { root, payload } = fixture([row("a")]);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const events = [];
+  await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinator: async ({ item }) => ({
+      ok: false,
+      runs: [],
+      result: {
+        ok: false,
+        id: item.id,
+        failure: {
+          cause: "request_timeout",
+          action: "skip_config_continue",
+          evidence: "timed out",
+        },
+      },
+    }),
+    appendEvent: async (_path, line) => { events.push(line); },
+  });
+  assert.ok(events.includes(
+    "[FAIL] a | prompt=- | eval=- | VRAM peak=-",
+  ));
+});
+
 test("cached rows participate in campaign decisions", async (t) => {
   const plan = [row("a"), row("b"), row("c"), row("d")]
     .map((item) => ({ ...item, sweep: "offload" }));
@@ -216,7 +266,7 @@ test("campaign cancellation preserves completed accounting and schedules no late
       };
     },
     appendEvent: async (_path, line) => {
-      if (line === "[OK] a") abortController.abort("user stopped campaign");
+      if (line.startsWith("[OK] a |")) abortController.abort("user stopped campaign");
     },
   });
   assert.equal(out.ok, false);
@@ -249,6 +299,78 @@ test("consecutive canonical diagnostics use one batch and persist each row", asy
   assert.equal(out.counts.ok, 3);
   assert.deepEqual(out.outcomes.map((entry) => entry.item.id), ["kv-1024", "kv-2048", "kv-4096"]);
   assert.deepEqual(readdirSync(payload.runsDir).sort(), ["kv-1024.json", "kv-2048.json", "kv-4096.json"]);
+});
+
+test("resident-context cache reuse is lane-atomic across a partial cache hit", async (t) => {
+  const targets = [2048, 32768, 64896];
+  const diagnostics = targets.map((target, index) => row(`resident-${target}`, {
+    run_config_id: "resident-shared",
+    workload_kind: "kv-cache-fill",
+    workload_id: `kv-cache-fill:resident-context:${target}`,
+    workload_mode: "resident-context",
+    workload_target_tokens: target,
+    workload_eval_target_tokens: 128,
+    workload_start_tokens: index === 0 ? 0 : targets[index - 1],
+    configured_context_tokens: 65536,
+    capacity_sweep_id: "model.gguf|q4|context|ngl=99|kv=f16",
+    capacity_selected_source_id: "capacity-edge",
+    capacity_relation: "within-observed-budget",
+    row_role: "diagnostic",
+    sweep: "context",
+    extra_args: "--ctx-size 65536 --gpu-layers 99 --cache-type-k f16 --cache-type-v f16",
+  }));
+  const { root, payload } = fixture(diagnostics);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(payload.runsDir, { recursive: true });
+  writeFileSync(
+    join(payload.runsDir, `${diagnostics[0].id}.json`),
+    JSON.stringify({ ok: true, id: diagnostics[0].id, runs: [{}] }),
+    "utf8",
+  );
+
+  let batches = 0;
+  let singles = 0;
+  const fresh = await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinator: async () => {
+      singles++;
+      throw new Error("resident-context rows must not run separately");
+    },
+    coordinatorBatch: async (rows) => {
+      batches++;
+      assert.deepEqual(rows.map(({ item }) => item.id), diagnostics.map(({ id }) => id));
+      return {
+        outputs: rows.map(({ item }) => ({
+          ok: true,
+          runs: [{ ok: true }],
+          attempts: [],
+          result: {
+            ok: true,
+            id: item.id,
+            eval_tps: 10,
+            runs: [{}],
+          },
+        })),
+      };
+    },
+  });
+  assert.equal(batches, 1);
+  assert.equal(singles, 0);
+  assert.deepEqual(fresh.outcomes.map(({ status }) => status), ["run", "run", "run"]);
+
+  const reused = await runBenchCampaign(payload, {
+    fileExists: () => true,
+    coordinator: async () => {
+      throw new Error("a complete cached resident lane must not run");
+    },
+    coordinatorBatch: async () => {
+      throw new Error("a complete cached resident lane must not rerun");
+    },
+  });
+  assert.deepEqual(
+    reused.outcomes.map(({ status }) => status),
+    ["cached", "cached", "cached"],
+  );
 });
 
 test("different launch signatures and conditional diagnostics never join a batch", async (t) => {

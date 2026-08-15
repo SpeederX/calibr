@@ -10,18 +10,25 @@ const scriptMatch = template.match(/<script>([\s\S]*?)<\/script>/);
 assert.ok(scriptMatch, "V2 template must contain one script block");
 
 const session = { bench_session_id:"v2-smoke", bench_session_started_at:"2026-07-14T12:00:00.000Z" };
-const baseline = (id, evalTps, vram, ram) => ({
-  id, model:"Gemma 4 26B A4B", ok:true, eval_tps:evalTps,
+const baseline = (id, evalTps, vram, systemRamPressure, residentRam) => ({
+  id, run_config_id:id, workload_id:"baseline", workload_kind:"baseline",
+  model:"Gemma 4 26B A4B", model_path:"C:\\models\\gemma-4.gguf", ok:true,
+  prompt_ms:120, prompt_tps:evalTps * 100, eval_tps:evalTps,
   requested_context_size:131072, requested_parallel:1,
   requested_cache_type_k:"q8_0", requested_cache_type_v:"q8_0",
   vram_total_peak_mib:vram, vram_baseline_mib:800,
-  ram_used_peak_mib:ram, shared_peak_mib:120,
+  ram_used_peak_mib:systemRamPressure,
+  process_working_set_peak_mib:residentRam,
+  shared_peak_mib:120,
   shared_baseline_mib:50, shared_model_ready_mib:140,
   shared_total_peak_mib:180, shared_request_peak_mib:170,
   extra_args:`--ctx-size 131072 --gpu-layers ${id === "internal-a" ? 25 : 26} --cache-type-k q8_0 --cache-type-v q8_0`,
   ...session,
 });
-const rows = [baseline("internal-a", 12.4, 7900, 5300), baseline("internal-b", 12.1, 7500, 5800)];
+const rows = [
+  baseline("internal-a", 12.4, 7900, 5300, 20034),
+  baseline("internal-b", 12.1, 7500, 5800, 20336),
+];
 const candidate = (index, axes, betterOn, worseOn) => ({
   candidate:{
     runConfigId:rows[index].id, model:rows[index].model,
@@ -69,12 +76,18 @@ new Function("document", script)(document);
 const decisionHtml = elements.get("decision-content").innerHTML;
 const coverageHtml = elements.get("coverage-content").innerHTML;
 const comparisonHtml = elements.get("comparison-content").innerHTML;
-assert.match(decisionHtml, /Faster generation \+ Lower RAM/i);
+assert.match(decisionHtml, /Faster generation \+ Lower system RAM pressure/i);
 assert.match(decisionHtml, /Lower VRAM \+ Faster KV cache fill/i);
+assert.match(decisionHtml, /Process resident RAM peak/i);
+assert.match(decisionHtml, /System RAM pressure Δ/i);
+assert.match(decisionHtml, /20,034 MiB/i);
+assert.match(decisionHtml, /5,300 MiB/i);
 assert.match(decisionHtml, /Shared system total: before server 50 MiB; model ready 140 MiB; whole-run peak 180 MiB; request peak 170 MiB/i);
 assert.doesNotMatch(decisionHtml, /<h3[^>]*>\s*(?:internal-a|internal-b)/i);
 assert.match(coverageHtml, /Measured/);
 assert.match(comparisonHtml, /generation -0\.3 tokens\/s/i);
+assert.match(comparisonHtml, /Prompt read speed/i);
+assert.match(comparisonHtml, /normalized 0\.9/i);
 assert.match(comparisonHtml, /VRAM -400 MiB/i);
 assert.match(comparisonHtml, /id="compare-option-first"/i);
 assert.match(comparisonHtml, /id="compare-option-second"/i);
@@ -82,14 +95,37 @@ assert.match(comparisonHtml, /class="compare-card/i);
 assert.match(comparisonHtml, /class="radar-shape-a"/i);
 assert.match(comparisonHtml, /12\.4 tokens\/s/i);
 assert.match(comparisonHtml, /7,100 MiB/i);
+assert.match(comparisonHtml, /Process resident RAM peak/i);
+assert.match(comparisonHtml, /Median of the per-run peak physical working set observed for the llama-server process/i);
+assert.match(comparisonHtml, /resident RAM \+302 MiB/i);
+assert.match(comparisonHtml, /20,034 MiB/i);
+assert.match(comparisonHtml, /20,336 MiB/i);
+assert.doesNotMatch(comparisonHtml, /5,300 MiB|5,800 MiB/i);
 assert.match(comparisonHtml, /higher is better/i);
 assert.match(comparisonHtml, /lower is better/i);
 assert.match(comparisonHtml, /never used by the winner policy/i);
 const measuredHtml = elements.get("measured-content").innerHTML;
+const leaderboardHtml = elements.get("leaderboard-content").innerHTML;
 assert.match(measuredHtml, /id="measured-filter"/i);
 assert.match(measuredHtml, /data-sort-key="evalTps"/i);
 assert.match(measuredHtml, /data-column-toggle/i);
 assert.match(measuredHtml, /Visible columns/i);
+assert.match(measuredHtml, /aria-live="polite"/i);
+assert.doesNotMatch(measuredHtml + leaderboardHtml, />sort<\/span>/i);
+assert.match(measuredHtml, /class="sort-marker"[^>]*>[↑↓↕]</i);
+assert.doesNotMatch(leaderboardHtml, /class="sort-marker"/i);
+assert.match(leaderboardHtml, /Sort candidates/i);
+assert.match(measuredHtml, /Process resident RAM peak/i);
+assert.match(measuredHtml, /System RAM pressure Δ/i);
+assert.match(leaderboardHtml, /Resident RAM/i);
+assert.match(leaderboardHtml, /System RAM Δ/i);
+for (const tableHtml of [measuredHtml, leaderboardHtml]) {
+  assert.match(tableHtml, /20,034 MiB/i);
+  assert.match(tableHtml, /5,300 MiB/i);
+}
+const frontierHtml = elements.get("frontier-content").innerHTML;
+assert.match(frontierHtml, /View plotted values \(2\)/i);
+assert.match(frontierHtml, /Values plotted for generation throughput against Resident RAM/i);
 const hardwareHtml = elements.get("hardware-content").innerHTML;
 const reportStatusHtml = elements.get("report-status").innerHTML;
 assert.match(hardwareHtml, /Test GPU/i);
@@ -192,7 +228,8 @@ const fastestComparison = fastestReport.get("comparison-content").innerHTML;
 assert.match(fastestComparison, /31\.25 tokens\/s/i);
 assert.match(fastestComparison, /4\.32 s/i);
 assert.match(fastestComparison, /6,123 MiB/i);
-assert.match(fastestComparison, /2,345 MiB/i);
+assert.match(fastestComparison, /20,034 MiB/i);
+assert.doesNotMatch(fastestComparison, /2,345 MiB|2,456 MiB/i);
 assert.doesNotMatch(fastestComparison, /7,900 MiB/i);
 assert.match(fastestComparison, /GPU offload 91 layers/i);
 assert.match(fastestComparison, /CPU expert offload 17 layers/i);
@@ -200,7 +237,7 @@ assert.match(fastestComparison, /GPU offload 88 layers/i);
 assert.match(fastestComparison, /CPU expert offload 9 layers/i);
 assert.match(fastestComparison, /radar-axis unavailable/i);
 assert.match(fastestComparison, /\(unavailable\)/i);
-assert.match(fastestComparison, /Dashed axes are unavailable/i);
+assert.match(fastestComparison, /Dashed axes lack comparable data/i);
 assert.match(fastestComparison, /not comparable/i);
 
 const dominatedRow = {
@@ -390,7 +427,6 @@ assert.match(layer2Details, /Linked session 1/i);
 assert.match(layer2Details, /deep-qwen-q4/i);
 assert.match(layer2Details, /deep-qwen-q8/i);
 assert.match(layer2Details, /deep-gemma/i);
-assert.equal(layer2.get("summary-heading").textContent, "Campaign summary");
 assert.equal(layer2.get("details-heading").textContent, "Campaign details");
 assert.match(layer2.get("measured-lede").textContent, /campaign sessions/i);
 assert.match(layer2.get("report-subtitle").textContent, /across 3 linked sessions/i);
@@ -471,18 +507,117 @@ const diagnosticPolicy = {
   balancedFrontier:[],
 };
 const diagnosticReport = renderV2(diagnosticPolicy, [qwenRow]);
-assert.match(diagnosticReport.get("decision-content").innerHTML, /Recommendation not evaluated/i);
-assert.match(diagnosticReport.get("decision-content").innerHTML, /No recommendation policy was requested or evaluated/i);
-assert.match(diagnosticReport.get("summary-content").innerHTML, /diagnostic benchmark measurements/i);
+const diagnosticDecisionHtml = diagnosticReport.get("decision-content").innerHTML;
+assert.match(diagnosticDecisionHtml, /Recommendation not evaluated/i);
+assert.match(diagnosticDecisionHtml, /No recommendation policy was requested or evaluated/i);
+assert.equal(
+  (diagnosticDecisionHtml.match(/No recommendation policy was requested or evaluated/gi) || []).length,
+  1,
+);
+assert.match(diagnosticReport.get("summary-content").innerHTML, /selected diagnostic benchmark session/i);
 assert.match(diagnosticReport.get("report-subtitle").textContent, /Diagnostic benchmark/i);
-assert.doesNotMatch(diagnosticReport.get("decision-content").innerHTML, /No configuration met the target/i);
+assert.doesNotMatch(diagnosticDecisionHtml, /No configuration met the target/i);
+assert.doesNotMatch(diagnosticReport.get("report-title").textContent, /\.gguf/i);
+
+const diagnosticSession = {
+  bench_session_id:"diagnostic-comparison",
+  bench_session_started_at:"2026-07-14T15:00:00.000Z",
+};
+const diagnosticFailed = {
+  ...qwenRow,
+  ...diagnosticSession,
+  id:"diagnostic-failed-first",
+  ok:false,
+  eval_tps:null,
+  prompt_tps:null,
+  requested_n_cpu_moe:23,
+};
+const diagnosticMeasured = {
+  ...qwenRow,
+  ...diagnosticSession,
+  id:"diagnostic-measured",
+  requested_n_cpu_moe:29,
+};
+const diagnosticControl = {
+  ...qwenRow,
+  ...diagnosticSession,
+  id:"diagnostic-control",
+  control_kind:"vanilla",
+  requested_n_cpu_moe:null,
+  requested_gpu_layers:null,
+  extra_args:"",
+};
+const diagnosticComparisonReport = renderV2(
+  diagnosticPolicy,
+  [diagnosticFailed, diagnosticMeasured, diagnosticControl],
+);
+const diagnosticComparisonHtml = diagnosticComparisonReport.get("comparison-content").innerHTML;
+const selectedComparisonOptions = [...diagnosticComparisonHtml.matchAll(/<option[^>]* selected>([^<]+)<\/option>/g)]
+  .map(match => match[1]);
+assert.equal(selectedComparisonOptions.length, 2);
+assert.ok(selectedComparisonOptions.every(label => !/23 layers/i.test(label)));
+assert.match(diagnosticComparisonHtml, /<optgroup label="Measured configurations">/i);
+assert.match(diagnosticComparisonHtml, /<optgroup label="Failed or incomplete measurements">/i);
+assert.match(diagnosticComparisonHtml, /data-radar-value=/i);
+const diagnosticScoreboardHtml = diagnosticComparisonReport.get("leaderboard-content").innerHTML;
+assert.equal((diagnosticScoreboardHtml.match(/data-scoreboard-role="candidate"/g) || []).length, 1);
+assert.equal((diagnosticScoreboardHtml.match(/data-scoreboard-role="control"/g) || []).length, 1);
+assert.equal((diagnosticScoreboardHtml.match(/data-scoreboard-role="failed"/g) || []).length, 1);
+assert.match(diagnosticScoreboardHtml, /data-scoreboard-section="candidates"/i);
+assert.match(diagnosticScoreboardHtml, /data-scoreboard-section="control"/i);
+assert.match(diagnosticScoreboardHtml, /data-scoreboard-section="failed"/i);
+assert.match(diagnosticScoreboardHtml, /data-scoreboard-section="failed"><summary><h3>/i);
+assert.doesNotMatch(diagnosticScoreboardHtml, /id="leaderboard-capability"/i);
+assert.doesNotMatch(diagnosticScoreboardHtml, /id="leaderboard-model"/i);
+assert.doesNotMatch(diagnosticScoreboardHtml, /id="leaderboard-workload"/i);
+assert.doesNotMatch(diagnosticScoreboardHtml, /leaderboard-position|>\s*Order\s*</i);
+
+const scoreboardCpuExperts = [26, 27, 28, 29, 31, 33, 34, 35, 36];
+const scoreboardCandidates = scoreboardCpuExperts.map(cpuExperts => ({
+  ...diagnosticMeasured,
+  id:`scoreboard-candidate-${cpuExperts}`,
+  run_config_id:`scoreboard-candidate-${cpuExperts}`,
+  requested_n_cpu_moe:cpuExperts,
+  prompt_ms:61010,
+  prompt_tps:1.49,
+  eval_ms:81210,
+  eval_tps:1.58,
+}));
+const scoreboardFailures = [23, 25].map(cpuExperts => ({
+  ...diagnosticFailed,
+  id:`scoreboard-failed-${cpuExperts}`,
+  run_config_id:`scoreboard-failed-${cpuExperts}`,
+  requested_n_cpu_moe:cpuExperts,
+  failure_reason:"load_oom",
+}));
+const scoreboardControl = {
+  ...diagnosticControl,
+  id:"scoreboard-control",
+  run_config_id:"scoreboard-control",
+};
+const scoreboardReport = renderV2(
+  diagnosticPolicy,
+  [...scoreboardCandidates, scoreboardControl, ...scoreboardFailures],
+);
+const scoreboardHtml = scoreboardReport.get("leaderboard-content").innerHTML;
+assert.equal((scoreboardHtml.match(/data-scoreboard-role="candidate"/g) || []).length, 9);
+assert.equal((scoreboardHtml.match(/data-scoreboard-role="control"/g) || []).length, 1);
+assert.equal((scoreboardHtml.match(/data-scoreboard-role="failed"/g) || []).length, 2);
+assert.match(scoreboardHtml, /<b>9<\/b>\s*comparable candidates/i);
+assert.match(scoreboardHtml, /<b>1<\/b>\s*reference control/i);
+assert.match(scoreboardHtml, /<b>2<\/b>\s*failed attempts/i);
+assert.match(scoreboardHtml, /Load OOM 2/i);
+assert.match(scoreboardHtml, /data-label="Prompt read"><b>1\.49 tokens\/s<\/b><span>61\.01 s elapsed<\/span>/i);
+assert.match(scoreboardHtml, /data-label="Generation"><b>1\.58 tokens\/s<\/b><span>81\.21 s elapsed<\/span>/i);
 
 const canonicalFillRow = {
   ...rows[0],
   id:"canonical-fill",
+  run_config_id:"canonical-curve-config",
   workload_id:"kv-cache-fill:65536",
   workload_kind:"kv-cache-fill",
   workload_target_tokens:65536,
+  workload_prompt_tokens:65536,
   prompt_n:65536,
   prompt_ms:3200,
   prompt_tps:20480,
@@ -503,6 +638,105 @@ const canonicalFillRow = {
     error:null,
   },
 };
+const canonicalFillRowShort = {
+  ...canonicalFillRow,
+  id:"canonical-fill-short",
+  workload_id:"kv-cache-fill:32768",
+  workload_target_tokens:32768,
+  workload_prompt_tokens:32768,
+  prompt_n:32768,
+  prompt_ms:1400,
+  prompt_tps:23405.7,
+  eval_tps:206,
+};
+const capacityControl = (id, configuredContext, headroom, relation, selectionKind, overrides = {}) => ({
+  ...canonicalFillRow,
+  id,
+  run_config_id:id,
+  workload_id:"kv-cache-fill:capacity-control:2048",
+  workload_mode:"capacity-control",
+  row_role:"candidate",
+  capacity_sweep_id:"capacity-gemma-q8",
+  configured_context_tokens:configuredContext,
+  requested_context_size:configuredContext,
+  workload_target_tokens:2048,
+  workload_prompt_tokens:2048,
+  workload_reused_tokens:0,
+  prompt_n:2048,
+  prompt_ms:1800,
+  prompt_tps:1137.8,
+  eval_n:128,
+  eval_ms:2460,
+  eval_tps:52.03,
+  cuda_buffer_headroom_mib:headroom,
+  capacity_relation:relation,
+  capacity_selection_kind:selectionKind,
+  resident_context_response:null,
+  ...overrides,
+});
+const capacityControl32 = capacityControl(
+  "capacity-control-32k",
+  32768,
+  1073.7,
+  "within-observed-budget",
+  "lower-control",
+);
+const capacityControl65 = capacityControl(
+  "capacity-control-65k",
+  65536,
+  17.7,
+  "within-observed-budget",
+  "selected-edge",
+  { prompt_tps:1189.72, eval_tps:51.47 },
+);
+const capacityControl70 = capacityControl(
+  "capacity-control-70k",
+  70000,
+  -180.3,
+  "beyond-observed-budget",
+  "first-beyond-budget",
+  { prompt_tps:844.13, eval_tps:34.31 },
+);
+const residentCheckpoint = (id, target, start, observed, cumulativeMs, promptTps, evalTps) => ({
+  ...canonicalFillRow,
+  id,
+  run_config_id:"capacity-control-65k",
+  workload_id:`kv-cache-fill:resident-context:${target}`,
+  workload_mode:"resident-context",
+  row_role:"diagnostic",
+  capacity_sweep_id:"capacity-gemma-q8",
+  configured_context_tokens:65536,
+  requested_context_size:65536,
+  capacity_selection_kind:"selected-edge",
+  workload_start_tokens:start,
+  workload_target_tokens:target,
+  workload_observed_tokens:observed,
+  workload_reused_tokens:start,
+  workload_cumulative_prompt_ms:cumulativeMs,
+  prompt_n:observed,
+  prompt_tps:promptTps,
+  eval_n:128,
+  eval_tps:evalTps,
+  resident_context_response:null,
+});
+const residentCheckpoint32 = residentCheckpoint(
+  "resident-checkpoint-32k",
+  32768,
+  2048,
+  30720,
+  30718,
+  1048.36,
+  46.31,
+);
+const residentCheckpoint65 = residentCheckpoint(
+  "resident-checkpoint-65k",
+  65536,
+  32768,
+  32768,
+  72350,
+  787.75,
+  40.56,
+);
 const legacyPrefillRow = {
   ...rows[0],
   id:"legacy-prefill",
@@ -523,10 +757,21 @@ const legacyKvFillRow = {
 };
 const workloadSemanticsReport = renderV2(
   diagnosticPolicy,
-  [canonicalFillRow, legacyPrefillRow, legacyKvFillRow],
+  [
+    canonicalFillRowShort,
+    canonicalFillRow,
+    capacityControl32,
+    capacityControl65,
+    capacityControl70,
+    residentCheckpoint32,
+    residentCheckpoint65,
+    legacyPrefillRow,
+    legacyKvFillRow,
+  ],
 );
 const workloadMeasured = workloadSemanticsReport.get("measured-content").innerHTML;
 const workloadLeaderboard = workloadSemanticsReport.get("leaderboard-content").innerHTML;
+const workloadCurve = workloadSemanticsReport.get("kv-curve-content").innerHTML;
 assert.match(workloadMeasured, /KV cache fill \(ms\)/i);
 assert.match(workloadMeasured, /KV cache fill \(tokens\/s\)/i);
 assert.match(workloadMeasured, /Generation \(ms\)/i);
@@ -534,11 +779,57 @@ assert.match(workloadMeasured, /Generation \(tokens\/s\)/i);
 assert.match(workloadMeasured, /Resident-context response latency/i);
 assert.match(workloadMeasured, /175 ms/i);
 assert.match(workloadMeasured, /8-token probe; advisory; outside ranking/i);
-assert.match(workloadMeasured, /Legacy prefill/i);
-assert.match(workloadMeasured, /Legacy KV-fill/i);
 assert.match(workloadLeaderboard, /KV cache fill 65\.5K/i);
-assert.match(workloadLeaderboard, /Legacy prefill 65\.5K/i);
-assert.match(workloadLeaderboard, /Legacy KV-fill 65\.5K/i);
+assert.match(workloadLeaderboard, /Configured capacity control 2K/i);
+assert.match(workloadLeaderboard, /Control prompt/i);
+assert.equal((workloadLeaderboard.match(/data-scoreboard-role="candidate"/g) || []).length, 5);
+assert.match(workloadLeaderboard, /<b>2<\/b>\s*diagnostic measurements/i);
+assert.doesNotMatch(workloadLeaderboard, /Resident-context checkpoint/i);
+assert.doesNotMatch(workloadMeasured, /Legacy|legacy-prefill|legacy-kv-fill/i);
+assert.doesNotMatch(workloadLeaderboard, /Legacy|legacy-prefill|legacy-kv-fill/i);
+assert.match(workloadCurve, /Configured capacity cost/i);
+assert.match(workloadCurve, /Control prompt throughput/i);
+assert.match(workloadCurve, /Control generation throughput/i);
+assert.match(workloadCurve, /CUDA buffer headroom/i);
+assert.match(workloadCurve, /0 MiB budget boundary/i);
+assert.equal((workloadCurve.match(/data-x-scale="log2"/g) || []).length, 3);
+assert.match(workloadCurve, /aria-label="Prompt processing \|/i);
+assert.match(workloadCurve, /aria-label="Generation \|/i);
+assert.match(workloadCurve, /aria-label="CUDA buffer headroom \|/i);
+assert.match(workloadCurve, /data-capacity-relation="within-observed-budget"/i);
+assert.match(workloadCurve, /data-capacity-relation="beyond-observed-budget"/i);
+assert.match(workloadCurve, /data-capacity-selection-kind="selected-edge"/i);
+assert.match(workloadCurve, /data-capacity-selection-kind="first-beyond-budget"/i);
+assert.match(workloadCurve, /Resident-context curve/i);
+assert.match(workloadCurve, /Incremental prompt throughput/i);
+assert.match(workloadCurve, /Cumulative prompt-processing time/i);
+assert.match(workloadCurve, /Generation at resident context/i);
+assert.match(workloadCurve, /30,720 processed tokens/i);
+assert.match(workloadCurve, /Earlier unclassified KV cache rows/i);
+assert.match(workloadCurve, /23,405\.7 tokens\/s/i);
+assert.doesNotMatch(workloadCurve, /8-token probe|response latency/i);
 assert.doesNotMatch(workloadLeaderboard, /Resident-context response latency/i);
+
+const positiveCapacityReport = renderV2(
+  diagnosticPolicy,
+  [capacityControl32, capacityControl65],
+);
+assert.match(
+  positiveCapacityReport.get("kv-curve-content").innerHTML,
+  /0 MiB budget boundary/i,
+);
+
+const failedResidentCheckpoint = {
+  ...residentCheckpoint32,
+  id:"resident-checkpoint-failed",
+  ok:false,
+  prompt_tps:null,
+  eval_tps:null,
+  failure_reason:"request_timeout",
+};
+const failedResidentReport = renderV2(diagnosticPolicy, [failedResidentCheckpoint]);
+const failedResidentCurve = failedResidentReport.get("kv-curve-content").innerHTML;
+assert.match(failedResidentCurve, /No successful resident-context checkpoints are available/i);
+assert.match(failedResidentCurve, /1 failed resident-context checkpoint was recorded/i);
 
 console.log("OK: report V2 renders diagnostic, single-model, Layer 2, and evidence-specific no-winner decisions");

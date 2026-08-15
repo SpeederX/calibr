@@ -16,7 +16,7 @@ import {
   CALIBR_LOCAL_CFG,
   CALIBR_PLAN,
   CALIBR_RECOMMENDATION,
-  CALIBR_REPORT,
+  CALIBR_REPORT_V2,
   CALIBR_RUNS_DIR,
   CALIBR_STATE_DIR,
   runtimePaths,
@@ -75,7 +75,7 @@ export function readStatus(): Status {
     catalogCount: liveCatalog.length,
     planCount: livePlan.length,
     resultsCount,
-    hasReport: existsSync(CALIBR_REPORT),
+    hasReport: existsSync(CALIBR_REPORT_V2),
     hasLocalConfig: existsSync(CALIBR_LOCAL_CFG),
     bundled: CALIBR_BUNDLED,
     stateDir: CALIBR_STATE_DIR,
@@ -112,7 +112,20 @@ export interface Result {
   eval_tps?: number;
   workload_id?: string | null;
   workload_kind?: "baseline" | "kv-cache-fill" | "prefill" | "kv-fill" | string | null;
+  workload_mode?: "capacity-control" | "resident-context" | string | null;
   workload_target_tokens?: number | null;
+  workload_eval_target_tokens?: number | null;
+  workload_start_tokens?: number | null;
+  workload_reused_tokens?: number | null;
+  workload_observed_tokens?: number | null;
+  workload_cumulative_prompt_ms?: number | null;
+  configured_context_tokens?: number | null;
+  capacity_sweep_id?: string | null;
+  capacity_selected_source_id?: string | null;
+  capacity_relation?: "within-observed-budget" | "beyond-observed-budget" | "unknown" | "failed" | string | null;
+  capacity_selection_kind?: "lower-control" | "selected-edge" | "first-beyond-budget" | "not-selected" | string | null;
+  cuda_buffer_demand_mib?: number | null;
+  cuda_buffer_headroom_mib?: number | null;
   prefill_target_tokens?: number | null;
   kv_fill_target_tokens?: number | null;
   vram_peak_mib?: number;
